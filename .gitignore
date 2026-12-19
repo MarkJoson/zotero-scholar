@@ -1,0 +1,19 @@
+# Locally built installers, checksums and translated papers
+/dist/
+
+# Documentation screenshots stay local
+/docs/**/*.png
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.venv/
+
+# Local credentials and editor files
+.env
+.env.*
+!.env.example
+.DS_Store
+*.swp

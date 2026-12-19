@@ -1,0 +1,575 @@
+/* global Scholar, IOUtils */
+(function (S) {
+  'use strict';
+
+  if (!S || typeof S !== 'object') return;
+
+  const VERSION = 1;
+  const DEFAULT_TITLE = '新对话';
+  const BACKENDS = ['chat', 'opencode'];
+  const EFFORTS = ['default', 'low', 'medium', 'high'];
+  const STATUSES = ['idle', 'running', 'error', 'stopped'];
+  const DEBOUNCE_MS = 300;
+  const MAX_DEPTH = 64;
+
+  let idCounter = 0;
+  let projects = new Map();
+  let statePath = null;
+  let dirty = false;
+  let debounceTimer = null;
+  let queue = Promise.resolve();
+
+  function isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function isSafeKey(key) {
+    return typeof key === 'string' && key.length > 0 &&
+      key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
+  }
+
+  function defineOwn(target, key, value) {
+    Object.defineProperty(target, key, {
+      value: value,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
+  }
+
+  // Deep-copy JSON-safe data. Drops functions, symbols, undefined, cycles and
+  // non-finite numbers so callers can never inject live objects into the store.
+  function sanitizeValue(value, depth, seen) {
+    if (value === null) return null;
+    const type = typeof value;
+    if (type === 'string' || type === 'boolean') return value;
+    if (type === 'number') return Number.isFinite(value) ? value : null;
+    if (type !== 'object') return undefined;
+    if (depth > MAX_DEPTH) return undefined;
+    if (seen.indexOf(value) !== -1) return undefined;
+
+    let out;
+    seen.push(value);
+    if (Array.isArray(value)) {
+      out = [];
+      for (let i = 0; i < value.length; i++) {
+        const item = sanitizeValue(value[i], depth + 1, seen);
+        out.push(item === undefined ? null : item);
+      }
+    } else {
+      out = {};
+      const keys = Object.keys(value);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key === '__proto__') continue;
+        const item = sanitizeValue(value[key], depth + 1, seen);
+        if (item !== undefined) defineOwn(out, key, item);
+      }
+    }
+    seen.pop();
+    return out;
+  }
+
+  // Messages keep all extra properties (sources, citations, ids, etc.).
+  function normalizeMessage(raw) {
+    if (!isPlainObject(raw)) return null;
+    const message = {};
+    defineOwn(message, 'role', raw.role === 'assistant' ? 'assistant' : 'user');
+    defineOwn(message, 'text', typeof raw.text === 'string' ? raw.text : '');
+    const keys = Object.keys(raw);
+    const seen = [raw];
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === 'role' || key === 'text' || key === '__proto__') continue;
+      const value = sanitizeValue(raw[key], 1, seen);
+      if (value !== undefined) defineOwn(message, key, value);
+    }
+    return message;
+  }
+
+  function normalizeMessages(raw) {
+    const messages = [];
+    if (!Array.isArray(raw)) return messages;
+    for (let i = 0; i < raw.length; i++) {
+      const message = normalizeMessage(raw[i]);
+      if (message) messages.push(message);
+    }
+    return messages;
+  }
+
+  // A background agent can still be streaming after the reader has finished.
+  // A restored transcript or fork owns none of the original executions.
+  function interruptTranscript(messages) {
+    let changed = false;
+    function stopSteps(steps) {
+      if (!Array.isArray(steps)) return;
+      for (const step of steps) {
+        if (step?.status !== 'running') continue;
+        step.status = 'stopped';
+        changed = true;
+      }
+    }
+    for (const [index, message] of messages.entries()) {
+      if (message.guide?.state === 'queued' || message.guide?.state === 'sending') {
+        message.guide.state = 'interrupted';
+        changed = true;
+      }
+      if (message.study?.status === '进行中') {
+        message.study.status = '已中断';
+        for(const step of message.study.stages || []){
+          if(step.state==="running")step.state="waiting";
+        }
+        changed = true;
+      }
+      if(message.choice?.status==="running"){
+        message.choice.status="error";
+        message.text="上次操作已中断，请核对结果。";
+        changed=true;
+      }
+      if(message.arxiv?.state==="running"){
+        message.arxiv.state="error";
+        message.arxiv.phase="上次导入已中断，可使用本地缓存重试。";
+        changed=true;
+      }
+      stopSteps(message.steps);
+      stopSteps(message.toolEvents);
+      if (Array.isArray(message.study?.activity)) {
+        for (const turn of message.study.activity) stopSteps(turn?.steps);
+      }
+      if (message.role !== 'assistant' || !message.partial) continue;
+      message.text += '\n上次回复已中断';
+      message.failed = true;
+      delete message.partial;
+      const question = messages[index - 1];
+      if (!message.local && question?.role === 'user' && !question.guide) question.failed = true;
+      changed = true;
+    }
+    return changed;
+  }
+
+  function makeId(usedIds) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      idCounter = (idCounter + 1) % 0xffffff;
+      const stamp = Date.now().toString(36);
+      const seq = idCounter.toString(36);
+      const rand = Math.floor(Math.random() * 0x7fffffff).toString(36);
+      const id = 'sess_' + stamp + '_' + seq + '_' + rand;
+      if (!usedIds || usedIds.indexOf(id) === -1) return id;
+    }
+    idCounter = (idCounter + 1) % 0xffffff;
+    return 'sess_' + Date.now().toString(36) + '_' + idCounter.toString(36) + '_x';
+  }
+
+  // Whitelisted session shape: unknown persisted fields (credentials, config,
+  // live state, etc.) are always dropped.
+  function normalizeSession(raw, usedIds, recovered) {
+    if (!isPlainObject(raw)) return null;
+
+    let id = typeof raw.id === 'string' && raw.id.length > 0 ? raw.id : null;
+    if (!id || usedIds.indexOf(id) !== -1) id = makeId(usedIds);
+    usedIds.push(id);
+
+    let title = typeof raw.title === 'string' ? raw.title.trim() : '';
+    if (!title) title = DEFAULT_TITLE;
+
+    const backend = BACKENDS.indexOf(raw.backend) !== -1 ? raw.backend : 'chat';
+    const messages = normalizeMessages(raw.messages);
+    const archived = raw.archived === true;
+
+    let status = STATUSES.indexOf(raw.status) !== -1 ? raw.status : 'idle';
+    if (interruptTranscript(messages) || status === 'running') recovered.count += 1;
+    if (status === 'running') status = 'stopped';
+
+    const draft = typeof raw.draft === 'string' ? raw.draft : '';
+    const effort = EFFORTS.indexOf(raw.effort) !== -1 ? raw.effort : 'default';
+    const remoteId = typeof raw.remoteId === 'string' && raw.remoteId.length > 0 ?
+      raw.remoteId : null;
+
+    return {
+      id: id,
+      title: title,
+      backend: backend,
+      messages: messages,
+      archived: archived,
+      status: status,
+      draft: draft,
+      effort: effort,
+      endpoint: typeof raw.endpoint === "string" ? raw.endpoint : null,
+      remoteIds: Array.isArray(raw.remoteIds) ? raw.remoteIds.filter(id=>typeof id==="string") : [],
+      remoteId: remoteId
+    };
+  }
+
+  function normalizeProject(raw, usedIds, recovered) {
+    const sessions = [];
+    if (isPlainObject(raw) && Array.isArray(raw.sessions)) {
+      for (let i = 0; i < raw.sessions.length; i++) {
+        const session = normalizeSession(raw.sessions[i], usedIds, recovered);
+        if (session) sessions.push(session);
+      }
+    }
+
+    let active = null;
+    if (isPlainObject(raw) && typeof raw.active === 'string') {
+      for (let i = 0; i < sessions.length; i++) {
+        if (sessions[i].id === raw.active && !sessions[i].archived) {
+          active = raw.active;
+          break;
+        }
+      }
+    }
+    // A draft can remain open while older conversations are still available.
+    let composer = null;
+    if (isPlainObject(raw.composer) && BACKENDS.includes(raw.composer.backend)) {
+      composer = blank(raw.composer.backend, raw.composer.effort, usedIds);
+      usedIds.push(composer.id);
+      if (EFFORTS.includes(raw.composer.effort)) composer.effort = raw.composer.effort;
+      if (typeof raw.composer.draft === "string") composer.draft = raw.composer.draft;
+    }
+    if (active === null && !(composer && raw.active === null)) {
+      for (let i = 0; i < sessions.length; i++) {
+        if (!sessions[i].archived) {
+          active = sessions[i].id;
+          break;
+        }
+      }
+    }
+    // 0.5.0 eagerly created a blank conversation when opening the sidebar.
+    const empty = sessions.find(s => s.id === active && !s.messages.length &&
+      !s.remoteId && !s.endpoint && s.title === DEFAULT_TITLE && s.status === "idle");
+    if (empty && !composer) {
+      sessions.splice(sessions.indexOf(empty), 1);
+      composer = {...empty, pending:true};
+      active = null;
+    }
+    return { sessions, active, composer };
+  }
+
+  function normalizeLoaded(raw, recovered) {
+    const result = new Map();
+    const source = raw.projects;
+    const usedIds = [];
+    const keys = Object.keys(source);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (!isSafeKey(key) || !isPlainObject(source[key])) continue;
+      result.set(key, normalizeProject(source[key], usedIds, recovered));
+    }
+    return result;
+  }
+
+  function exportSession(session) {
+    return {
+      id: session.id,
+      title: session.title,
+      backend: session.backend,
+      messages: sanitizeValue(session.messages, 0, []),
+      archived: session.archived,
+      status: session.status,
+      draft: session.draft,
+      effort: session.effort,
+      endpoint: session.endpoint ?? null,
+      remoteIds: [...(session.remoteIds || [])],
+      remoteId: session.remoteId
+    };
+  }
+
+  function serializeState() {
+    const projectsOut = {};
+    projects.forEach(function (project, key) {
+      const sessionsOut = [];
+      for (let i = 0; i < project.sessions.length; i++) {
+        sessionsOut.push(exportSession(project.sessions[i]));
+      }
+      const saved = { sessions: sessionsOut, active: project.active };
+      if (project.composer) {
+        const {backend,effort,draft} = project.composer;
+        saved.composer = {backend,effort,draft};
+      }
+      defineOwn(projectsOut, key, saved);
+    });
+    return JSON.stringify({ version: VERSION, projects: projectsOut });
+  }
+
+  // Snapshot only persisted fields. Serialize overlapping writes and let
+  // Gecko atomically replace the previous file after the temporary file is ready.
+  function flush() {
+    if (debounceTimer !== null) clearTimeout(debounceTimer);
+    debounceTimer = null;
+    queue = queue.catch(() => {}).then(async () => {
+      if (!dirty || !statePath) return;
+      dirty = false;
+      try {
+        await IOUtils.writeUTF8(statePath, serializeState(), {
+          tmpPath: statePath + ".tmp", flush: true
+        });
+      } catch (err) {
+        dirty = true;
+        throw err;
+      }
+    });
+    return queue;
+  }
+
+  function touch() {
+    dirty = true;
+    if (debounceTimer === null) {
+      const save = () => flush().catch(error => {
+        if (typeof globalThis.Zotero?.logError === 'function') Zotero.logError(error);
+        else console.error(error);
+      });
+      if (typeof setTimeout === 'function' && typeof clearTimeout === 'function')
+        debounceTimer = setTimeout(save, DEBOUNCE_MS);
+      else save();
+    }
+  }
+
+  async function init(path) {
+    if (statePath) await flush();
+    // Disarm writes even when re-opening the same file. A read or schema
+    // failure must never let a later touch overwrite the damaged source.
+    statePath = null;
+    if (typeof IOUtils === 'undefined' || !IOUtils ||
+        ['exists', 'readUTF8', 'writeUTF8'].some(name => typeof IOUtils[name] !== 'function')) {
+      throw new Error('会话文件读写接口不可用，已停止写入。');
+    }
+    const loaded = await IOUtils.exists(path);
+    let raw = {version: VERSION, projects: {}};
+    if (loaded) {
+      const text = await IOUtils.readUTF8(path);
+      try { raw = JSON.parse(text); }
+      catch { throw new Error('无法解析会话文件，已保留原文件并停止写入。'); }
+    }
+    if (raw?.version !== VERSION || !isPlainObject(raw.projects)) {
+      throw new Error("无法识别会话文件，已停止写入。");
+    }
+    const recovered = { count: 0 };
+    projects = normalizeLoaded(raw, recovered);
+    statePath = path;
+    dirty = false;
+    if (recovered.count) touch();
+    return {loaded, recovered: recovered.count};
+  }
+
+  function project(key) {
+    if (!isSafeKey(key)) return { sessions: [], active: null };
+    const entry = projects.get(key);
+    if (!entry) return { sessions: [], active: null };
+
+    const sessions = [];
+    for (let i = 0; i < entry.sessions.length; i++) {
+      sessions.push(exportSession(entry.sessions[i]));
+    }
+    let active = entry.active;
+    if (active !== null && findSession(entry, active) === null) active = null;
+    return { sessions: sessions, active: active };
+  }
+
+  function findSession(entry, id) {
+    if (!entry || typeof id !== 'string' || id.length === 0) return null;
+    for (let i = 0; i < entry.sessions.length; i++) {
+      if (entry.sessions[i].id === id) return entry.sessions[i];
+    }
+    return null;
+  }
+
+  function sessionIndex(entry, id) {
+    if (!entry || typeof id !== 'string' || id.length === 0) return -1;
+    for (let i = 0; i < entry.sessions.length; i++) {
+      if (entry.sessions[i].id === id) return i;
+    }
+    return -1;
+  }
+
+  function ensureProject(key) {
+    if (!isSafeKey(key)) return null;
+    let entry = projects.get(key);
+    if (!entry) {
+      entry = { sessions: [], active: null };
+      projects.set(key, entry);
+    }
+    return entry;
+  }
+
+  function firstActiveId(entry) {
+    for (let i = 0; i < entry.sessions.length; i++) {
+      if (!entry.sessions[i].archived) return entry.sessions[i].id;
+    }
+    return null;
+  }
+
+  function collectIds() {
+    const ids = [];
+    projects.forEach(function (entry) {
+      if (entry.composer) ids.push(entry.composer.id);
+      for (let i = 0; i < entry.sessions.length; i++) {
+        ids.push(entry.sessions[i].id);
+      }
+    });
+    return ids;
+  }
+
+  function blank(backend, effort, usedIds) {
+    return {id:makeId(usedIds), pending:true, title:DEFAULT_TITLE, backend, messages:[],
+      archived:false, status:"idle", draft:"", remoteId:null,
+      effort:backend==="opencode" && EFFORTS.includes(effort) ? effort : "default"};
+  }
+
+  function compose(key, backend, effort) {
+    if (!BACKENDS.includes(backend)) return null;
+    const entry=ensureProject(key);
+    if (!entry) return null;
+    const draft=entry.composer ||= blank(backend,effort,collectIds());
+    if (draft.backend!==backend) {
+      draft.backend=backend;
+      draft.effort=backend==="opencode" && EFFORTS.includes(effort) ? effort : "default";
+    }
+    entry.active=null;
+    return draft;
+  }
+
+  // Preserve object identity for callbacks, across views and the first send.
+  function promote(key, draft) {
+    const entry=projects.get(key);
+    if (!entry || entry.active!==null || entry.composer!==draft) throw new Error("当前草稿已切换。");
+    delete draft.pending;
+    entry.composer=null;
+    entry.sessions.unshift(draft);
+    entry.active=draft.id;
+    touch();
+  }
+
+  function create(key, backend, effort) {
+    if (!isSafeKey(key)) return null;
+    if (backend !== 'chat' && backend !== 'opencode') return null;
+    const entry = ensureProject(key);
+    if (!entry) return null;
+
+    const session = blank(backend,effort,collectIds());
+    delete session.pending;
+    entry.sessions.unshift(session);
+    entry.active = session.id;
+    touch();
+    return exportSession(session);
+  }
+
+  function select(key, id) {
+    if (!isSafeKey(key)) return false;
+    const entry = projects.get(key);
+    if (!entry) return false;
+    const session = findSession(entry, id);
+    if (!session || session.archived) return false;
+    if (entry.active === id) return true;
+    entry.active = id;
+    touch();
+    return true;
+  }
+
+  function rename(key, id, title) {
+    if (!isSafeKey(key)) return false;
+    const entry = projects.get(key);
+    if (!entry) return false;
+    const session = findSession(entry, id);
+    if (!session) return false;
+    if (session.status === 'running') return false;
+    if (typeof title !== 'string') return false;
+    const nextTitle = title.trim();
+    if (!nextTitle) return false;
+    if (session.title === nextTitle) return true;
+    session.title = nextTitle;
+    touch();
+    return true;
+  }
+
+  function archive(key, id, flag) {
+    if (!isSafeKey(key)) return false;
+    const entry = projects.get(key);
+    if (!entry) return false;
+    const session = findSession(entry, id);
+    if (!session) return false;
+    if (session.status === 'running') return false;
+
+    const nextArchived = !!flag;
+    if (session.archived === nextArchived) return true;
+    session.archived = nextArchived;
+
+    if (nextArchived) {
+      if (entry.active === id) entry.active = firstActiveId(entry);
+    } else if (entry.active === null) {
+      entry.active = id;
+    }
+    touch();
+    return true;
+  }
+
+  function remove(key, id) {
+    if (!isSafeKey(key)) return false;
+    const entry = projects.get(key);
+    if (!entry) return false;
+    const index = sessionIndex(entry, id);
+    if (index === -1) return false;
+    const session = entry.sessions[index];
+    if (session.status === 'running') return false;
+
+    entry.sessions.splice(index, 1);
+    if (entry.active === id) entry.active = firstActiveId(entry);
+    touch();
+    return true;
+  }
+
+  function fork(key, id, messageIndex, beforeAnswer=false) {
+    if (!isSafeKey(key)) return null;
+    const entry = projects.get(key);
+    if (!entry) return null;
+    const source = findSession(entry, id);
+    if (!source) return null;
+    if (source.status === 'running') return null;
+    if (typeof messageIndex !== 'number' || !Number.isInteger(messageIndex)) return null;
+    if (messageIndex < 0 || messageIndex >= source.messages.length) return null;
+
+    const target = source.messages[messageIndex];
+    if (!target || target.role !== 'assistant' || target.study) return null;
+    if(beforeAnswer ? source.messages[messageIndex-1]?.role!=="user" : target.failed || target.partial)return null;
+
+    const messages = [];
+    for (let i = 0; i <= messageIndex-(beforeAnswer?1:0); i++) {
+      messages.push(sanitizeValue(source.messages[i], 0, []));
+    }
+    interruptTranscript(messages);
+
+    const newId = makeId(collectIds());
+    const forked = {
+      id: newId,
+      title: '分叉 · ' + source.title,
+      backend: source.backend,
+      messages: messages,
+      archived: false,
+      status: 'idle',
+      draft: '',
+      effort: source.effort,
+      endpoint: source.endpoint,
+      remoteId: null
+    };
+    entry.sessions.unshift(forked);
+    entry.active = newId;
+    touch();
+    return exportSession(forked);
+  }
+
+  S.store = {
+    init: init,
+    project: project,
+    // The controller needs stable references during streaming.
+    liveProject: ensureProject,
+    allSessions: () => Array.from(projects.values()).flatMap(p=>p.sessions),
+    compose, promote,
+    create: create,
+    select: select,
+    rename: rename,
+    archive: archive,
+    remove: remove,
+    fork: fork,
+    touch: touch,
+    flush: flush
+  };
+})(Scholar);

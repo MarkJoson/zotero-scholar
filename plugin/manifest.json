@@ -1,0 +1,16 @@
+{
+  "manifest_version": 2,
+  "name": "Scholar",
+  "description": "文库检索与整理、论文阅读会话、全文翻译、段落旁注与跨版本批注与笔记迁移",
+  "version": "0.15.7",
+  "author": "Scholar",
+  "icons": {"48":"logo.svg","96":"logo.svg"},
+  "applications": {
+    "zotero": {
+      "id": "scholar@zotero-scholar.local",
+      "update_url": "https://scholar.invalid/updates.json",
+      "strict_min_version": "10.0",
+      "strict_max_version": "10.99.99"
+    }
+  }
+}

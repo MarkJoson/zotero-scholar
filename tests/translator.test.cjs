@@ -1,0 +1,140 @@
+const test=require("node:test"),assert=require("node:assert/strict");
+const S={};
+for(const file of ["study","translator"])new Function("Scholar",require("fs").readFileSync("plugin/src/"+file+".js","utf8"))(S);
+const rows=n=>Array.from({length:n},(_,i)=>({id:"local-"+i,text:"Test "+i}));
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+function task(n=4,mode="tex"){
+  const controller=new AbortController(),progress=[];
+  return {win:{AbortController},controller,signal:controller.signal,opts:{mode},progress,
+    config:{translationConcurrency:n,fullURL:"https://mock.invalid/v1"},
+    update(label,f){if(f!=null)progress.push(f);}};
+}
+function disk(){
+  const data=new Map();
+  return {key:(items,v)=>v+JSON.stringify(items),read:k=>data.get(k),write:(k,v)=>data.set(k,v)};
+}
+const translate=items=>JSON.stringify(items.map(({id,text})=>({id,text:text.replace("Test","测试")})));
+test("simultaneous papers share bounded slots, progress and output order survive reverse completion",async()=>{
+  const input=rows(150),a=task(3),b=task(3,"pdf");
+  let running=0,peak=0;
+  const ask=async(j,_,items)=>{
+    peak=Math.max(peak,++running);
+    await wait(items[0].id==="1"?25:4);
+    running--;
+    return translate(items);
+  };
+  const result=await Promise.all([a,b].map(j=>S.translateRows(j,input,null,null,ask)));
+  assert.equal(peak,3);
+  for(const out of result)assert.deepEqual([...out],input.map((r,i)=>[r.id,"测试 "+i]));
+  for(const j of [a,b]){
+    assert.equal(j.translation.requests,7);
+    assert.equal(j.progress.at(-1),1);
+    assert.deepEqual(j.progress,[...j.progress].sort((x,y)=>x-y));
+  }
+});
+test("legacy cache covering half of a merged unit and resume with a different concurrency",async()=>{
+  const input=rows(14),cache=disk(),old=input.slice(0,12);
+  cache.write(cache.key(old,"zh-2"),JSON.parse(translate(old)));
+  const units=input.slice(0,11).map(r=>({...r,parts:[r.id]}));
+  units.push({id:input[11].id,text:"Test 11 [[1]] Test 12 [[2]] Test 13",parts:input.slice(11).map(r=>r.id)});
+  const a=task(),b=task(1);
+  const first=await S.translateRows(a,input,units,cache,async(j,_,items)=>{
+    assert.deepEqual(items.map(r=>r.id),["13","14"]);
+    return translate(items);
+  });
+  assert.equal(a.translation.cached,12);
+  const second=await S.translateRows(b,input,units,cache,()=>assert.fail("cache missed"));
+  assert.deepEqual([...first],[...second]);
+  assert.equal(b.translation.cached,14);
+});
+test("partial batches survive a failed retry; next launch only asks for the missing item",async()=>{
+  const cache=disk(),input=rows(4),a=task();
+  await assert.rejects(S.translateRows(a,input,null,cache,async(j,_,items)=>{
+    if(items.length===4)return translate(items.slice(1));
+    throw new Error("HTTP 401");
+  }),/401/);
+  assert.equal(a.translation.saved,3);
+  const out=await S.translateRows(task(),input,null,cache,async(j,_,items)=>{
+    assert.deepEqual(items.map(i=>i.id),["1"]);
+    return translate(items);
+  });
+  assert.equal(out.size,4);
+});
+test("on HTTP 429 reduce concurrency and retry, authentication failure cancels the other calls",async()=>{
+  const a=task(),b=task();
+  let first=true;
+  const out=await S.translateRows(a,rows(125),null,null,async(j,_,items)=>{
+    if(first){first=false;throw Object.assign(Error("HTTP 429"),{status:429,retryAfter:20});}
+    await wait(4);return translate(items);
+  });
+  assert.equal(out.size,125);
+  assert.equal(a.translation.limit,2);
+  assert.equal(a.translation.retries,1);
+  let calls=0,aborted=0;
+  await assert.rejects(S.translateRows(b,rows(125),null,null,async(j,_,items,r,s,signal)=>{
+    if(++calls===1)throw Object.assign(Error("HTTP 401"),{status:401});
+    return new Promise((resolve,reject)=>signal.addEventListener("abort",()=>{aborted++;reject(Error("cancel"));}));
+  }),/401/);
+  assert.equal(calls,4);
+  assert.equal(aborted,3);
+  assert.equal(b.translation.active,0);
+});
+test("stop during backoff does not dispatch another request or poison the next job",async()=>{
+  const j=task(1);
+  const pending=S.translateRows(j,rows(50),null,null,async()=>{
+    throw Object.assign(Error("HTTP 429"),{status:429,retryAfter:12000});
+  });
+  setTimeout(()=>j.controller.abort(),10);
+  await assert.rejects(pending,/已停止/);
+  assert.equal(j.translation.requests,1);
+  assert.equal(j.translation.retries,0);
+  assert.equal((await S.translateRows(task(),rows(5),null,null,(j,s,x)=>translate(x))).size,5);
+});
+test("numeric changes are rechecked, including signed values and units",()=>{
+  for(const [a,b] of [["−3.5","3.5"],["±0.2","+0.2"],["5%","5"],["1e-3","1e+3"]])
+    assert.ok(S.suspectTranslation(a,b));
+  assert.equal(S.suspectTranslation("−2.5 %","-2.5%"),false);
+});
+test("a bad item cannot discard other batches; restart sends only that item",async()=>{
+  const input=rows(55),cache=disk(),a=task(1);
+  await assert.rejects(S.translateRows(a,input,null,cache,async(j,_,items)=>
+    translate(items.filter(row=>row.id!=="7"))),/第 1 批第 7 号/);
+  assert.equal(a.translation.saved,54);
+  assert.equal(a.translation.done,2);
+  const out=await S.translateRows(task(),input,null,cache,async(j,_,items)=>{
+    assert.deepEqual(items.map(r=>r.id),["7"]);
+    return translate(items);
+  });
+  assert.equal(out.size,55);
+});
+test("a smaller provider request limit triggers subdivision",async()=>{
+  const input=rows(7),a=task(1);
+  const output=await S.translateRows(a,input,null,null,async(j,_,items)=>{
+    if(items.length>3)throw Object.assign(Error("payload too large"),{status:413});
+    return translate(items);
+  });
+  assert.equal(output.size,7);
+  assert.equal(a.translation.requests,5);
+  assert.equal(a.translation.splits,4);
+  assert.equal(a.translation.retries,0);
+});
+test("no blind retries on ambiguous failures and at most one on explicit rate limiting",async()=>{
+  for(const status of [408,429,500,502,503,504,undefined]){
+    const job=task(1);
+    await assert.rejects(S.translateRows(job,rows(2),null,null,async()=>{
+      throw Object.assign(Error("fetch failed"),{status,retryAfter:1});
+    }),/fetch failed/);
+    assert.equal(job.translation.requests,status===429?2:1);
+    assert.equal(job.translation.retries,status===429?1:0);
+  }
+});
+test("partial output, a single supplement and a restart never resend cached prose",async()=>{
+  const input=rows(3),a=task(1),cache=disk();
+  input[0].text="This is a long English sentence returned unchanged by the model.";
+  await S.translateRows(a,input,null,cache,async(j,_,items)=>translate(items.length===3?items.slice(0,2):items));
+  assert.deepEqual(a.translation.causes,{"缺少对应编号":1});
+  assert.equal(a.translation.requests,2);
+  assert.equal(a.translation.supplements,1);
+  assert.equal(a.translation.retries,0);
+  await S.translateRows(task(1),input,null,cache,()=>assert.fail("cache miss"));
+});

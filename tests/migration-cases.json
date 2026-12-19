@@ -1,0 +1,35 @@
+[
+  {
+    "source": "Prior studies have explored gating in sequence models, but their evaluations differ in scope. In our controlled ablation on the same corpus, removing the gate reduces accuracy by 7.2 points, confirming that gating is essential. The effect persists across three random seeds and all encoder depths. We therefore retain the gate in the final model and report the complete ablation in Table 4.",
+    "mark": "removing the gate reduces accuracy by 7.2 points, confirming that gating is essential",
+    "target": [
+      "Prior work found that removing the gate reduces accuracy by 7.2 points, confirming that gating is essential, but that study used a different tokenizer and corpus.",
+      "In our ablation, replacing the gate with a fixed scalar lowers latency by 3.1 ms but leaves accuracy unchanged, so we keep the scalar variant for deployment.",
+      "Disabling the gating module in our controlled test drops accuracy from 81.4% to 74.2%; this gap holds across seeds, so the final model retains the gate."
+    ],
+    "correct": 2,
+    "reason": "目标0虽逐字包含标记句，但将其归为先前工作且语料不同，属于相关工作而非本文实验。目标2用“禁用门控模块、准确率由81.4%降至74.2%”这一不同表达复述了同一消融结果，是唯一正确项；目标1讨论的是延迟且准确率不变。"
+  },
+  {
+    "source": "Contrary to our hypothesis, adding the auxiliary loss did not improve F1 on the low-resource split, although it reduced variance from 0.041 to 0.012. This pattern held across five seeds, and the auxiliary loss slightly increased training time. We therefore omit it from the final system and analyze the trade-off in Section 5.",
+    "mark": "adding the auxiliary loss did not improve F1 on the low-resource split, although it reduced variance from 0.041 to 0.012",
+    "target": [
+      "与假设一致，加入辅助损失提升了低资源切分上的F1，同时把方差从0.041降到0.012。该结果在五个随机种子下保持稳定，训练耗时也略有增加。",
+      "与预期相反，加入辅助损失并未提升低资源切分上的F1，但把方差从0.041提高到0.012。该现象仅在一个随机种子下出现，训练耗时明显下降。",
+      "结果与假设相反：辅助损失并未提高低资源子集上的F1，尽管它将方差由0.041降至0.012。该模式在五个随机种子下均成立，训练时间则略有上升。"
+    ],
+    "correct": 2,
+    "reason": "目标0保留了0.041降至0.012等一致数字，却把“did not improve”反译为“提升了”，否定方向相反，是典型的数字一致但语义相反的误选项。目标2正确保留了相反的结论、方差下降方向、五个种子和训练耗时上升，是唯一正确项；目标1把方差方向写反且种子数错误。"
+  },
+  {
+    "source": "On the GPU benchmark, sparse attention cut peak memory by 38% while leaving median latency unchanged at 12 ms. The memory saving came from skipping masked blocks, not from a faster kernel. Because latency did not improve, we use sparse attention only for long-document inference and keep dense attention for training.",
+    "mark": "sparse attention cut peak memory by 38% while leaving median latency unchanged at 12 ms",
+    "target": [
+      "Sparse attention restricts each query to a subset of keys and is often presented as a family of efficient attention variants.",
+      "Efficiency studies commonly measure peak memory and inference latency, though results depend on batch size, sequence length, and hardware.",
+      "Long-document inference motivates work on efficient attention, and surveys compare dense, sparse, and low-rank designs."
+    ],
+    "correct": -1,
+    "reason": "三段只分别涉及稀疏注意力的定义、效率指标的通用测量方式和长文档推理的动机，均未陈述“GPU上峰值显存降低38%而中位延迟维持12 ms”这一具体结果，也没有等价实验表述，因此没有合适目标，应返回-1。"
+  }
+]

@@ -1,0 +1,25 @@
+var Scholar = {};
+function install() {}
+function uninstall() {}
+async function startup({ id, rootURI }) {
+  Scholar.id = id;
+  for (let name of ["icons", "store", "runtime", "files", "context", "mcp", "bridge", "changes", "research", "managed", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "agents", "guidance", "agent-turn", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair", "translation-stages", "translation", "deletion", "tasks", "task-results", "study-ui", "controller", "host"]) {
+    Services.scriptloader.loadSubScriptWithOptions(rootURI + "src/" + name + ".js", {
+      target: globalThis, ignoreCache: true
+    });
+  }
+  await Scholar.store.init(PathUtils.join(Zotero.Profile.dir, "scholar-sessions.json"));
+  Scholar.start();
+}
+function onMainWindowLoad({ window }) {
+  Scholar.addWindow?.(window);
+}
+function onMainWindowUnload({ window }) {
+  Scholar.removeWindow?.(window);
+}
+async function shutdown() {
+  Scholar.stop?.();
+  await Scholar.runtime?.stop();
+  await Scholar.stopManaged?.();
+  await Scholar.store?.flush();
+}

@@ -1,0 +1,82 @@
+{
+  "id": "2401.16889v2",
+  "sha256": {
+    "source.tar": "0a3e0f4846aa0724e4dd0386507553eb6dbececa51bfbc9b19a9e32c2ce33f77",
+    "original.pdf": "499d6df1a6fac12b834f22bbaa6cf06d88cb682b056813874efcc388d0fedcf9",
+    "2401.16889v2-zh.pdf": "1ef445c1c0fd32bea99be8820869e703c856359541756fef275040a34d4fad2b"
+  },
+  "initial": {
+    "ok": true,
+    "issues": [
+      {
+        "kind": "float_queue",
+        "message": "检测到双栏平衡命令，请尝试 disable 并复核丢失的浮动图和编号。",
+        "severity": "warning",
+        "id": "l7c451c173f051021"
+      },
+      {
+        "kind": "vertical_overflow",
+        "message": "页面或栏高度超限，最大 30.5 pt，请核对浮动图表和分页。",
+        "severity": "error"
+      },
+      {
+        "kind": "untranslated",
+        "page": 4,
+        "message": "参考文献之外有连续英文长句，请检查漏译。",
+        "severity": "warning"
+      },
+      {
+        "kind": "untranslated",
+        "page": 11,
+        "message": "参考文献之外有连续英文长句，请检查漏译。",
+        "severity": "warning"
+      }
+    ],
+    "unresolved": false,
+    "overfull": 7,
+    "missingGlyphs": 0,
+    "passes": 3,
+    "labels": 210,
+    "citations": 110,
+    "segments": 1693,
+    "pages": 35,
+    "originalPages": 43,
+    "images": 458,
+    "originalImages": 458,
+    "originalCaptions": 43,
+    "captions": 43
+  },
+  "actions": {
+    "l7c451c173f051021": "disable"
+  },
+  "final": {
+    "ok": true,
+    "issues": [
+      {
+        "kind": "untranslated",
+        "page": 4,
+        "message": "参考文献之外有连续英文长句，请检查漏译。",
+        "severity": "warning"
+      },
+      {
+        "kind": "untranslated",
+        "page": 11,
+        "message": "参考文献之外有连续英文长句，请检查漏译。",
+        "severity": "warning"
+      }
+    ],
+    "unresolved": false,
+    "overfull": 0,
+    "missingGlyphs": 0,
+    "passes": 3,
+    "labels": 210,
+    "citations": 110,
+    "segments": 1693,
+    "pages": 35,
+    "originalPages": 43,
+    "images": 458,
+    "originalImages": 458,
+    "originalCaptions": 43,
+    "captions": 43
+  }
+}
