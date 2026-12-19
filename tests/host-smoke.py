@@ -565,7 +565,7 @@ with (work/"log").open("w") as log:
         for _ in range(3000 if live else 1800 if paper or recovery else 600):
             if (work/"result").exists() or p.poll() is not None:
                 break
-            for shot in ("main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
+            for shot in ("threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
                 if not (work/("capture-"+shot)).exists() or (work/(shot+".png")).exists() or not shutil.which("import"):
                     continue
                 subprocess.run(["import","-window","root",str(work/(shot+".png"))],

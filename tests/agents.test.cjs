@@ -74,11 +74,17 @@ test("a repair draft masks math in both the source and the previous translation"
   const result=await A.delegate("translation_draft",{session,job,signal:job.signal,edition,from:"repair"},{id});
   assert.equal(result.text,"比较 $x_i$ 和 \\(y_j\\)。");
 });
-test("user commands keep the selected paper, recipient and origin thread",async()=>{
-  const {S,A,ctx,session,job}=runtime();
+test("translation commands open a separate thread and repairs stay in it",async()=>{
+  const {S,A,ctx,session:origin,job}=runtime();
+  const session={messages:[]};
+  S.store.liveProject=()=>({sessions:[origin],active:origin.id});
+  S.store.createLive=()=>session;
   let start;
   S.startStudy=(context,kind,opts)=>{start={context,kind,opts}};
-  await A.route(ctx,session,"/翻译");
+  await A.route(ctx,origin,"/翻译");
+  assert.deepEqual(origin.messages,[]);
+  assert.equal(session.messages[0].text,"/翻译");
+  assert.equal(start.context.translationSession,session);
   assert.equal(start.kind,"full");assert.equal(start.context.session,session);
   assert.equal(start.opts.arxiv,"2401.16889v2");
   session.messages.push(job.message);

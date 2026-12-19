@@ -1,6 +1,18 @@
 (function(S){
 "use strict";
 const A=S.agents, join=(...parts)=>PathUtils.join(...parts);
+// An import or slash command can reserve its thread before the first await.
+// A later tool response must not take focus back from a different conversation.
+S.newTranslationSession=(ctx,origin,label)=>{
+  const project=S.store.liveProject(ctx.key);
+  const current=project.sessions.find(s=>s.id===project.active) || project.composer;
+  const session=S.store.createLive(ctx.key,origin.backend,origin.effort,current===origin);
+  const suffix=" · "+label.slice(0,56);
+  const titles=new Set(project.sessions.map(s=>s.title));
+  session.title="全文翻译"+suffix;
+  for(let i=2;titles.has(session.title);i++)session.title="全文翻译 "+i+suffix;
+  return session;
+};
 const latest=session=>session.messages.findLast(m=>m.study?.kind==="full" || m.editionRef);
 const receipt=session=>{
   const m=latest(session);
@@ -160,19 +172,22 @@ async function launch(scope,args){
     receipt=acquired.result;id=receipt.arxiv;
   }
   if(scope.signal?.aborted)throw Error("已停止");
-  const job=S.startStudy({...ctx,session,parent,item,title:parent.getField("title")},"full",
+  const job=S.startStudy({...ctx,session,translationSession:scope.translationSession,parent,item,title:parent.getField("title")},"full",
     {mode:source==="pdf"?"current":"tex",arxiv:source==="pdf"?null:id,
       instruction:instruction?.trim(),repair:source!=="pdf" && !!S.config().managed});
   return {job,receipt};
 }
 const fix=/^(?:请|麻烦)?(?:帮我|给我|继续|重新|直接)?(?:修复|修一下|修一修|修好|修正)(?:一下|这篇|这个|这份|翻译|译文|排版|问题|表格|公式|溢出|双栏|分页|PDF|[。！!\s])*$/iu;
-async function start(scope,arg){
-  const {ctx}=scope;
-  const arxiv=arg && !["全文","PDF"].includes(arg)?arg:undefined;
-  if(!arxiv && ctx.item && arg!=="PDF" && !S.arxivID(ctx.parent)){
-    ctx.study.open("full");return;
+function commandSession(ctx,origin,arg){
+  if((!arg || arg==="全文") && ctx.item && !S.arxivID(ctx.parent)){
+    ctx.study.configure("full");
+    return;
   }
-  return (await launch({...scope,collection:ctx.win.ZoteroPane?.getSelectedCollection?.()},
+  return S.newTranslationSession(ctx,origin,arg && !["全文","PDF"].includes(arg)?arg:ctx.title);
+}
+async function start(scope,arg){
+  const arxiv=arg && !["全文","PDF"].includes(arg)?arg:undefined;
+  return (await launch({...scope,translationSession:scope.session,collection:scope.ctx.win.ZoteroPane?.getSelectedCollection?.()},
     {arxiv,source:arg==="PDF"?"pdf":"arxiv"})).job;
 }
 function recompile(ctx,info,hint,localOnly=false,balance=false){
@@ -204,7 +219,7 @@ async function draftCommand({ctx,session,signal},arg){
   catch(e){if(!session.messages.at(-1)?.failed)throw e;}
 }
 A.register({id:"translator",label:"翻译 Agent",tools:[readTool,draftTool,startTool,importTool],commands:{
-  翻译:{action:"start",hint:"翻译当前论文，用独立翻译接口"},
+  翻译:{action:"start",openSession:commandSession,hint:"在新会话中翻译当前论文"},
   译文:{action:"lookup",phase:"查阅译稿",hint:"查原译文 · 序号或关键词"},
   补译:{action:"draft",phase:"定向补译中",hint:"序号和要求 · 仅生成候选"}
 },actions:{start,lookup:readCommand,draft:draftCommand,
@@ -213,6 +228,7 @@ A.register({id:"translator",label:"翻译 Agent",tools:[readTool,draftTool,start
   async translation_start(scope,args){
     const {job,receipt}=await launch(scope,args);
     return {...receipt,job:job.id,paper:job.ctx.title,paperKey:job.ctx.parent.key,arxiv:job.opts.arxiv,
+      translationSession:job.owner,sessionTitle:job.thread.title,
       agent:"translator",status:job.phase,background:true};
   },
   translation_read:(scope,args)=>scope.edition?readPairs(scope.edition,args):S.readTranslation(scope.session,scope.ctx,args,scope.signal),

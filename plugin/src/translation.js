@@ -87,11 +87,7 @@ async function reflow(job,dir,file,cacheDir,api){
 }
 function repairSession(job){
   const parent=job.ctx.parent, key=parent.libraryID+":"+parent.key;
-  const project=S.store.liveProject(key);
-  const active=project.active;
-  const {id}=S.store.create(key,"opencode","default");
-  project.active=active;
-  const session=project.sessions.find(s=>s.id===id);
+  const session=S.store.createLive(key,"opencode","default",false);
   const spec=job.config.managed;
   session.title="排版修复 · "+job.opts.arxiv;
   session.endpoint="managed:"+spec.id+":"+S.endpoint(spec.url);

@@ -439,18 +439,24 @@
     touch();
   }
 
-  function create(key, backend, effort) {
+  function createLive(key, backend, effort, activate=true) {
     if (!isSafeKey(key)) return null;
     if (backend !== 'chat' && backend !== 'opencode') return null;
     const entry = ensureProject(key);
     if (!entry) return null;
 
     const session = blank(backend,effort,collectIds());
+    if (EFFORTS.includes(effort)) session.effort = effort;
     delete session.pending;
     entry.sessions.unshift(session);
-    entry.active = session.id;
+    if (activate) entry.active = session.id;
     touch();
-    return exportSession(session);
+    return session;
+  }
+
+  function create(key, backend, effort) {
+    const session = createLive(key, backend, effort);
+    return session && exportSession(session);
   }
 
   function select(key, id) {
@@ -562,7 +568,7 @@
     // The controller needs stable references during streaming.
     liveProject: ensureProject,
     allSessions: () => Array.from(projects.values()).flatMap(p=>p.sessions),
-    compose, promote,
+    compose, promote, createLive,
     create: create,
     select: select,
     rename: rename,

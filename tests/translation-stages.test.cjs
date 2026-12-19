@@ -5,9 +5,8 @@ function fixture(){
   const files=new Map(),calls=[],attachments=[];
   const parent={key:"ABCDEFGH",id:1,libraryID:1,isRegularItem:()=>true,isEditable:()=>true,
     getField:()=>"Paper",getAttachments:()=>attachments};
-  const session={id:"main",messages:[]},project={sessions:[session]};
   const state={model:"invalid",publish:true};
-  const ctx={session,key:"1:ABCDEFGH",win:{AbortController},parent,title:"Paper"};
+  const ctx={key:"1:ABCDEFGH",win:{AbortController},parent,title:"Paper"};
   const opts={arxiv:"2401.16889v2",mode:"tex",repair:true};
   const io={makeDirectory(){},computeHexDigest:()=>"digest",exists:key=>files.has(key),
     readUTF8:k=>files.get(k),writeUTF8:(k,v)=>files.set(k,v),read:k=>Buffer.from(files.get(k)).slice(0,5),
@@ -30,7 +29,7 @@ function fixture(){
     if(mode==="compile")files.set(path.join(dir,"chinese.pdf"),"%PDF-base");
     return {stdout:{readString(){const out=json;json="";return out;}},stderr:{readString(){return "";}},wait:()=>({exitCode:0})};
   }}})};
-  const S={store:{liveProject:()=>project,touch(){},create(){const s={id:String(++seq),messages:[]};project.sessions.push(s);return s;}},
+  const S={
     config:()=>({managed:{url:"https://test",model:state.model},fullURL:"https://test",fullModel:state.full===false?"":"translate"}),
     endpoint:u=>u,parseArxiv:id=>id,refreshStudySessions(){},
     arxiv:{resolve:(_,id)=>id,file(job,id){
@@ -46,15 +45,16 @@ function fixture(){
       }
       if(state.model==="invalid")throw Error("模型不可用");
     }};
-  for(const mod of ["agents","translation-agent","translation-stages","tasks","translation","study"])
+  for(const mod of ["store","agents","translation-agent","translation-stages","tasks","translation","study"])
     new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
+  const session=ctx.session=S.store.createLive(ctx.key,"chat","medium");
   return {S,ctx,opts,state,calls,files,session,attachments};
 }
 test("multiple TeX roots wait without billing, resume on disk, keep the selected root for repair and allow switching",async()=>{
-  const {S,ctx,opts,state,calls,session,attachments}=fixture();
+  const {S,ctx,opts,state,calls,attachments}=fixture();
   const [main,alt]=state.choices=["paper/main.tex","extra/main.tex"];
   state.model="correct";
-  const initial=S.startStudy(ctx,"full",opts),msg=initial.message;
+  const initial=S.startStudy(ctx,"full",opts),msg=initial.message,session=initial.thread;
   await initial.done;
   assert.deepEqual(calls,["source","baseline"]);
   assert.equal(msg.study.status,"待选择");
@@ -75,7 +75,7 @@ test("multiple TeX roots wait without billing, resume on disk, keep the selected
   S.forgetStudy(msg);
   await S.retryStudy(ctx,session,msg,"compile").done;
   assert.deepEqual(state.mains,["baseline","prepare","compile","compile"].map(m=>[m,main]));
-  const local=S.recompile(ctx,msg.study,"",true);
+  const local=S.recompile({...ctx,session},msg.study,"",true);
   await local.done;
   assert.equal(local.opts.main,main);
   assert.equal(local.error,undefined);
@@ -99,8 +99,8 @@ test("retrying an old ambiguous source failure opens the picker on the existing 
   assert.deepEqual(calls,["source","baseline"]);
 });
 test("failed repair suspends publication, survives lost live job and resumes with new model and immutable PDF",async()=>{
-  const {S,ctx,opts,state,calls,session,files,attachments}=fixture();
-  const first=S.startStudy(ctx,"full",opts);
+  const {S,ctx,opts,state,calls,files,attachments}=fixture();
+  const first=S.startStudy(ctx,"full",opts),session=first.thread;
   await first.done;
   assert.equal(first.error,"模型不可用");
   const msg=first.message;
@@ -134,24 +134,24 @@ test("failed repair suspends publication, survives lost live job and resumes wit
 });
 test("continue keeps an explicitly adopted trial, stage retry rewinds it and skip never calls a model",async()=>{
   for(const resume of [true,false]){
-    const {S,ctx,opts,state,calls,session}=fixture();
+    const {S,ctx,opts,state,calls}=fixture();
     state.adopt=true;
-    const first=S.startStudy(ctx,"full",opts);
+    const first=S.startStudy(ctx,"full",opts),session=first.thread;
     await first.done;
     state.adopt=false;state.model="fixed";calls.length=0;
     await S.retryStudy(ctx,session,first.message,"repair",{resume}).done;
     assert.deepEqual(calls,resume?["fixed:改译","publish:%PDF-repaired"]:["fixed:原译","publish:%PDF-base"]);
   }
-  const {S,ctx,opts,calls,session}=fixture();
-  const first=S.startStudy(ctx,"full",opts);await first.done;calls.length=0;
+  const {S,ctx,opts,calls}=fixture();
+  const first=S.startStudy(ctx,"full",opts),session=first.thread;await first.done;calls.length=0;
   await S.retryStudy(ctx,session,first.message,"repair",{resume:true,skip:true}).done;
   assert.deepEqual(calls,["publish:%PDF-base"]);
   assert.equal(first.message.study.stages.at(-2).state,"skipped");
 });
 test("restart at translation drops the prior edition and leaves unsuccessful downstream stages invalid",async()=>{
-  const {S,ctx,opts,state,calls,session}=fixture();
+  const {S,ctx,opts,state,calls}=fixture();
   state.model="correct";
-  const initial=S.startStudy(ctx,"full",opts);
+  const initial=S.startStudy(ctx,"full",opts),session=initial.thread;
   await initial.done;
   const receipt=initial.message;
   const old=receipt.study.edition;
@@ -175,8 +175,8 @@ test("restart at translation drops the prior edition and leaves unsuccessful dow
   assert.deepEqual(calls,["prepare","translate","compile","correct:原译","publish:%PDF-base"]);
 });
 test("pre-stage failure receipts reuse their exact edition instead of billing for a new translation",async()=>{
-  const {S,ctx,opts,state,calls,session}=fixture();
-  const first=S.startStudy(ctx,"full",opts);
+  const {S,ctx,opts,state,calls}=fixture();
+  const first=S.startStudy(ctx,"full",opts),session=first.thread;
   await first.done;
   const message=first.message;
   delete message.study.stages;delete message.study.stage;
@@ -185,4 +185,47 @@ test("pre-stage failure receipts reuse their exact edition instead of billing fo
   await S.retryStudy(ctx,session,message,"repair",{resume:true}).done;
   assert.deepEqual(calls,["baseline","compile","correct:原译","publish:%PDF-base"]);
   assert.equal(message.study.status,"已完成");
+});
+test("a delayed tool launch never steals focus or copies the caller's messages, draft or provider session",async()=>{
+  const {S,ctx,session:caller,state,opts}=fixture();
+  Object.assign(caller,{remoteId:"old",endpoint:"old",draft:"draft"});
+  caller.messages.push({role:"user",text:"请翻译"});
+  const other=S.store.createLive(ctx.key,"opencode","high");
+  state.choices=["article.tex","supplement.tex"];
+  const task=S.startStudy(ctx,"full",opts);
+  await task.done;
+  const project=S.store.liveProject(ctx.key);
+  assert.equal(project.active,other.id);
+  assert.equal(project.sessions.length,3);
+  assert.equal(task.thread.backend,caller.backend);
+  assert.equal(task.thread.effort,caller.effort);
+  assert.equal(task.thread.remoteId,null);
+  assert.ok(!task.thread.endpoint && !task.thread.draft);
+  assert.deepEqual(task.thread.messages,[task.message]);
+  assert.equal(caller.draft,"draft");
+  assert.equal(caller.messages.length,1);
+  assert.equal(other.messages.length,0);
+});
+test("two slash translations keep separate requests and reports even with identical titles",async()=>{
+  const {S,ctx,session:origin,state}=fixture();
+  state.choices=["article.tex","supplement.tex"];
+  S.arxivID=()=>"2401.16889v2";
+  const project=S.store.liveProject(ctx.key);
+  async function translate(session){
+    await S.agents.route(ctx,session,"/翻译");
+    const current=project.sessions.find(s=>s.id===project.active);
+    assert.notEqual(current,session);
+    assert.equal(current.messages[0].text,"/翻译");
+    const job=S.studyJob(current.messages[1]);
+    await job.done;
+    assert.equal(job.message.study.status,"待选择");
+    return current;
+  }
+  const a=await translate(origin),b=await translate(a);
+  assert.equal(project.sessions.length,3);
+  assert.equal(origin.messages.length,0);
+  assert.equal(a.messages.length,2);
+  assert.equal(b.messages.length,2);
+  assert.notEqual(a.title,b.title);
+  assert.notEqual(a.messages[1].study.id,b.messages[1].study.id);
 });

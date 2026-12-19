@@ -648,19 +648,28 @@
       await single.done;
       assert(single.cards?.length===1 && single.cards[0].p.text===blocks[0].text,"selected paragraph summary");
       await perform("full","current");
-      const translated=job.result;
+      const translated=job.result,originalThread=job.thread;
+      assert(originalThread!==single.thread && originalThread.messages.length===1,"new PDF translation gets its own conversation");
       assert(translated.parentID===parent.id && translated.isPDFAttachment() && await translated.fileExists(),"translated PDF imported");
       await shot("translated");
       await leave();
       const reused=startStudy(ctx,"full",{mode:"current"});await reused.done;
       assert(reused.result?.id===translated.id,"same source reuses Chinese PDF "+reused.error);
+      assert(reused.thread!==originalThread && reused.thread.title!==originalThread.title &&
+        v.state().session===reused.thread && reused.thread.messages.length===1,"separate identical translations");
+      ui(".zs-all").click();
+      const filter=ui(".zs-history-search");
+      filter.value="全文翻译";filter.dispatchEvent(new win.Event("input"));
+      assert(ctx.root.querySelectorAll(".zs-hist-main").length===2,"both runs discoverable in history");
+      await shot("threads");
+      ui(".zs-hist-main").click();
       const sharedPop=await deletion(ctx.root,ui(".zs-study-message:last-child .zs-delete-record"));
       assert(sharedPop.textContent.includes("其他任务") && !sharedPop.querySelector("[name=pdf]").disabled &&
         !sharedPop.querySelector("[name=cache]").disabled && sharedPop.querySelector("[name=oc]").disabled,
         "shared PDF and cache listed independently of parent chat");
       await remove(sharedPop);
       assert(!translated.deleted && await translated.fileExists() && !v.state().session.messages.includes(reused.message) &&
-        v.state().session.messages.some(m=>m.study?.result===translated.key) &&
+        originalThread.messages.some(m=>m.study?.result===translated.key) &&
         await IOUtils.exists(PathUtils.join(S.translationDirectory(parent,null,item),"chinese.pdf")),
         "deleting reused receipt keeps shared PDF and progress");
       const generated=await S.pdfParagraphs(ctx,translated);
@@ -831,10 +840,16 @@
       assert(!tex.repair.remoteId && await remoteStatus(repairID)===404 && await remoteStatus(id)===200 &&
         !v.state().session.messages.includes(tex.message),"only task OpenCode session deleted");
       await v.act("create","opencode");
+      const requester=v.state().session;
       await v.act("send","委托全文翻译当前 PDF");
       const delegated=v.state().session;
       const taskMessage=delegated.messages.find(m=>m.study);
-      assert(taskMessage && delegated.messages.some(m=>m.text==="已委托翻译"),"reader can start translation via MCP");
+      assert(taskMessage && delegated!==requester && requester.messages.some(m=>m.text==="已委托翻译") &&
+        !requester.messages.some(m=>m.study),"reader can start translation via MCP");
+      await v.act("select",requester.id);
+      await shot("threadlink");
+      ui(".zs-open-translation").click();
+      assert(v.state().session===delegated,"open delegated translation from reader response");
       const taskJob=S.studyJob(taskMessage);
       await taskJob.done;
       assert(taskJob.result?.id===translated.id && taskMessage.study.edition,"reader delegation reuses the correct edition "+taskJob.error);
@@ -1041,12 +1056,14 @@ Shared MIME-info Database
           S.generate=async req=>{decisions++;return originalGenerate(req);};
           const submit=library.root.querySelector(".zs-arxiv-card .zs-work-primary");
           submit.click();submit.click();
-          assert(pub.status!=="running" && !pub.arxivPlan && pub.messages.at(-1).arxiv?.state==="running","immediate local submission, chat stays available");
-          await check(()=>pub.messages.findLast(m=>m.arxiv)?.arxiv.state!=="running","arXiv tool result");
+          const importedThread=library.view.state().session;
+          assert(importedThread!==pub && !pub.arxivPlan && importedThread.remoteId===null,"new arXiv conversation");
+          assert(importedThread.status!=="running" && !importedThread.arxivPlan && importedThread.messages.at(-1).arxiv?.state==="running","immediate local submission, chat stays available");
+          await check(()=>importedThread.messages.findLast(m=>m.arxiv)?.arxiv.state!=="running","arXiv tool result");
           S.generate=originalGenerate;
-          assert(!decisions && pub.messages.filter(m=>m.arxiv).length===1,"no chat completion for deterministic choices");
-          const card=pub.messages.findLast(m=>m.study?.arxiv==="2401.00010v1");
-          assert(card,"agent returned task "+pub.messages.at(-1)?.text);
+          assert(!decisions && importedThread.messages.filter(m=>m.arxiv).length===1,"no chat completion for deterministic choices");
+          const card=importedThread.messages.findLast(m=>m.study?.arxiv==="2401.00010v1");
+          assert(card,"agent returned task "+importedThread.messages.at(-1)?.text);
           const firstRun=S.studyJob(card);
           await firstRun.done;
           const imported=firstRun.ctx.parent;
@@ -1055,23 +1072,25 @@ Shared MIME-info Database
           await library.view.act("send","诊断这次翻译任务并帮我续跑");
           const retried=S.studyJob(card);
           await retried.done;
-          const answer=pub.messages.findLast(m=>m.toolEvents);
+          const answer=importedThread.messages.findLast(m=>m.toolEvents);
           assert(answer.toolEvents.map(e=>e.tool).join()==="task_read,task_control,task_control" &&
             answer.toolEvents.every(e=>e.status==="completed"),"diagnostic tool results "+JSON.stringify(answer));
           assert(metadata===1 && retried!==firstRun && retried.result?.parentID===imported.id &&
             imported.getAttachments().length===2 && card.study.result===retried.result.key,"retried from conversation "+retried.error);
           await v.act("send","在阅读页导入并翻译 2401.00010v1");
-          const readerTask=first.messages.findLast(m=>m.study?.arxiv==="2401.00010v1");
-          assert(readerTask,"reader launched task "+first.messages.at(-1)?.text);
+          const readerThread=v.state().session;
+          const readerTask=readerThread.messages.findLast(m=>m.study?.arxiv==="2401.00010v1");
+          assert(readerThread!==first && readerTask,"reader launched task "+first.messages.at(-1)?.text);
           const reused=S.studyJob(readerTask);
           await reused.done;
           assert(metadata===1 && first.messages.findLast(m=>m.toolEvents)?.toolEvents.map(e=>e.tool).join()==="arxiv_import,translation_start" &&
             reused.result?.id===retried.result.id && imported.getAttachments().length===2,"reader reuses PDF without new requests "+reused.error);
           await v.act("send","/诊断");
-          assert(first.messages.at(-1).text.includes("托管 OpenCode") && first.messages.at(-1).text.includes("原文已缓存") &&
-            !first.messages.at(-1).text.includes("synthetic-test"),"offline report");
+          assert(readerThread.messages.at(-1).text.includes("托管 OpenCode") && readerThread.messages.at(-1).text.includes("原文已缓存") &&
+            !readerThread.messages.at(-1).text.includes("synthetic-test"),"offline report");
           await v.act("send","/重连");
           assert(S.managedStatus().state==="未启动","reconnect while idle");
+          await library.view.act("select",pub.id);
           await library.view.act("send","请帮忙清点藏书");
           assert(pub.messages.at(-1).trace?.length===1 && pub.messages.at(-1).text.includes("条文献"),"tools available after reconnect");
           await Zotero.Items.trashTx(imported.id);

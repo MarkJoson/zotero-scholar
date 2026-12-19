@@ -149,6 +149,8 @@
           if(phase){event.summary=phase;onPhase(phase);}
           else{
             event.status=result?.error?"error":"completed";
+            if(name==="translation_start" && result?.translationSession && result.translationSession!==session.id)
+              event.translationSession=result.translationSession;
             event.summary=S.describeToolResult(name,result);
           }
           answer.trace[index]=start+"\n"+event.summary;

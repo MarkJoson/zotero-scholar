@@ -35,8 +35,11 @@ async function submit(ctx,session,{plan,message}){
     if(!plan || session.arxivPlan!==plan)return;
     const data={...plan,id:S.parseArxiv(plan.id)};
     delete session.arxivPlan;
-    if(session.pending)S.store.promote(ctx.key,session);
-    if(!session.messages.length)session.title="arXiv · "+data.id;
+    if(data.mode==="translate")session=S.newTranslationSession(ctx,session,data.id);
+    else{
+      if(session.pending)S.store.promote(ctx.key,session);
+      if(!session.messages.length)session.title="arXiv · "+data.id;
+    }
     message={role:"assistant",agent:"translator",local:true,arxiv:data,text:"arXiv "+data.id+" · "+describe(data)};
     session.messages.push(message);
   }
@@ -52,7 +55,7 @@ async function submit(ctx,session,{plan,message}){
       throw Error("保存位置已变化，请重新选择分类。");
     const translate=data.mode==="translate";
     const result=await S.agents.delegate(translate?"translation_start":"arxiv_import",
-      {ctx,session,collection,selected:[],signal:control.signal,progress,importRequest:true},
+      {ctx,session,translationSession:translate?session:undefined,collection,selected:[],signal:control.signal,progress,importRequest:true},
       {arxiv:data.id,refresh:data.refresh,addOriginal:data.mode==="original" || translate && data.english});
     if(result.error)throw Error(result.error);
     Object.assign(data,{state:"done",created:result.created,paperKey:result.paperKey,title:result.title,version:result.arxiv,
@@ -99,7 +102,7 @@ function form(doc,session,api){
     plan.mode=mode;
     for(const b of tabs.children)b.setAttribute("aria-pressed",String(b.value===mode));
     english.hidden=mode!=="translate";
-    tip.textContent=mode==="translate"?"只取 LaTeX 源码，翻译正文和图表标题。表格内容、公式、定义和定理保留原文。默认只挂中文 PDF。":
+    tip.textContent=mode==="translate"?"在新会话中翻译。只取 LaTeX 源码，翻译正文和图表标题。表格内容、公式、定义和定理保留原文。默认只挂中文 PDF。":
       mode==="original"?"保存题录和英文 PDF，优先复用本地缓存。":"保存题录，已有条目会复用。";
   }
   for(const [key,label] of Object.entries(modes)){

@@ -122,7 +122,7 @@ S.forgetStudy=message=>{
 S.stopStudy=()=>{for(const job of jobs.values())job.abort.abort();jobs.clear();};
 S.startStudy=(ctx,kind,opts,retry)=>{
   const project=S.store.liveProject(ctx.key);
-  const session=ctx.session || ctx.view?.state().session || project.sessions.find(s=>s.id===project.active) ||
+  let session=ctx.session || ctx.view?.state().session || project.sessions.find(s=>s.id===project.active) ||
     project.composer || S.store.compose(ctx.key,ctx.libraryID?"opencode":"chat","default");
   if(retry && !session.messages.includes(retry))throw Error("会话已切换，请返回原会话重试。");
   const parent=ctx.parent;
@@ -135,6 +135,8 @@ S.startStudy=(ctx,kind,opts,retry)=>{
     ctx.study?.reveal(current.id);return current;
   }
   const config=S.config();
+  if(kind==="full" && !retry && !opts.saved)
+    session=ctx.translationSession || S.newTranslationSession(ctx,session,ctx.title);
   const old=retry && jobs.get(retry.study.id);
   const prior=retry?.study;
   const id=prior?.id && (!old || old.message===retry)?prior.id:Zotero.Utilities.randomString(18);
@@ -150,7 +152,7 @@ S.startStudy=(ctx,kind,opts,retry)=>{
     main:opts.main,mainChoices:prior?.mainChoices};
   if(session.pending)S.store.promote(ctx.key,session);
   if(!retry){
-    if(!session.messages.length)session.title=labels[kind]+" · "+ctx.title.slice(0,26);
+    if(!session.messages.length && kind!=="full")session.title=labels[kind]+" · "+ctx.title.slice(0,26);
     session.messages.push(message);
   }
   const job={id,kind,message,thread:session,handoff:ctx.handoff,hint:opts.hint,owner:session.id,ctx:context,opts,win:ctx.win,label:labels[kind],config,abort,signal:abort.signal,

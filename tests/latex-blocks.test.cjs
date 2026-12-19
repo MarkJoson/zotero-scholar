@@ -133,7 +133,7 @@ test("a cancelled repair trial restores the adopted translation, layout and diag
   const job=Object.assign(task(),{ctx:{parent:{}},refresh(){}});
   job.config.managed={};
   job.opts.repair=true;
-  const app={endpoint(){},store:{touch(){},liveProject:()=>({sessions:[session]}),create:()=>session},
+  const app={endpoint(){},store:{touch(){},createLive:()=>session},
     agents:{async invoke(a,b,c,{compile}){
       await compile({x:"未采用的试排"},{fig:"move"});
       job.controller.abort();

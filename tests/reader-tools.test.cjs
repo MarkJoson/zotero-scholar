@@ -107,10 +107,11 @@ test("requesting the paper in the reader uses the correct parent and no separate
   S.parseArxiv=id=>id;
   S.arxivID=()=>"2401.16889v2";
   S.startStudy=(context,kind,opts)=>{
-    launches.push({context,kind,opts});return {id:"job",phase:"读取文献",ctx:context,opts};
+    launches.push({context,kind,opts});return {id:"job",owner:"translation",thread:{title:"全文翻译"},phase:"读取文献",ctx:context,opts};
   };
   const receipt=await S.agents.delegate("translation_start",{session,ctx},{arxiv:"2401.16889"});
   assert.equal(receipt.paperKey,parent.key);
+  assert.equal(receipt.translationSession,"translation");
   assert.ok(receipt.background && !receipt.originalAttached);
   assert.equal(launches[0].opts.arxiv,"2401.16889v2");
   assert.equal(launches[0].context.session,session);

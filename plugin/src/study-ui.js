@@ -160,7 +160,8 @@ S.studyDock=ctx=>{
   function open(kind,initial){
     const entry=[...slots.values()].reverse().find(s=>s.message.study.kind===kind &&
       (!initial || s.message.study.parent===initial.parent?.key));
-    if(entry && !initial && !(kind==="margin" && ctx.selection))return reveal(entry.message.study.id);
+    if(entry && !initial && !(kind==="margin" && ctx.selection) && (kind!=="full" || entry.job?.running))
+      return reveal(entry.message.study.id);
     showPlan(kind,initial);
   }
   function toolbar(){
@@ -310,7 +311,7 @@ S.studyDock=ctx=>{
           "只下载 LaTeX 源码。翻译正文和图表标题，保留表格内容、图内文字、公式、定义和定理原文。用本地编译稿核对排版。":
           "仅重排可提取文字，会丢失图表和原版面。需要保留版式时，请从文库导入带版本的 arXiv 论文并使用源码翻译。";};
         picker.addEventListener("change",explain);explain();box.append(info);
-        help="";
+        help="确认后将在新会话中翻译。";
       }
       const instruction=requirements(box,kind==="full"?"翻译要求":"旁注要求");
       const name=kind==="full"?"全文翻译":cfg.managed?"OpenCode":"对话";

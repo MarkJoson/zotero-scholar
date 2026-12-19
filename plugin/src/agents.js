@@ -99,9 +99,13 @@ function perform(ctx,session,name,arg="",message){
 }
 function runCommand(ctx,session,command,arg,text,keepDraft,message){
   if(command.forward)return invoke(command.agent,command.action,{ctx,session},arg);
-  if(session.pending)S.store.promote(ctx.key,session);
-  if(!session.messages.length)session.title=command.name+" · "+ctx.title.slice(0,26);
   if(!keepDraft)session.draft="";
+  if(command.openSession){
+    session=command.openSession(ctx,session,arg);
+    if(!session){S.store.touch();S.refreshStudySessions();return true;}
+  }
+  if(session.pending)S.store.promote(ctx.key,session);
+  if(!command.openSession && !session.messages.length)session.title=command.name+" · "+ctx.title.slice(0,26);
   session.messages.push({role:"user",text,local:true,to:command.agent});
   S.store.touch();
   S.refreshStudySessions();

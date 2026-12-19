@@ -1092,12 +1092,22 @@
         setText(node.trace.lastChild,m.trace.join('\n'));
       }
       if(timed)setText(node.duration,'· 用时 '+(m.durationMs<100?'< 0.1':(m.durationMs/1000).toFixed(1))+' 秒');
-      if(node.results!==m.results || node.plan!==m.proposal || node.done!==m.proposal?.done){
+      const links=[...new Set((m.toolEvents || []).map(e=>e.translationSession).filter(Boolean))]
+        .map(findSession).filter(s=>s && !s.archived);
+      const linkKey=JSON.stringify(links.map(s=>[s.id,s.title]));
+      if(node.links!==linkKey || node.results!==m.results || node.plan!==m.proposal || node.done!==m.proposal?.done){
+        node.links=linkKey;
         const plan=m.proposal;
         node.results=m.results;node.plan=plan;node.done=plan?.done;
         clearNode(node.catalog);
         const sessionID=renderSessionId;
         const choose=choice=>act('catalog',{index:node.index,choice,sessionID});
+        for(const s of links){
+          const b=btn('','zs-result zs-open-translation');
+          add(b,add(el('span',null,'打开翻译会话'),el('small',null,s.title)),icon('arrow'));
+          b.onclick=()=>act('select',s.id);
+          node.catalog.append(b);
+        }
         (m.results || []).forEach((item,i)=>{
           const b=btn('','zs-result');
           b.title=(item.id?'导入选项 · ':'定位文献 · ')+item.title;

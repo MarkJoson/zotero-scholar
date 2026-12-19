@@ -1,6 +1,6 @@
 (function(S){
   "use strict";
-  S.version="0.15.7";
+  S.version="0.15.8";
   S.toolRouter=tools=>{
     const sessions=new Map();
     let stopped=false;
