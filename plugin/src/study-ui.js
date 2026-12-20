@@ -25,12 +25,15 @@ const style=`
 .zs-arxiv-card .zs-work-error:empty{display:none}
 .zs-arxiv-card .zs-work-actions{border-top:0}
 .zs-study-message .zs-arxiv-card{margin-bottom:0}
-.zs-dock,.zs-work-head,.zs-work-actions,.zs-work-check,.zs-work-line{display:flex;align-items:center;gap:6px}
-.zs-dock{padding:6px 10px;flex-wrap:wrap;gap:1px;justify-content:space-evenly;border-bottom:1px solid var(--zs-line);background:var(--zs-panel)}
-.zs-dock:empty{display:none}
-.zs-ui .zs-dock button svg{color:var(--zs-accent)}
-.zs-ui .zs-dock .zs-has-work{background:var(--zs-accent-soft);color:var(--zs-accent-ink)}
- .zs-chat:has(.zs-plan) .zs-empty{display:none}
+.zs-work-head,.zs-work-actions,.zs-work-check,.zs-work-line{display:flex;align-items:center;gap:6px}
+.zs-task-form:empty{display:none}
+.zs-task-form{min-height:0;max-height:42%;overflow:auto;margin:0 12px 5px;scrollbar-width:thin}
+.zs-task-form:not(:empty)+.zs-task-strip{display:none}
+.zs-shell:has(.zs-task-form:not(:empty)) .zs-empty{display:none}
+.zs-task-form :is(.zs-plan,.zs-choice-card,.zs-arxiv-card){margin:0}
+.zs-task-form .zs-work-body{max-height:none}
+.zs-task-form .zs-work-actions{background:var(--zs-panel);position:sticky;bottom:0}
+.zs-task-form .zs-work{overflow:visible}
 .zs-study-message,.zs-plan{margin:4px 0 18px;min-width:0}
 .zs-work{border:1px solid var(--zs-line);background:var(--zs-panel);color:var(--zs-ink);border-radius:14px;font-size:13px;overflow:hidden}
 .zs-work-head{padding:11px 12px;gap:7px}
@@ -106,7 +109,6 @@ const style=`
 .zs-work-live .zs-activity{white-space:normal;min-width:0}
 .zs-work-clock{flex:none;font-size:12px;font-variant-numeric:tabular-nums;color:var(--zs-muted)}
 .zs-work-receipt{margin-right:auto;color:var(--zs-accent-ink);font-size:12px}
-@container (max-width:330px){.zs-dock button{padding:4px;font-size:11px;gap:3px}}
 `;
 // Merge host operations and agent turns by start time, keeping equal-time
 // preambles before their tools. A turn's final answer lives outside its log.
@@ -147,15 +149,13 @@ S.studyDock=ctx=>{
     };
     return b;
   }
-  const dock=el("div","zs-dock");
-  const chat=root.querySelector(".zs-chat");
-  chat.before(dock);
-  const css=el("style","",style);
+  const chat=root.querySelector(".zs-chat"),form=root.querySelector(".zs-task-form");
+  const css=el("style","",style+S.taskDock.css);
   root.append(css);
   let currentSession,planNode;
   const slots=new Map();
+  const strip=S.taskDock.mount(ctx,{chat,el,sym,button,reveal});
   function dispose(slot){
-    win.clearInterval(slot.clock);
     slots.delete(slot.message);
   }
   function clearPlan(){
@@ -164,6 +164,7 @@ S.studyDock=ctx=>{
   function reveal(id){
     const slot=[...slots.values()].find(s=>s.message.study.id===id);
     if(!slot)return;
+    strip.focus(id);
     if(slot.collapsed){slot.collapsed=false;paint(slot);}
     slot.root.scrollIntoView({block:"nearest"});
   }
@@ -178,9 +179,9 @@ S.studyDock=ctx=>{
     const parent=initial?.parent || ctx.parent;
     clearPlan();
     const plan={kind,selection:ctx.selection && {...ctx.selection},parent,arxiv:kind==="full" && (initial?.arxiv || S.arxivID(parent)),page,initial};
-    planNode=el("article","zs-plan");planNode.dataset.kind=kind;chat.append(planNode);
+    planNode=el("article","zs-plan");planNode.dataset.kind=kind;form.append(planNode);
     paint({root:planNode,plan});
-    chat.scrollTop=chat.scrollHeight;
+    planNode.querySelector("select,input")?.focus();
   }
   function open(kind,initial){
     const entry=[...slots.values()].reverse().find(s=>s.message.study.kind===kind &&
@@ -189,52 +190,40 @@ S.studyDock=ctx=>{
       return reveal(entry.message.study.id);
     showPlan(kind,initial);
   }
-  function toolbar(){
-    dock.replaceChildren();
-    if(ctx.libraryID)return;
-    for(const [kind,label] of Object.entries(labels)){
-      const slot=[...slots.values()].reverse().find(s=>s.message.study.kind===kind);
-
-      const job=slot?.job;
-      const b=button(label,icons[kind],()=>open(kind),slot?"zs-has-work":"");
-      b.dataset.study=kind;b.title=label+(job?" · "+(job.running?job.phase:taskStatus(job)):"");
-      dock.append(b);
-    }
-  }
   function sync(session,nodes){
     if(currentSession!==session){
       currentSession=session;
       clearPlan();
       for(const slot of slots.values())dispose(slot);
     }
-    let changed=false;
     for(const slot of slots.values()){
-      if(slot.root.parentNode!==chat){dispose(slot);changed=true;}
+      if(slot.root.parentNode!==chat){dispose(slot);}
     }
     session.messages.forEach((message,i)=>{
       if(!message.study)return;
       const live=S.studyJob(message);
       let slot=slots.get(message);
       if(slot && slot.root===nodes[i].root){
-        if(slot.job===live && slot.result===message.study.result)return;
+        if(slot.job===live && slot.result===message.study.result && slot.error===message.study.error && slot.status===message.study.status)return;
+        slot.error=message.study.error;slot.status=message.study.status;
         slot.job=live;slot.result=message.study.result;
-        paint(slot);changed=true;return;
+        paint(slot);return;
       }
       if(slot)dispose(slot);
       slot={message,job:live,root:nodes[i].root,result:message.study.result};
-      slots.set(message,slot);paint(slot);changed=true;
+      slots.set(message,slot);paint(slot);
     });
-    if(changed || dock._session!==session){dock._session=session;toolbar();}
-    if(planNode && chat.lastChild!==planNode)chat.append(planNode);
+    strip.sync(session,slots);
   }
   function refresh(job){
     const slot=slots.get(job.message);
     if(!slot || slot.job!==job)return;
     const top=chat.scrollTop,stick=chat.scrollHeight-top-chat.clientHeight<48;
-    paint(slot);toolbar();
+    paint(slot);strip.sync(currentSession,slots);
     chat.scrollTop=stick?chat.scrollHeight:top;
   }
   function paint(slot){
+    if(slot.message?.choice)return;
     const previous=slot.root.querySelector(".zs-work-body");
     const top=previous?.scrollTop || 0;
     const stick=previous && previous.scrollHeight-previous.clientHeight-top<32;
@@ -251,9 +240,19 @@ S.studyDock=ctx=>{
     const {job,message,plan:setupPlan}=slot;
     const info=message?.study;
     const mode=info?.kind || setupPlan.kind;
+    if(mode==="custom" || mode==="library"){
+      const entry=el("div","zs-role");
+      entry.append(sym("summarize"),button(info.title || "查看计划","",()=>strip.focus(info.id,true)));
+      slot.root.replaceChildren(entry);
+      if(info.timeline?.length || info.activity?.length){
+        const timeline=slot.timeline ||= el("div","zs-steps");
+        S.renderStudyTimeline(timeline,info);slot.root.append(timeline);
+      }
+      if(info.error)slot.root.append(el("div","zs-work-error",info.error));
+      return;
+    }
     const sheet=el("section","zs-work"),head=el("div","zs-work-head"),body=el("div","zs-work-body"),
       actions=el("div","zs-work-actions");
-    win.clearInterval(slot.clock);
     sheet.append(head,body,actions);
     slot.root.replaceChildren(sheet);
     const render=()=>paint(slot);
@@ -434,53 +433,17 @@ S.studyDock=ctx=>{
         list.append(box);
       }
     }
-    function runningPanel(job){
-      const p=job.writeProgress;
-      const live=el("div","zs-work-live"),phase=el("span","zs-activity"),elapsed=el("span","zs-work-clock");
-      phase.setAttribute("role","status");
-      live.append(phase,elapsed);
-      const meter=el("progress");
-      const detail=el("small");
-      const tick=()=>{
-        const seconds=Math.max(0,Math.floor((Date.now()-(p?.started || job.started))/1000));
-        elapsed.textContent=Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0");
-        const fraction=p?p.done/p.total:job.fraction;
-        if(fraction!=null && Number.isFinite(fraction))meter.value=fraction;
-        else meter.removeAttribute("value");
-        const t=job.translation;
-        if(t && !t.finished){
-          const hints=["并发 "+t.active+" / "+t.limit];
-          if(t.cached)hints.push("复用 "+t.cached+(t.blocks?" 处译文":" 个片段"));
-          if(t.until>Date.now())hints.push(Math.ceil((t.until-Date.now())/1000)+" 秒后重试");
-          else if(t.completed>=t.limit && t.done<t.total){
-            const left=(Date.now()-t.started)*(t.total-t.done)/t.completed;
-            hints.push("翻译约剩 "+(left<60000?Math.ceil(left/1000)+" 秒":Math.ceil(left/60000)+" 分钟"));
-          }
-          detail.textContent=hints.join(" · ");
-        }else detail.textContent="可以继续提问或切换会话。";
-        const text=p?"正在"+p.action+(job.kind==="migration"?"批注与笔记":"批注")+" · "+p.done+" / "+p.total:
-          job.signal.aborted?"正在停止":job.phase;
-        if(phase.textContent!==text){
-          phase.textContent=text;meter.setAttribute("aria-label",text);
-        }
-      };
-      tick();
-      slot.clock=win.setInterval(tick,1000);
-      body.append(live,meter,detail);
-    }
-    if(mode!=="margin" && !setupPlan)sheet.classList.add("zs-translation");
-    head.append(sym(icons[mode]),el("strong","",!setupPlan?(S.agents.label(message.agent) || labels[mode]):labels[mode]));
+    if(!setupPlan)sheet.classList.add("zs-translation");
+    head.append(sym(icons[mode]),el("strong","",labels[mode]));
     if(setupPlan){
       head.append(button("取消","close",clearPlan));
       setup();return;
     }
     const omissions=info.untranslated ?? !!info.samples?.inline_fallback;
-    const status=job?taskStatus(job):info.repairError?"等待处理":info.status==="进行中"?"已中断":
-      omissions && info.status==="已完成"?"部分未译":info.status;
     if(omissions)sheet.dataset.error="true";
     const toggle=button(slot.collapsed?"展开":"收起","chevron",()=>{slot.collapsed=!slot.collapsed;render();});
     toggle.setAttribute("aria-expanded",String(!slot.collapsed));
-    head.append(el("span","zs-task-state",status));
+
     if(mode!=="margin"){
       const copy=button("","copy",()=>{
         Zotero.Utilities.Internal.copyTextToClipboard(S.reportText(message));
@@ -492,6 +455,9 @@ S.studyDock=ctx=>{
       head.append(copy);
     }
     head.append(toggle);
+    const planLink=button("计划","summarize",()=>strip.focus(info.id,true));
+    planLink.title="在输入框上方查看计划";
+    head.append(planLink);
     if(!S.studyBusy(message)){
       const remove=button("","delete",()=>S.confirmDeletion(ctx,remove.getBoundingClientRect(),currentSession,message),"zs-delete-record");
       remove.append(el("span","","删除"));
@@ -515,12 +481,11 @@ S.studyDock=ctx=>{
     }
     if(info.choice)body.append(el("small","","用户选择 · "+info.choice+(info.instruction?" · "+info.instruction:"")));
     const steps=info.stages;
-    const canAct=!S.studyBusy(message);
+    const canAct=!S.studyBusy(message) && !info.forkOwner && !currentSession.archived;
     const retryAt=(stage,options)=>S.retryStudy(ctx,currentSession,message,stage,options);
     if(canAct && info.result && info.mode==="tex" && info.edition && omissions){
       body.append(el("div","zs-repair-error","部分段落在 PDF 中仍为原文。可复用已存译稿，仅修复漏译处。"));
-      action("修复漏译","edit",()=>S.recompile({...ctx,session:currentSession},info,
-        "仅修复暂用原文和原样返回的段落。优先修正已有译文的公式、引用和格式，复编并报告剩余漏译。"));
+      action("修复漏译","edit",()=>S.repairOmissions({...ctx,session:currentSession},info));
     }
     function chooseMain(changing){
       const box=el("div","zs-work-card"),options=el("div","zs-main-list");
@@ -540,45 +505,15 @@ S.studyDock=ctx=>{
     }
     if(steps){
       const choosing=steps[0]?.state==="choice" || slot.changeMain;
-      const list=el("ol","zs-stage-list");
-      for(const [i,step] of steps.entries()){
-        if(choosing && i>0)break;
-        const line=el("li","zs-stage");
-        line.dataset.state=step.state;
-        line.dataset.stage=step.key;
-        const mark=el("span","zs-stage-mark",step.state==="waiting"?"!":String(i+1));
-        if(step.state==="done")mark.replaceChildren(sym("check"));
-        const text=el("div");
-        const label=step.key==="translate" && info.saved?"读取已存译稿":
-          step.key==="compile" && info.mode!=="tex"?"生成阅读版":S.translationStages.labels[step.key];
-        text.append(el("strong","",label));
-        const note={invalid:"旧结果已作废",waiting:"已暂停，等待处理",running:"进行中",pending:"待执行"}[step.state] ||
-          step.summary || (step.state==="skipped"?"已跳过":"已完成");
-        text.append(el("small","",note));
-        if(step.key==="source"){
-          if(info.download)text.append(el("small","",info.download.id+" · "+info.download.origin));
-          if(info.main)text.append(el("small","zs-main-path",(info.mainReason || "主文件")+" · "+info.main));
-        }
-        line.append(mark,text);
-        if(canAct && !choosing && step.key==="source" && info.main && info.mainChoices?.length>1 && !info.saved){
-          line.append(button("更换","",()=>{slot.changeMain=true;render();}));
-        }
-        if(canAct && !choosing && (step.state==="done" && step.key!=="publish" || step.state==="waiting")){
-          const paid=step.key==="translate" && step.state==="done" && !info.saved;
-          const b=button(paid?"重新翻译":"重试","refresh",()=>retryAt(step.key));
-          b.title=paid?"重新请求全文翻译服务，会产生费用。后续阶段作废。":"从「"+label+"」重试，后续阶段作废。";
-          b.setAttribute("aria-label","重试"+label);
-          line.append(b);
-        }
-        list.append(line);
+      if(canAct && !choosing && info.main && info.mainChoices?.length>1){
+        const source=el("div","zs-work-line");
+        source.append(el("small","zs-main-path","主文件 · "+info.main),button("更换","edit",()=>{slot.changeMain=true;render();}));
+        body.append(source);
       }
-      body.append(list);
       if(canAct && choosing){
         if(slot.changeMain)action("取消","close",()=>{slot.changeMain=false;render();});
         return chooseMain(slot.changeMain);
       }
-      if(canAct && steps.some(s=>s.state==="done" && s.key!=="publish"))
-        body.append(el("small","","重试会作废后续结果，保留已有附件。"+(steps.some(s=>s.key==="translate" && s.state==="done") && !info.saved?"重新翻译会计费。":"")));
     }
     const stats=job?.translation || info.requests;
     if(stats?.requests){
@@ -630,6 +565,10 @@ S.studyDock=ctx=>{
       S.renderStudyTimeline(timeline,info);
       body.append(timeline);
     }
+    if(info.forkOwner || currentSession.archived){
+      if(info.summary)body.append(el("div","zs-diagnosis",info.summary));
+      return;
+    }
     const parent=job?.ctx.parent || Zotero.Items.getByLibraryAndKey(info.library,info.parent);
     function balanceOption(){
       if(!info.balanceAvailable || !parent || parent.deleted)return;
@@ -638,6 +577,11 @@ S.studyDock=ctx=>{
     }
     const restart=()=>showPlan(mode,mode==="migration"?null:ctx.libraryID?{parent,arxiv:info.arxiv}:null);
     const retry=()=>S.retryStudy(ctx,currentSession,message);
+    if(info.status==="待采用"){
+      body.append(el("div","zs-diagnosis","修订稿已生成，打开计划查看与已采用版的差异。"));
+      action("查看修订稿","page",()=>strip.focus(info.id,true),true);
+      return;
+    }
     if(mode==="full" && canAct && (info.repairError || steps?.some(s=>s.state==="waiting"))){
       const stage=info.repairError?"repair":info.stage;
       const repair=stage==="repair";
@@ -649,6 +593,10 @@ S.studyDock=ctx=>{
       if(repair){
         body.append(el("small","","改好设置后继续，复用已存译稿。"));
         action("OpenCode 设置","settings",()=>S.settings(win,"oc"));
+        if(S.revisions?.latest(info) && !S.revisions.latest(info).result){
+          const revision=S.revisions.latest(info);
+          action("先入库 V"+revision.number,"page",()=>S.revisions.publish(ctx,currentSession,message,revision),"","入库中");
+        }
         if(steps?.some(s=>s.pdf))action("跳过修复并入库","page",()=>retryAt("repair",{resume:true,skip:true}));
       }else if(stage==="source" && info.mode==="tex" && info.diagnostic){
         action("OpenCode 设置","settings",()=>S.settings(win,"oc"));
@@ -704,23 +652,7 @@ S.studyDock=ctx=>{
       if(!result && !info.error && !info.summary && !S.tasks.canRestore(message))body.append(el("small","","历史记录 · "+(info.failed?"上次任务未完成。":"实时预览已结束。")));
       return;
     }
-      if(job.running || job.saving){
-        runningPanel(job);
-        if(job.saving || job.signal.aborted)return;
-        if(job.sourceRepair || job.repair?.status==="running"){
-          if(job.resume){
-            const note=el("textarea","zs-input");note.placeholder="补充排版指令…";
-            const field=job.sourceRepair?"sourceDirective":"hint";
-            note.value=job[field] || "";note.oninput=()=>{job[field]=note.value;};
-            body.append(note);
-            action("继续修复","arrow",()=>S.tasks.control(job,"resume",note.value),true);
-          }else if(job.pauseRequested)body.append(el("small","","当前步骤完成后暂停"));
-          else action("暂停修复","edit",()=>S.tasks.control(job,"pause"));
-          body.append(el("small","",job.sourceRepair?"原稿修复过程保存在当前会话。":"可在论文会话列表查看修复记录。"));
-        }
-        if(!job.committing)action("停止","stop",()=>S.tasks.control(job,"stop"));
-        return;
-      }
+      if(job.running || job.saving)return;
       if(job.caption)body.append(el("small","",job.caption));
       const report=job.report;
       if(job.repairError)body.append(el("div","zs-repair-error","OpenCode 修复未完成 · "+job.repairError));
@@ -804,10 +736,12 @@ S.studyDock=ctx=>{
       if(job.result)action("打开中文 PDF","page",()=>Zotero.Reader.open(job.result.id),true,"打开中");
   }
   const dockAPI={open,configure:showPlan,clearPlan,sync,refresh,reveal,
+    taskId:strip.current,
+    templates:()=>S.templateUI.open(ctx,currentSession),
     dismiss(kind,session){if(currentSession===session && planNode?.dataset.kind===kind)clearPlan();},
     destroy(){
     for(const slot of slots.values())dispose(slot);
-    unsubscribe();clearPlan();dock.remove();css.remove();
+    unsubscribe();strip.destroy();clearPlan();css.remove();
   }};
   const unsubscribe=S.tasks.subscribe(refresh);
   return dockAPI;

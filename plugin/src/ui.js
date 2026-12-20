@@ -12,7 +12,7 @@
     read:["page","读取文件"],ls:["folder","查看目录"],grep:["search","检索正文"],catalog:["search","查询文库"],
     propose_note:["note","起草笔记"],propose_comment:["quote","起草批注"],
     repair_start:["edit","委托排版修复"],repair_decide:["check","选择试排版本"],repair_report:["search","读取排版报告"],repair_read:["page","查看修复目标"],repair_apply:["edit","试排并复验"],
-    migration_preview:["migration","委托迁移批注与笔记"],translation_start:["translate","委托全文翻译"],translation_read:["page","查阅原译文"],translation_draft:["translate","委托翻译 Agent 补译"]
+    migration_preview:["migration","委托迁移批注与笔记"],translation_start:["translate","启动全文翻译"],translation_read:["page","查阅原译文"],translation_draft:["translate","定向补译"]
   };
   const states={running:"进行中",completed:"已完成",stopped:"已停止",error:"失败",failed:"失败"};
   const format=value=>typeof value==="string"?value:JSON.stringify(value,null,2);
@@ -603,7 +603,7 @@
     var chatEl, emptyEl, emptyTitle, emptyHint;
     let steering,steerTo,steerButton,steerTip,lanes=[];
     const recipients=new WeakMap();
-    var composer, statusEl, textarea, backendSel, effortSel, stopBtn, sendBtn;
+    var composer, taskForm, statusEl, textarea, backendSel, effortSel, stopBtn, sendBtn;
     var attachBtn, pinnedEl, pinnedSig = null;
     var newMenu, newChatBtn, newAgentBtn;
     var historyEl, historySearch, historyList, filterBtns = {}, historyCloseBtn;
@@ -896,6 +896,7 @@
       chatEl.appendChild(emptyEl);
 
       /* Composer */
+      taskForm=el("div","zs-task-form");
       composer = el('div', 'zs-composer');
       statusEl = el('div', 'zs-status');
       statusEl.setAttribute('role', 'status');
@@ -905,8 +906,9 @@
       textarea.setAttribute('aria-label', '对话输入');
       textarea.setAttribute('placeholder', '就当前论文提问…');
       textarea.addEventListener('input', function () {
+        if(!lanes.length && steering.hidden && textarea.value.trim())recipients.set(lastSession,{id:"chat"});
         act('draft', textarea.value);
-        if(!textarea.value.trim() && !steerTo.value && lanes.length){
+        if(!textarea.value.trim() && (!steerTo.value || steerTo.value==="chat" && !recipients.get(lastSession)?.explicit)){
           recipients.delete(lastSession);
           updateComposer(lastSession);
         }
@@ -914,7 +916,7 @@
       });
       textarea.addEventListener('keydown', function (e) {
         if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
-        if(lastSession.status==="running" && lanes.length){
+        if(steeringActive()){
           e.preventDefault();steerNow();return;
         }
         if (!canSend()) return;
@@ -971,12 +973,32 @@
         const rect=agentBtn.getBoundingClientRect();
         placeContextMenu(rect.left,rect.top,true);
       };
-      add(composerRow, mode, agentBtn,library?null:pageBtn, el('span', 'zs-spacer'), effortWrap, stopBtn, sendBtn);
+      const createTask=iconBtn("创建任务","add","zs-create-task");
+      createTask.onclick=()=>{
+        closePopups();
+        const handler=(title,iconName,fn)=>{
+          const item=menuItem(title,"",()=>{closePopups();fn();});
+          item.firstChild.prepend(icon(iconName,15));
+          contextMenu.append(item);
+        };
+        handler("全文翻译","translate",()=>act("command","翻译"));
+        handler("迁移批注与笔记","migration",()=>act("command","迁移"));
+        if(!library)handler("段落旁注","note",()=>act("command","旁注"));
+        else {
+          handler("批量标记","tag",()=>act("choice",{kind:"tag"}));
+          handler("加入分类","folder",()=>act("choice",{kind:"folder"}));
+        }
+        handler("自定义任务与模板","summarize",()=>api.study?.templates());
+        const box=createTask.getBoundingClientRect();
+        placeContextMenu(box.left,box.top,true);
+        contextMenu.firstChild.focus();
+      };
+      add(composerRow, createTask, mode, agentBtn,library?null:pageBtn, el('span', 'zs-spacer'), effortWrap, stopBtn, sendBtn);
       steerTo=el("select");
       steerTo.setAttribute("aria-label","引导对象");
       steerTo.onchange=()=>{
         if(steerTo.value)recipients.set(lastSession,{id:steerTo.value,explicit:true});
-        updateSteerTip();updateSendDisabled();
+        updateComposer(lastSession);
       };
       steerButton=btn("引导","zs-steer");
       steerButton.onclick=steerNow;
@@ -984,7 +1006,7 @@
       steering=add(el("div","zs-steering"),steerTo,steerTip,steerButton);
       add(composer, statusEl, steering, textarea, composerRow);
 
-      add(shell, headEl, switchRow, renameRow, chatEl, library?commands:contextEl, composer);
+      add(shell, headEl, switchRow, renameRow, chatEl, library?commands:contextEl, taskForm, composer);
 
       if(library)commands.before(pinnedEl);
 
@@ -1120,6 +1142,7 @@
       updateSelection(selection, session);
 
       var switched = renderSessionId !== (session ? session.id : null);
+      if(switched)root.querySelector(".zs-template-sheet")?.remove();
       var chatTop = chatEl.scrollTop;
       var chatStick = (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 56;
       renderSessionId = session ? session.id : null;
@@ -1192,14 +1215,15 @@
       for (var j = 0; j < msgs.length; j++) {
         var m = msgs[j] || {};
         var node = msgNodes[j];
+        const taskReceipt=m.study && !m.choice;
         if (!node) {
-          node = m.study || m.arxiv?{root:el("article","zs-study-message"),index:j,receipt:m}:createMsgNode(j);
+          node = taskReceipt || m.arxiv?{root:el("article","zs-study-message"),index:j,receipt:m}:createMsgNode(j);
           msgNodes.push(node);
           chatEl.appendChild(node.root);
         }
         node.index=j;
         if(m.arxiv)S.arxivCard.receipt(node.root,m,session,api);
-        else if(!m.study){
+        else if(!taskReceipt){
           show(node.root,!delivered.has(m.guide?.id));
           updateMsgNode(node, m, session ? session.backend : 'chat');
         }
@@ -1211,7 +1235,7 @@
         optionForm?.remove();
         optionForm=plan && (session.arxivPlan?S.arxivCard:S.choiceCards).form(doc,session,api);
       }
-      if(optionForm && chatEl.lastChild!==optionForm)chatEl.append(optionForm);
+      if(optionForm && taskForm.lastChild!==optionForm)taskForm.append(optionForm);
     }
 
     function stopClock(){
@@ -1394,7 +1418,7 @@
           updateSendDisabled();focusComposer();
         };
       }
-      show(node.cancelGuide,m.guide?.state==="queued");
+      show(node.cancelGuide,["queued","deferred"].includes(m.guide?.state));
       show(node.restoreGuide,!lastSession.archived && ["missed","interrupted"].includes(m.guide?.state));
       const timed=!isUser && !m.partial && !m.local && Number.isFinite(m.durationMs);
       show(node.duration,timed);
@@ -1463,6 +1487,20 @@
       show(node.tools.children[1], !isUser && !m.partial && !m.failed);
       show(node.tools.children[2], !library && !m.choice && !m.partial && !m.failed &&
         !m.changes?.some(c=>!c.reply || S.changeAvailable(c)));
+      if(m.revisionRef && S.revisions){
+        const info=lastSession.messages.find(n=>n.study?.id===m.revisionRef.id)?.study;
+        const version=info && S.revisions.list(info).find(r=>r.edition===m.revisionRef.edition);
+        if(!node.revision){
+          node.revision=btn("","zs-tool");
+          node.tools.append(node.revision);
+        }
+        show(node.revision,!!version);
+        if(version){
+          setText(node.revision,"打开 V"+version.number);
+          node.revision.onclick=()=>S.buttonTask(node.revision,"打开中",()=>S.revisions.open(info,version))
+            .catch(e=>S.alert(doc.defaultView,e.message));
+        }
+      }else show(node.revision,false);
       const question=lastSession.messages[node.index-1];
       const canRetry=!isUser && !m.local && question?.role==="user" &&
         (!question.local || S.guidance?.retryable(question,m)) && (!m.partial || m.failed);
@@ -1525,14 +1563,14 @@
 
     function updateSteerTip(){
       const lane=lanes.find(l=>l.id===steerTo.value);
-      const tip=lane?{tool:"随下一次工具结果发送",follow:"当前回答结束后续问",batch:"仅影响后续批次"}[lane.mode]:"原任务结束，请选择目标";
+      const tip=steerTo.value==="chat"?"发送普通提问":lane?{tool:"随下一次工具结果发送",follow:"当前回答结束后续问",batch:"仅影响后续批次",defer:"下一次调用模型时送达"}[lane.mode]:"原任务结束，请选择目标";
       steerTo.title=lane?.name || tip;
       setText(steerTip,lane?.pending?"排队中 · "+lane.pending+" 条":tip);
       steerButton.title=tip;
     }
     function steerNow(){
       const text=textarea.value.trim();
-      if(!text || !steerTo.value)return;
+      if(!text || !steerTo.value || steerTo.value==="chat")return;
       act("steer",{id:steerTo.value,text});
       textarea.focus();
     }
@@ -1582,20 +1620,31 @@
     }
     function updateComposer(session) {
       lanes=S.guidance?.choices(session) || [];
-      show(steering,lanes.length && !session.archived);
+      const task=api.study?.taskId?.();
+      if(task)lanes.sort((a,b)=>Number(b.jobId===task)-Number(a.jobId===task));
       const selected=recipients.get(session);
-      const id=lanes.length?S.guidance.recipient(lanes,selected?.id,session.draft,selected?.explicit):"";
+      const writing=!!session.draft?.trim();
+      const chat=selected?.id==="chat" && session.status!=="running" && (writing || selected.explicit);
+      const preferred=selected?.explicit || writing?null:lanes.find(l=>l.jobId===task && task);
+      const id=chat?"chat":preferred?.id || (lanes.length?S.guidance.recipient(lanes,selected?.id,session.draft,selected?.explicit):"");
+      const stale=!!(writing && !id && selected?.id);
       if(id && id!==selected?.id)recipients.set(session,{id});
-      else if(!id && !session.draft?.trim())recipients.delete(session);
-      const sig=lanes.map(l=>l.id).join(",")+"|"+id;
+      else if(!id && !writing)recipients.delete(session);
+      show(steering,(lanes.length || stale) && !session.archived);
+      show(steerButton,session.status==="running");
+      const sig=lanes.map(l=>l.id).join(",")+"|"+id+"|"+session.status+"|"+stale;
       if(steerTo._signature!==sig){
         steerTo._signature=sig;steerTo.replaceChildren();
-        if(!id && lanes.length){
+        if(!id && (lanes.length || stale)){
           const option=el("option","","选择 Agent");
           option.value="";option.disabled=true;steerTo.append(option);
         }
+        if(lastSession.status!=="running"){
+          const normal=el("option","","普通提问");
+          normal.value="chat";steerTo.append(normal);
+        }
         for(const lane of lanes){
-          const option=el("option","",lane.name);
+          const option=el("option","","引导 · "+lane.name);
           option.value=lane.id;steerTo.append(option);
         }
         steerTo.value=id;
@@ -1634,7 +1683,7 @@
 
       show(stopBtn, !!(session && session.status === 'running'));
       show(sendBtn,session.status!=="running" || !lanes.length);
-      var ph = session.status==="running" && lanes.length?"输入补充要求，Enter 引导…":session.archived ? '会话已归档'
+      var ph = steeringActive()?"输入补充要求，Enter 引导…":session.archived ? '会话已归档'
           : session.messages.findLast(m=>m.study)?.study.kind==="migration" ? '追问迁移结果，或发送「确认迁移」…'
           : session.messages.some(m=>m.study?.kind==="full") ? '追问译文，或输入「/修复 具体要求」…'
           : library ? '检索文献、添加标签或整理分类…' : session.backend === 'opencode' ? '向 OpenCode 提问…'
@@ -1647,14 +1696,19 @@
       var s = lastSession;
       return !!(s && !s.archived && s.status !== 'running' && textarea.value.trim());
     }
+    function steeringActive(){
+      return !steering.hidden && steerTo.value!=="chat";
+    }
 
     function updateSendDisabled() {
-      sendBtn.disabled = !canSend();
-      if(steerButton)steerButton.disabled=!steerTo.value || !textarea.value.trim();
+      sendBtn.disabled = !canSend() || (steeringActive() && !steerTo.value);
+      sendBtn.title=steeringActive()?"引导选定任务":"发送普通提问";
+      if(steerButton)steerButton.disabled=!steerTo.value || steerTo.value==="chat" || !textarea.value.trim();
     }
 
     function sendNow() {
       if (!canSend()) return;
+      if(steeringActive())return steerNow();
       var text = textarea.value.trim();
       if (!text) return;
       act('send', text);
