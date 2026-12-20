@@ -98,6 +98,7 @@ test("a malformed batch never triggers new paid requests or shifts text between 
   assert.equal(job.translation.splits,0);
   assert.equal(job.translation.retries,0);
   assert.equal(cache.data.size,10);
+  assert.deepEqual(job.unaligned,[{ids:["b-10","b-11"],text:"合并的单元格"}]);
 });
 test("a 0.15.2 cache hit inside a batch is never resent",async()=>{
   const cache=disk(),job=task(1);

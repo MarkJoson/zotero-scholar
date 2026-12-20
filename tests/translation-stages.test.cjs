@@ -1,5 +1,11 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 const path=require("node:path");
+async function adoptLatest(S,ctx,session,message){
+  assert.equal(message.study.status,"待采用");
+  const version=S.revisions.latest(message.study);
+  await S.revisions.publish(ctx,session,message,version);
+  assert.equal(message.study.result,version.result);
+}
 function fixture(){
   let seq=0;
   const files=new Map(),calls=[],attachments=[];
@@ -12,7 +18,7 @@ function fixture(){
     readUTF8:k=>files.get(k),writeUTF8:(k,v)=>files.set(k,v),read:k=>Buffer.from(files.get(k)).slice(0,5),
     copy(k,t){if(!files.has(k))throw Error("missing "+k);files.set(t,files.get(k));}};
   const Zotero={Profile:{dir:"fixture"},Utilities:{randomString:n=>String(++seq).padStart(n,"0")},
-    Items:{get:a=>a,getByLibraryAndKey:()=>parent},Libraries:{get:()=>({filesEditable:true})},
+    Items:{get:a=>a,getByLibraryAndKey:(_,key)=>attachments.find(a=>a.key===key) || parent},Libraries:{get:()=>({filesEditable:true})},
     Attachments:{importFromFile({file,title}){
       calls.push("publish:"+files.get(file));
       if(!state.publish)throw Error("文库锁定");
@@ -61,7 +67,7 @@ function fixture(){
       }
       if(state.model==="invalid")throw Error("模型不可用");
     }};
-  for(const mod of ["store","events","agents","agent-turn","project","translation-agent","translation-stages","tasks","translation","study"])
+  for(const mod of ["store","events","agents","agent-turn","project","translation-agent","translation-stages","tasks","translation","revisions","study"])
     new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
   const session=ctx.session=S.store.createLive(ctx.key,"chat","medium");
   return {S,ctx,opts,state,calls,files,session,attachments};
@@ -95,11 +101,14 @@ test("multiple TeX roots wait without billing, resume on disk, keep the selected
   await local.done;
   assert.equal(local.opts.main,main);
   assert.equal(local.error,undefined);
-  assert.deepEqual(state.fork,{from:initial.id,id:local.id});
-  assert.notEqual(local.id,initial.id);
-  assert.equal(local.message.study.projectId,local.id);
+  assert.equal(local.id,initial.id);
+  assert.equal(local.message,msg);
+  assert.equal(state.fork.from,initial.id);
+  assert.notEqual(state.fork.id,initial.id);
+  assert.equal(S.revisions.list(msg.study).length>=2,true);
   await S.retryStudy(ctx,session,msg,"source",{main:alt}).done;
   assert.equal(msg.study.main,alt);
+  await adoptLatest(S,ctx,session,msg);
   assert.ok(attachments.at(-1).getField("title").includes(alt));
   assert.deepEqual(state.mains.slice(-3),["baseline","prepare","compile"].map(m=>[m,alt]));
 });
@@ -146,8 +155,11 @@ test("failed repair suspends publication, survives lost live job and resumes wit
   const redo=S.retryStudy(ctx,session,msg,"compile");
   assert.deepEqual(msg.study.stages.map(s=>s.state),["done","done","running","invalid","invalid"]);
   assert.equal(msg.study.result,undefined);
-  assert.deepEqual(session.messages,[msg,user,other]);
+  assert.deepEqual(session.messages.slice(0,3),[msg,user,other]);
+  assert.equal(session.messages.at(-1).text,"stale");
   await redo.done;
+  assert.equal(attachments.length,1);
+  await adoptLatest(S,ctx,session,msg);
   assert.deepEqual(calls,["compile","fixed:原译","publish:%PDF-base"]);
   assert.equal(attachments.length,2);
 });
@@ -191,6 +203,7 @@ test("restart at translation drops the prior edition and leaves unsuccessful dow
   assert.equal(again.opts.fresh,false);
   await again.done;
   assert.notEqual(old,receipt.study.edition);
+  await adoptLatest(S,ctx,session,receipt);
   assert.deepEqual(calls,["prepare","translate","compile","correct:原译","publish:%PDF-base"]);
 });
 test("pre-stage failure receipts reuse their exact edition instead of billing for a new translation",async()=>{
@@ -525,6 +538,7 @@ test("unrendered translations stay visible until the adopted PDF really uses the
   state.adopt=true;
   const repaired=S.recompile({...ctx,session:thread},info,"修复漏译");
   await repaired.done;
+  await adoptLatest(S,ctx,thread,repaired.message);
   assert.equal(repaired.message.study.status,"已完成");
   assert.notEqual(repaired.message.study.result,info.result);
   assert.deepEqual((await S.editions.load(repaired.message.study)).fallbacks,[]);
@@ -548,6 +562,7 @@ test("a reused attachment keeps its warning and improved local typesetting creat
   calls.length=0;
   const local=S.recompile({...ctx,session:original.thread},original.message.study,"",true);
   await local.done;
+  await adoptLatest(S,ctx,original.thread,local.message);
   assert.equal(local.message.study.status,"已完成");
   assert.equal(attachments.length,2);
   assert.deepEqual(calls,["workspace","baseline","compile","publish:%PDF-base"]);

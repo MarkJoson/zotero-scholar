@@ -340,7 +340,10 @@ async function dispatch(job,rows,units,cache,ask,blocks){
     for(let attempt=0;;attempt++){
       check(signal);
       try{
+        if(job.planPause)await S.plans.checkpoint(job);
         return await service.use(signal,async()=>{
+          if(job.planPause)await S.plans.checkpoint(job);
+          check(signal);
           const finalSystem=guidance?.prompt(system) || system;
           reserve(finalSystem,payload);
           stats.active++;
@@ -391,6 +394,13 @@ async function dispatch(job,rows,units,cache,ask,blocks){
           // A response may already have been billed. Never fan it out
           // into paid retries or shift a translation into the wrong span.
           count("译文分段未保留，暂用原文");
+          // Retain the paid response for a later alignment decision. Do not
+          // assign unreliable positions or cache these as successful spans.
+          if(typeof raw==="string" && raw.trim()){
+            const cfg=job.config;
+            const candidate=S.events?.redact(raw,[cfg?.fullKey,cfg?.apiKey,cfg?.managed?.apiKey]) ?? raw;
+            (job.unaligned ||= []).push({ids:group.map(part=>part.ids[0]),text:candidate.slice(0,80000)});
+          }
           values=group.map(()=>"");
         }
       }catch(e){

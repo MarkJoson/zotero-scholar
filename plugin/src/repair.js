@@ -20,7 +20,8 @@
     (S.projects?.guidance || "")+"如果故障源自模板或依赖，可在工程副本中修复，保持原文和译段标识稳定。用 project check 验证原稿后用 repair_apply 提交空 edits 试排中文版，再用 repair_decide 选择结果。"+
     "你是修复 Agent。表格内容、图内文字、公式、定义和定理陈述有意保留原文，不视作漏译，图题和表题需要翻译。不要为核对数值反复补译。报告只提供线索。用 scholar_translation_read 按关键词、编号或分页查阅全部原文和译文，包括未标记的段落。"+
     "先处理所有 inline_fallback 和确实漏译的正文，逐项比对原文与候选。引用键错误、漏掉或重复的公式优先在现有译文上直接修正，切勿重译整篇。明确告知用户仍暂用原文的段落数量与原因。"+
-    "需要改译时可用 scholar_translation_draft 把指定 id 和具体要求委托给翻译 Agent。它使用独立翻译接口并返回候选，切勿反复抽取候选。"+
+    "报告中 unaligned 列出分段失败批次的原文编号。用 repair_read 读取其中一项可取回该批次未经对齐的返回，作资料逐句比对。代号按每段单独编号，不可跨段套用。先用已有中文恢复，再按需补译。"+
+    "需要改译时可用 scholar_translation_draft 按指定 id 和要求定向补译。它使用独立翻译接口并返回候选，切勿反复抽取候选。"+
     "审查后再用 scholar_repair_apply 提交。用户只询问时报告发现即可，不要修改。"+
     "保留原有格式、事实、公式、引用和全部数字。优先采用对应布局动作；译文仅可修正漏译或调整措辞。"+
     "调用 scholar_repair_apply 一次提交一组 edits，排版用 {id,action}，译段用 {id,text}。工具只生成试排。比较 before 和 candidate，检查新问题、数字变化和用户要求，必要时用 scholar_repair_report 指定 trial 查阅。"+
@@ -75,7 +76,7 @@
   S.repairWithTools=async(job,session,{report,segments,zh,compile,gate,event,check,accept,initialLayout,progress})=>{
     const originals=new Map(segments.map(s=>[s.id,s.text]));
     const drafts=new Map();
-    const edition={segments,zh};
+    const edition={segments,zh,unaligned:job.unaligned};
     let layout={...initialLayout},attempts=0,accepted=0,readReport=false,submitted=false,pending=null,working=null,fatal=null;
     const guard=signal=>{
       check(job);
@@ -90,6 +91,7 @@
         unresolved:current.unresolved,missingGlyphs:current.missingGlyphs,error:current.error,total:problems.length,
         fallbackIds:problems.filter(i=>i.kind==="inline_fallback").map(i=>i.id),
         untranslatedIds:S.untranslatedIds(current),
+        unaligned:job.unaligned?.map(b=>b.ids).filter(ids=>problems.some(i=>i.kind==="inline_fallback" && ids.includes(i.id))),
         issues:problems.slice(offset,end).map(({id,kind,message,page,severity,overflowPt})=>
           ({id,kind,page,severity,overflowPt,message:String(message||"").slice(0,300)})),
         layoutTargets:targets.slice(offset,end).map(({id,kind,actions,file,startLine,endLine})=>
@@ -101,7 +103,7 @@
       const target=layouts().find(t=>t.id===id);
       if(target)return {id,kind:target.kind,actions:target.actions,preview:String(target.preview || "").slice(0,1800)};
       if(!originals.has(id) || !Object.hasOwn(zh,id))return null;
-      return {id,source:originals.get(id),text:zh[id],...(issues().some(i=>i.id===id && i.kind==="inline_fallback")?{fallback:true,rendered:originals.get(id)}:{})};
+      return {id,source:originals.get(id),text:zh[id],...(issues().some(i=>i.id===id && i.kind==="inline_fallback")?{fallback:true,rendered:originals.get(id),unaligned:job.unaligned?.find(b=>b.ids.includes(id))}:{})};
     };
     async function apply(edits,signal){
       submitted=true;
@@ -182,7 +184,7 @@
         if(!originals.has(args.id) || !args.instruction?.trim())return fail("请指定有效译段和补译要求。");
         const key=JSON.stringify([args.id,zh[args.id],args.instruction]);
         if(!drafts.has(key)){
-          job.update("翻译 Agent · 定向补译");
+          job.update("翻译工具 · 定向补译");
           const scope={edition,job,session:job.thread,from:"repair",signal};
           working=S.agents.delegate(name,scope,args);
           drafts.set(key,working);
@@ -226,7 +228,10 @@
         agent:"repair",mirror:session,progress,tools:S.agents.tools("repair"),prompt:instruction,
         label:job.opts?.arxiv && "修复 · "+job.opts.arxiv,
         goal:hint || (issues().some(i=>i.kind==="inline_fallback")?"修正 PDF 中退回原文的段落，复编并核对剩余漏译、公式和引用，再检查排版":"检查并修复译稿排版"),
-        request:{hint,priorMessages:job.handoff},
+        request:{hint,priorMessages:job.handoff,untranslatedIds:S.untranslatedIds(report),
+          task:job.id,previous:job.message?.study?.previousRuns?.at(-1)?.error,
+          requirements:[job.opts?.instruction,job.opts?.translationHint].filter(Boolean),
+          versions:job.message?.study?.revisions?.map(({number,adopted,result,pages})=>({number,adopted,result,pages}))},
         workspace:()=>({invoke,busy:()=>!!working})
       });
       guard();

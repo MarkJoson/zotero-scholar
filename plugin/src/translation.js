@@ -1,6 +1,30 @@
 (function(S){
 "use strict";
-const active=new Set();
+// A cancelled waiter cannot let newer work overtake the live writer.
+const active=new Map();
+async function withParent(parent,signal,waiting,operation){
+  const key=parent.libraryID+"-"+parent.key;
+  const prior=active.get(key);
+  let release;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const tail=prior?prior.then(()=>gate):gate;
+  active.set(key,tail);
+  tail.then(()=>{if(active.get(key)===tail)active.delete(key);});
+  try{
+    if(prior){
+      waiting?.();
+      let wake;
+      const interrupted=new Promise(resolve=>{wake=resolve;});
+      signal?.addEventListener("abort",wake,{once:true});
+      if(signal?.aborted)wake();
+      try{await Promise.race([prior,interrupted]);}
+      finally{signal?.removeEventListener("abort",wake);}
+    }
+    if(signal?.aborted)throw Error("已停止");
+    return await operation();
+  }finally{release();}
+}
+S.withTranslationParent=withParent;
 const path=(...parts)=>PathUtils.join(...parts);
 const mkdir=dir=>IOUtils.makeDirectory(dir,{permissions:0o700,ignoreExisting:true,createAncestors:true});
 const save=(file,value)=>IOUtils.writeUTF8(file,JSON.stringify(value),{tmpPath:file+".tmp"});
@@ -30,7 +54,7 @@ async function engine(job,dir,mode,request){
     if(request)args.push(JSON.stringify(request));
   }
   const info=job.message?.study;
-  const events=job.processEvents || (info && S.events?.recorder({target:job.activeTurn || job.stream?.current || info,
+  const events=job.processEvents || (info && S.events?.recorder({job,target:job.activeTurn || job.stream?.current || info,
     agent:"translator",refresh:!job.stream && job.refresh?()=>job.refresh():undefined}));
   let finish;
   function processLine(line){
@@ -124,11 +148,13 @@ async function findImported(parent,publication,sha256){
   const exact=attachments.find(a=>a.key===publication.result) ||
     attachments.find(a=>a.getField("title")===publication.title);
   if(exact && await attachmentDigest(exact)===sha256)return exact;
+  const matches=[];
   for(const attachment of attachments){
     if(attachment===exact)continue;
-    if(await attachmentDigest(attachment)===sha256)return attachment;
+    if(await attachmentDigest(attachment)===sha256)matches.push(attachment);
   }
-  return null;
+  if(matches.length>1)throw Error("有多个相同的中文附件，请先核对入库结果。");
+  return matches[0] || null;
 }
 const lookup=(parent,title)=>Zotero.Items.get(parent.getAttachments()).find(a=>!a.deleted &&
   a.isPDFAttachment() && a.getField("title")===title);
@@ -145,6 +171,8 @@ async function reflow(job,dir,file,cacheDir,api){
     check(job);
     const hash=job.inputHash || await IOUtils.computeHexDigest(await file.getFilePathAsync(),"sha256");
     flow.begin("translate",rows.length+" 段");
+    await S.plans?.boundary(job,"translate");
+    check(job);
     ensureFull(job);
     output=await S.translateRows(job,rows,null,cache(job,cacheDir,hash),ask);
     check(job);
@@ -152,6 +180,8 @@ async function reflow(job,dir,file,cacheDir,api){
     await flow.save(dir,rows,Object.fromEntries(output));
     flow.begin("compile",rows.length+" 段");
   }
+  await S.plans?.boundary(job,"compile");
+  check(job);
   await save(path(dir,"pages.json"),{title:job.ctx.title,paragraphs:rows.map(({id,text,pageIndex})=>
     ({id,text,pageIndex,translation:output.get(id)}))});
   job.update("生成中文阅读版");
@@ -161,8 +191,14 @@ async function reflow(job,dir,file,cacheDir,api){
 }
 function repairSession(job){
   const parent=job.ctx.parent, key=parent.libraryID+":"+parent.key;
-  const session=S.store.createLive(key,"opencode","default",false);
   const spec=job.config.managed;
+  const info=job.message?.study;
+  const provider=JSON.stringify([spec.id,spec.url,spec.model,spec.protocol]);
+  const previous=info?.repairBinding;
+  const reuse=previous && previous.owner===job.thread.id && previous.provider===provider &&
+    S.store.liveProject(key).sessions.find(s=>s.id===previous.session && s.status!=="running" && !s.archived);
+  const session=reuse || S.store.createLive(key,"opencode","default",false);
+  if(info && job.thread)info.repairBinding={owner:job.thread.id,provider,session:session.id};
   session.title="排版修复 · "+job.opts.arxiv;
   session.endpoint="managed:"+spec.id+":"+S.endpoint(spec.url);
   session.status="running";
@@ -251,15 +287,19 @@ async function compileTranslated(job,dir,segments,zh,api,initialLayout={},blockC
   });
   if(first.pdfReady)best={report:first,current:{...zh},layout:{...initialLayout}};
   const issues=first.issues || [];
+  if(flow && !restored)await flow.save(dir,segments,zh,initialLayout,first,!!best);
+  await S.plans?.boundary(job,"review");
+  check(job);
   const needsRepair=first.error || issues.some(i=>i.severity==="error") || job.hint || restored;
   const repair=!!needsRepair && job.opts.repair!==false && !job.opts.skipRepair;
   if(!best && (!repair || job.opts.localOnly))throw Error(first.error || "未生成 PDF。");
   if(flow && !restored){
-    await flow.save(dir,segments,zh,initialLayout,first,!!best);
     flow.begin("repair",first.error || (first.pages?first.pages+" 页 · ":"")+issues.length+" 项提示");
   }
   if(!repair)flow?.skip(job.opts.skipRepair?"按要求跳过":needsRepair?"未启用":"无需修复");
   if(repair){
+    await S.plans?.boundary(job,"repair");
+    check(job);
     try{
       if(!job.opts.localOnly && cfg && !cfg.missingKey){
         const session=repairSession(job);
@@ -333,10 +373,11 @@ function ensureFull(job){
 }
 async function typeset(job,dir,cacheDir,api){
   const {ask,check}=api,flow=job.flow;
-  let segments,blockCache,zh,layout={},restored;
+  let segments,blockCache,zh,layout={},restored,baseReport;
   if(flow.start==="compile" || flow.start==="repair"){
     const data=await flow.load(dir);
     ({segments,zh,layout}=data);
+    job.unaligned=data.unaligned;
     if(flow.start==="repair"){
       restored=data.report;
       if(!restored)throw Error("缺少编译报告，请从编译阶段重试。");
@@ -377,11 +418,15 @@ async function typeset(job,dir,cacheDir,api){
       flow.begin("translate",[cached?"复用已验证对照稿":"英文对照稿已生成",
         citations!=null && citations+" 条引文", ...notes].filter(Boolean).join(" · "));
     }
+    await S.plans?.boundary(job,"translate");
+    check(job);
     if(job.opts.saved){
       job.update("复用已有译文，不重新调用翻译服务");
       if(job.opts.baseEdition){
         const base=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,job.opts.baseEdition)));
         ({zh,layout,segments}=base);
+        baseReport=base.report;
+        job.unaligned=base.unaligned;
         job.previousOmissions=base.report?S.untranslatedIds(base.report):base.fallbacks;
       }else{
         ({segments}=await engine(job,dir,"saved"));
@@ -399,6 +444,23 @@ async function typeset(job,dir,cacheDir,api){
     flow.begin("compile",job.opts.saved?"已复用译稿":segments.length+" 处译文");
   }
   check(job);
+  if(flow.start!=="repair")await S.plans?.boundary(job,"compile");
+  check(job);
+  // Reopening a delivered PDF needs its original diagnostics, not an
+  // identical newly numbered "revision" before the expert has acted.
+  if(job.opts.newRevision && !job.opts.localOnly && baseReport?.pdfReady){
+    const id=job.opts.baseEdition;
+    const file=S.editions.file(dir,id).replace(/\.json$/,".pdf");
+    if(await IOUtils.exists(file)){
+      check(job);
+      await IOUtils.copy(file,path(dir,"chinese.pdf"),{noOverwrite:false});
+      check(job);
+      job.message.study.edition=id;
+      Object.assign(flow.row("compile"),{edition:id,pdf:true});
+      flow.begin("repair","复用已编译的 PDF 和诊断");
+      restored=baseReport;
+    }
+  }
   const report=await compileTranslated(job,dir,segments,zh,api,layout,blockCache,restored);
   if(job.previousOmissions?.length){
     const remaining=S.untranslatedIds(report);
@@ -412,16 +474,15 @@ S.translatePaper=async(job,api)=>{
   const {check,identify,ensure}=api;
   const {ctx,opts,flow}=job;
   const {parent,item}=ctx;
-  const key=parent.libraryID+"-"+parent.key;
   let id=opts.arxiv && S.parseArxiv(opts.arxiv);
   ensure(parent.isRegularItem(),"请先为 PDF 建立文献父条目。");
-  ensure(!active.has(key),"这篇文献有翻译任务正在运行。");
   const originalTitle=parent.getField("title");
   const valid=()=>ensure(!parent.deleted && parent.isEditable() && parent.getField("title")===originalTitle &&
     Zotero.Libraries.get(parent.libraryID)?.filesEditable,"文献已改变或文库不可写。");
   valid();
-  active.add(key);
-  try{
+  return withParent(parent,job.signal,()=>job.update("正在等待同一论文的写入完成"),async()=>{
+    valid();
+    check(job);
     if(id){
       job.update("检查 arXiv 本地版本");
       id=opts.arxiv=await S.arxiv.resolve(job,id);
@@ -462,6 +523,7 @@ S.translatePaper=async(job,api)=>{
           const {edition,projectId,id,samples,untranslated,summary}=receipt.study;
           Object.assign(job.message.study,{edition,projectId:projectId || id});
           job.samples=samples;
+          S.revisions?.reuse(info,receipt.study,previous.key);
           job.reused={untranslated,summary};
         }
         job.caption="已复用同一来源的中文附件";job.result=previous;return;
@@ -485,15 +547,18 @@ S.translatePaper=async(job,api)=>{
       ensure(await IOUtils.exists(path(dir,"source.tar")),"源码缓存已清理，请从准备原稿重试。");
       job.inputHash=await IOUtils.computeHexDigest(path(dir,"source.tar"),"sha256");
       bindInput();
+      if(flow.start==="source")await S.plans?.boundary(job,"source");
       check(job);
       if(opts.fromProject && !opts.projectId){
-        await S.projects.fork(job,dir,opts.fromProject,job.id);
-        job.message.study.projectId=opts.projectId=job.id;
+        const branch=opts.fromProject===job.id || opts.newRevision?Zotero.Utilities.randomString(18):job.id;
+        await S.projects.fork(job,dir,opts.fromProject,branch);
+        job.message.study.projectId=opts.projectId=branch;
       }
       await typeset(job,dir,cacheDir,api);
       if(flow.row("source").state==="choice")return;
-      if(previous && opts.saved && !opts.restart && !job.layoutChanged && !job.recoveredText && (job.reviewOnly || job.repair?.status!=="idle")){
-        job.result=previous;job.caption="保留原有中文 PDF";return;
+      if((previous || S.revisions?.adopted(info)) && opts.saved && !opts.restart && !job.layoutChanged && !job.recoveredText && (job.reviewOnly || job.repair?.status!=="idle")){
+        if(S.revisions?.restoreAdopted(job))return;
+        if(previous && !info.revisions?.length){job.result=previous;job.caption="保留原有中文 PDF";return;}
       }
     }else{
       let file=item;
@@ -508,49 +573,77 @@ S.translatePaper=async(job,api)=>{
         }
       }
       check(job);
+      if(flow.start==="source")await S.plans?.boundary(job,"source");
+      check(job);
       await reflow(job,dir,file,cacheDir,api);
     }
     if(flow.start!=="publish"){
       const step=flow.row(flow.key);
       flow.begin("publish",step.summary || (job.repair?"已复核":job.caption),step.state==="skipped");
     }
-    await verifyPDF(output);
-    for(const verify of job.validators)await verify();
-    valid();
+    await S.plans?.boundary(job,"publish");
     check(job);
-    const sha256=await IOUtils.computeHexDigest(output,"sha256");
-    if(resuming){
-      ensure(prior.sha256===sha256,"发布记录与当前 PDF 不一致，请从编译阶段重试。");
-      const existing=await findImported(parent,prior,sha256);
-      if(existing){
-        job.result=existing;
-        job.caption=info.caption || job.caption;
-        if(prior.result!==existing.key){
-          prior.result=existing.key;
-          S.store.touch();
-          await S.store.flush();
+    for(const verify of job.validators)await verify();
+    const revision=info.revisions?.find(v=>v.edition===info.edition);
+    if(revision){
+      if(revision.result){
+        const attachment=Zotero.Items.getByLibraryAndKey(info.library,revision.result);
+        if(attachment && !attachment.deleted && attachment.isPDFAttachment?.() && attachment.parentID===parent.id){
+          job.result=attachment;
+          info.publication=revision.publication;
+          return;
         }
+      }
+      if(!opts.skipRepair && flow.start!=="publish" && info.revisions.some(r=>r.result)){
+        const publish=flow.row("publish");
+        publish.state="choice";
+        publish.summary="试排已生成，请比较后选择采用或保留原稿。";
+        job.caption+=" · V"+revision.number+" 待采用";
         return;
       }
     }
-    ensure(!lookup(parent,title),"文库已有同名译文，请核对附件。");
-    const publication={title,sha256,library:parent.libraryID,parent:parent.key,edition:info.edition,
-      known:Zotero.Items.get(parent.getAttachments()).filter(a=>!a.deleted).map(a=>a.key)};
-    info.publication=publication;
+    const intent=resuming?prior:revision?.publication;
+    if(intent)info.publication=intent;
+    job.result=await S.publishEdition({parent,output,title:intent?.title || title,edition:info.edition,owner:info,prior:intent,ensure,
+      valid(){valid();check(job);},
+      commit(){job.committing=true;job.update("正在保存中文 PDF",1);}});
+    S.revisions?.published(job,job.result);
+  });
+};
+// Both automatic delivery and "publish now" use the same durable receipt.
+S.publishEdition=async({parent,output,title,edition,owner,prior,ensure,valid,commit})=>{
+  await verifyPDF(output);
+  valid();
+  const sha256=await IOUtils.computeHexDigest(output,"sha256");
+  if(prior){
+    ensure(prior.parent===parent.key && prior.library===parent.libraryID && (!prior.edition || prior.edition===edition),"发布目标与当前版本不匹配。");
+    ensure(prior.sha256===sha256,"发布记录与当前 PDF 不一致，请从编译阶段重试。");
+    const existing=await findImported(parent,prior,sha256);
+    if(existing){
+      if(prior.result!==existing.key){
+        prior.result=existing.key;
+        S.store.touch();
+        await S.store.flush();
+      }
+      return existing;
+    }
+  }
+  ensure(!lookup(parent,title),"文库已有同名译文，请核对附件。");
+  const publication={title,sha256,library:parent.libraryID,parent:parent.key,edition,
+    known:Zotero.Items.get(parent.getAttachments()).filter(a=>!a.deleted).map(a=>a.key)};
+  owner.publication=publication;
+  S.store.touch();
+  await S.store.flush();
+  valid();
+  ensure(!lookup(parent,title),"文库已有同名译文，请核对附件。");
+  commit?.();
+  const result=await Zotero.Attachments.importFromFile({file:output,parentItemID:parent.id,title,contentType:"application/pdf"});
+  ensure(result?.isPDFAttachment() && result.parentID===parent.id,"请在父条目下核对译文附件。");
+  if(result.key && publication.result!==result.key){
+    publication.result=result.key;
     S.store.touch();
     await S.store.flush();
-    valid();
-    check(job);
-    ensure(!lookup(parent,title),"文库已有同名译文，请核对附件。");
-    job.committing=true;
-    job.update("正在保存中文 PDF",1);
-    job.result=await Zotero.Attachments.importFromFile({file:output,parentItemID:parent.id,title,contentType:"application/pdf"});
-    ensure(job.result?.isPDFAttachment() && job.result.parentID===parent.id,"请在父条目下核对译文附件。");
-    if(job.result.key && publication.result!==job.result.key){
-      publication.result=job.result.key;
-      S.store.touch();
-      await S.store.flush();
-    }
-  }finally{active.delete(key);}
+  }
+  return result;
 };
 })(Scholar);

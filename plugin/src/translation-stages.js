@@ -5,7 +5,7 @@
 const labels={source:"准备原稿",translate:"翻译正文",compile:"编译与核对",repair:"OpenCode 修复",publish:"中文 PDF 入库"};
 const path=(dir,id)=>S.editions.file(dir,id).replace(/\.json$/,".pdf");
 function create(job,prior){
-  const {opts,message,thread}=job, info=message.study;
+  const {opts,message}=job, info=message.study;
   const tex=opts.mode==="tex";
   const keys=Object.keys(labels).filter(k=>k!=="repair" || tex);
   const old=prior?.stages || [];
@@ -19,6 +19,9 @@ function create(job,prior){
   let current=rows[index];
   const row=k=>rows.find(s=>s.key===k);
   if(prior){
+    if(prior.repairBinding)info.repairBinding=prior.repairBinding;
+    S.revisions?.carry(prior,info);
+    if(opts.newRevision)info.projectId=undefined;
     // Keep completed evidence independently from the mutable stage cursor.
     // A retry invalidates downstream products, not the user's conversation.
     const run={stage:prior.stage,error:prior.error || prior.repairError,diagnostic:prior.diagnostic,
@@ -26,16 +29,6 @@ function create(job,prior){
     info.previousRuns=[...(prior.previousRuns || [])];
     if(index>keys.indexOf("translate"))info.requests=prior.requests;
     if(index>0)info.inputHash=prior.inputHash;
-    if(start!=="publish"){
-      // Keep user messages, unrelated tasks and the original repair session.
-      for(let i=thread.messages.length-1;i>=0;i--){
-        const m=thread.messages[i];
-        if(m.parentTask===prior.id && m.role==="assistant" && (m.agent==="repair" || m.from==="repair")){
-          if(m.timeline?.length)run.activity.push({timeline:m.timeline,text:m.text});
-          thread.messages.splice(i,1);
-        }
-      }
-    }
     if(start==="repair" && opts.resumeStage && previous("repair")?.edition){
       current.edition=previous("repair").edition;
       current.pdf=previous("repair").pdf;
@@ -88,6 +81,7 @@ function create(job,prior){
       await S.editions.save(job,dir,segments,zh,layout,{id,report});
       current.edition=id;
       current.pdf=!!hasPDF;
+      if(hasPDF)S.revisions?.record(job,report);
       changed();
     },
     async load(dir){
@@ -95,7 +89,9 @@ function create(job,prior){
       if(!id || !await IOUtils.exists(S.editions.file(dir,id)))
         throw Error("此阶段的译稿缓存已清理，请从翻译阶段重试。");
       const data=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,id)));
-      if(data.projectId)info.projectId=opts.projectId=data.projectId;
+      // A repair can start from a prior revision's PDF in a new workspace.
+      // Resuming that repair must keep the workspace, not the PDF's origin.
+      if(data.projectId && !(id===opts.baseEdition && opts.projectId))info.projectId=opts.projectId=data.projectId;
       if(rows.findLast(s=>s.edition===id)?.pdf){
         const file=path(dir,id);
         if(!await IOUtils.exists(file))throw Error("此阶段的 PDF 缓存已清理，请从编译阶段重试。");
@@ -107,6 +103,7 @@ function create(job,prior){
 }
 // Only the translation workflow knows which downstream editions a retry invalidates.
 function retry({info,opts,stage,resume,skip,hint,main,repair}){
+  delete opts.newRevision;
   Object.assign(opts,{projectId:info.projectId,fromProject:info.fromProject,sourceHint:info.sourceHint,translationHint:info.translationHint});
   const selected=stage || info.stage || (info.repairError?"repair":"source");
   if(selected==="source"){
@@ -116,8 +113,12 @@ function retry({info,opts,stage,resume,skip,hint,main,repair}){
   if(selected==="translate" && hint)opts.translationHint=hint;
   if(selected==="compile" && hint)opts.hint=hint;
   if(main!==undefined || info.stages?.[0]?.state==="choice"){
-    if(selected!=="source" || !info.mainChoices?.includes(main) || opts.saved && info.main && main!==info.main)
+    if(selected!=="source" || !info.mainChoices?.includes(main))
       throw Error("请从原稿的候选列表中选择 TeX 主文件。");
+    if(info.main && main!==info.main){
+      Object.assign(opts,{saved:false,baseEdition:undefined,fromProject:undefined,projectId:Zotero.Utilities.randomString(18),
+        localOnly:false,repair:!!info.repair,balance:false});
+    }
     opts.main=main;
   }
   if(!info.stages && selected==="repair" && info.mode==="tex"){

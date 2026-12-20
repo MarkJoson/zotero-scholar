@@ -290,3 +290,21 @@ test("rejecting a project-only trial drops the branch before compiling the next 
   });
   assert.deepEqual(used,["branch",undefined]);
 });
+
+test("a failed split remains available to repair, then disappears from pending work after adoption",async()=>{
+  const {run,args,job,report}=fixture();
+  job.unaligned=[{ids:["s","other"],text:"中文一。中文二。"}];
+  args.zh.s=args.zh.other="";
+  report.issues=["s","other"].map(id=>({id,kind:"inline_fallback",severity:"error"}));
+  await run(async(invoke,request)=>{
+    assert.deepEqual(request.untranslatedIds,["s","other"]);
+    assert.deepEqual((await invoke("repair_report",{})).unaligned,[["s","other"]]);
+    assert.equal((await invoke("repair_read",{id:"s"})).unaligned.text,"中文一。中文二。");
+    assert.equal((await invoke("translation_read",{id:"other"})).unaligned.text,"中文一。中文二。");
+    const trial=await invoke("repair_apply",{edits:[{id:"s",text:"中文一。"},{id:"other",text:"中文二。"}]});
+    const adopted=await decide(invoke,trial,true);
+    assert.deepEqual(adopted.report.unaligned,[]);
+    assert.equal((await invoke("translation_read",{id:"other"})).unaligned,undefined);
+    return "已采用";
+  });
+});

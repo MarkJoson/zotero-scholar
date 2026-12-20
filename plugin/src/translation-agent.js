@@ -16,7 +16,7 @@ S.newTranslationSession=(ctx,origin,label)=>{
   for(let i=2;titles.has(session.title);i++)session.title="全文翻译 "+i+suffix;
   return session;
 };
-const latest=session=>session.messages.findLast(m=>m.study?.kind==="full" || m.editionRef);
+const latest=session=>session.messages.findLast(m=>m.study?.kind==="full") || session.messages.findLast(m=>m.editionRef);
 const receipt=session=>{
   const m=latest(session);
   return m?.study || m?.editionRef;
@@ -38,7 +38,7 @@ async function saveEdition(job,dir,segments,zh,layout={},{id=job.id,report}={}){
   const file=editionFile(dir,id);
   const projectId=job.opts.projectId || job.id;
   const fallbacks=(report ?? job.report)?.issues?.filter(i=>i.kind==="inline_fallback").map(i=>i.id) || [];
-  await IOUtils.writeUTF8(file,JSON.stringify({main:job.opts.main,projectId,segments,zh,layout,report,fallbacks}),{tmpPath:file+".tmp"});
+  await IOUtils.writeUTF8(file,JSON.stringify({main:job.opts.main,projectId,segments,zh,layout,report,fallbacks,unaligned:job.unaligned}),{tmpPath:file+".tmp"});
   info.projectId=projectId;
   info.edition=id;
   info.arxiv=job.opts.arxiv;
@@ -48,8 +48,8 @@ async function saveEdition(job,dir,segments,zh,layout={},{id=job.id,report}={}){
 function link(job){
   if(job.repair){
     const info=job.message.study;
-    const anchor=job.repair.messages[0];
-    if(anchor)anchor.editionRef={...reference(info),title:info.title,kind:"full"};
+    const anchor=job.repair.messages.findLast(m=>!m.editionRef && !job.thread?.messages.includes(m)) || job.repair.messages[0];
+    if(anchor && !anchor.editionRef)anchor.editionRef={...reference(info),title:info.title,kind:"full"};
   }
 }
 function reference(info){
@@ -78,7 +78,7 @@ async function loadEdition(info,win,signal){
   const {segments}=await S.studyEngine({win,signal,opts:{main:info.main}},dir,"saved");
   return {segments,zh:await read(join(dir,"zh.json")),legacy:true};
 }
-function readPairs({segments,zh,legacy,report,fallbacks=[]},{offset=0,limit=8,query="",id}={}){
+function readPairs({segments,zh,legacy,report,fallbacks=[],unaligned=[]},{offset=0,limit=8,query="",id}={}){
   if(!Number.isSafeInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>20||
     typeof query!=="string")throw Error("请使用有效的译段范围。");
   const rows=[],needle=query.trim().toLowerCase();
@@ -90,7 +90,8 @@ function readPairs({segments,zh,legacy,report,fallbacks=[]},{offset=0,limit=8,qu
     if(needle && ![row.text,text].some(s=>s?.toLowerCase().includes(needle)))continue;
     rows.push({number:i+1,id:row.id,source:row.text,text,pageIndex:row.pageIndex,...(remaining.has(row.id)?{rendered:row.text,fallback:true}:{})});
   }
-  return {total:segments.length,rows,nextOffset:i<segments.length && id==null?i:null,legacy:!!legacy};
+  const batch=id && remaining.has(id) && unaligned.find(b=>b.ids.includes(id));
+  return {...(batch?{unaligned:batch}:{}),total:segments.length,rows,nextOffset:i<segments.length && id==null?i:null,legacy:!!legacy};
 }
 async function draft({job,edition,signal,session,from},{id,instruction=""}){
   const row=readPairs(edition,{id}).rows[0];
@@ -121,12 +122,15 @@ const type={type:"string"};
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
 const jobRef={type:"string",description:"指定当前对话某次翻译任务的 job，默认最近一次。"};
 function selectedEdition(session,args){
-  if(!args.job)return receipt(session);
-  return session.messages.find(m=>m.study?.kind==="full" && m.study.id===args.job)?.study;
+  const info=args.job?session.messages.find(m=>m.study?.kind==="full" && m.study.id===args.job)?.study:receipt(session);
+  if(!info || args.version==null)return info;
+  const r=S.revisions?.list(info).find(v=>v.number===args.version);
+  if(!r)throw Error("找不到指定译稿版本，请用 revision 列出版本。");
+  return {...info,edition:r.edition};
 }
 const readTool={name:"translation_read",description:"Read any original/Chinese pair in this conversation's translation, including unflagged passages. Search both languages by query or page through all rows using nextOffset (zero based).",
-  inputSchema:object({job:jobRef,offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1,maximum:20},id:type,query:type})};
-const draftTool={name:"translation_draft",description:"Delegate one source ID to the translation agent using the separate paid translation endpoint. Request a specific correction. Returns a candidate only, with no changes to the paper.",
+  inputSchema:object({job:jobRef,version:{type:"integer",minimum:1},offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1,maximum:20},id:type,query:type})};
+const draftTool={name:"translation_draft",description:"Revise one source ID using the separate paid translation endpoint. Request a specific correction. Returns a candidate only, with no changes to the paper.",
   inputSchema:object({job:jobRef,id:type,instruction:type},["id","instruction"])};
 const arxiv={type:"string",description:"arXiv ID 或链接，可带版本号。"};
 const addOriginal={type:"boolean",description:"仅在用户要求添加英文 PDF 时为 true。普通源码翻译只需 LaTeX，无需下载英文 PDF。"};
@@ -197,12 +201,23 @@ async function start(scope,arg){
   return (await launch({...scope,translationSession:scope.session,collection:S.selectedCollection?.(scope.ctx.win)},
     {arxiv,source:arg==="PDF"?"pdf":"arxiv"})).job;
 }
-function recompile(ctx,info,hint,localOnly=false,balance=false){
-  if(info.stages && !info.edition)throw Error("当前阶段还没有可用译稿，请先完成翻译。");
-  return S.startStudy({...ctx,parent:parentOf(info),title:info.title},"full",
-    {arxiv:info.arxiv,mode:"tex",main:info.main,repair:true,saved:true,hint,localOnly,balance,fromProject:info.projectId||info.id,baseEdition:info.edition});
+function recompile(ctx,info,hint,localOnly=false,balance=false,source){
+  if(info.forkOwner)throw Error("分叉只保留历史引用，请回到原会话修订。");
+  if(!source && info.stages && !info.edition && !S.revisions?.adopted(info))throw Error("当前阶段还没有可用译稿，请先完成翻译。");
+  const session=ctx.session || ctx.view?.state().session;
+  const revisionOf=session?.messages.find(m=>m.study===info);
+  if(session?.archived || session?.messages.some(m=>(m.study?.forkOwner && m.study.id===info.id) ||
+      (m.editionRef?.forkOwner && m.editionRef.id===info.id)))throw Error("请回到原会话修订。");
+  if(revisionOf && S.studyBusy?.(revisionOf))throw Error("请等待当前轮次结束。");
+  const base=source || S.revisions?.adopted(info) || info;
+  const handoff=ctx.handoff || revisionOf && A.history(session,revisionOf);
+  return S.startStudy({...ctx,session,handoff,parent:parentOf(info),title:info.title},"full",
+    {arxiv:info.arxiv,mode:"tex",main:base.main,repair:true,saved:true,hint,localOnly,balance,fromProject:base.projectId||info.id,
+      baseEdition:base.edition,revisionOf,newRevision:!!revisionOf,instruction:info.instruction,translationHint:info.translationHint});
 }
 S.recompile=recompile;
+S.repairOmissions=(ctx,info)=>recompile(ctx,info,
+  "仅修复暂用原文和原样返回的段落。优先修正已有译文的公式、引用和格式，复编并报告剩余漏译。");
 async function readCommand({ctx,session,signal},arg){
   const info=receipt(session);
   const edition=await loadEdition(info,ctx.win,signal);
@@ -243,7 +258,7 @@ const task={
     return same && job.opts.mode===opts.mode && !!job.opts.saved===!!opts.saved && job.opts.main===opts.main;
   }
 };
-A.register({id:"translator",label:"翻译 Agent",task,once:{translation_start:true,translation_draft:true,arxiv_import:true},tools:[readTool,draftTool,startTool,importTool],commands:{
+A.register({id:"translator",label:"全文翻译",task,once:{translation_start:true,translation_draft:true,arxiv_import:true},tools:[readTool,draftTool,startTool,importTool],commands:{
   翻译:{action:"start",openSession:commandSession,hint:"在新会话中翻译当前论文"},
   译文:{action:"lookup",phase:"查阅译稿",hint:"查原译文 · 序号或关键词"},
   补译:{action:"draft",phase:"定向补译中",hint:"序号和要求 · 仅生成候选"}

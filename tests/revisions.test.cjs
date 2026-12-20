@@ -1,0 +1,233 @@
+"use strict";
+const assert=require("node:assert/strict"), test=require("node:test");
+const fs=require("node:fs"), path=require("node:path");
+function fixture(){
+  const files=new Map(),attachments=[],opens=[],calls=[];
+  let next=0;
+  const state={disconnect:true,edit:false,model:"one"};
+  const io={
+    makeDirectory(){},exists:p=>files.has(p),
+    readUTF8:p=>files.get(p),writeUTF8:(p,s)=>files.set(p,s),read:p=>Buffer.from(files.get(p)).subarray(0,5),
+    copy:(old,p)=>files.set(p,files.get(old)),computeHexDigest:p=>files.get(p)
+  };
+  const parent={id:3,libraryID:1,key:"ABCD1234",getAttachments:()=>attachments.map(a=>a.id),
+    getField:()=>"Research",isEditable:()=>true,isRegularItem:()=>true};
+  const Zotero={Profile:{dir:"/fixture"},Utilities:{randomString:n=>String(++next).padStart(n,"0")},
+    launchFile:p=>opens.push(files.get(p)),Reader:{open:id=>opens.push(id)},Libraries:{get:()=>({filesEditable:true})},
+    Items:{get:ids=>attachments.filter(a=>ids.includes(a.id)),
+      getByLibraryAndKey:(library,key)=>key===parent.key?parent:attachments.find(a=>a.key===key)},
+    Attachments:{importFromFile({file,title,parentItemID}){
+      const id=attachments.length+10,location="/import/"+id;
+      files.set(location,files.get(file));
+      const a={id,key:"PDF00"+id,parentID:parentItemID,isPDFAttachment:()=>true,
+        getField:()=>title,getFilePathAsync:()=>location,fileExists:()=>true};
+      attachments.push(a);
+      if(state.crash)throw Error("crash");
+      return a;
+    }}};
+  const chrome={importESModule:()=>({Subprocess:{call({arguments:args,workdir}){
+    const mode=args[4];
+    calls.push(mode);
+    if(mode==="compile")files.set(path.join(workdir,"chinese.pdf"),"%PDF-original");
+    let data=JSON.stringify(mode==="workspace"?{ok:true}:mode==="prepare"?{segments:[{id:"a",text:"text"}]}:
+      {pdfReady:true,pages:2,issues:[{severity:"error",message:"检查排版"}]});
+    return {stdout:{readString(){const v=data;data="";return v;}},stderr:{readString:()=>""},wait:()=>({exitCode:0})};
+  }}})};
+  const ctx={parent,key:"1:ABCD1234",title:"Research",win:{AbortController}};
+  const opts={arxiv:"2310.09971v4",mode:"tex",repair:true};
+  const S={refreshStudySessions(){},parseArxiv:x=>x,endpoint:x=>x,
+    config:()=>({managed:{id:"provider",url:"local",model:state.model},fullURL:"local",fullModel:"test"}),
+    arxiv:{resolve:(_,id)=>id,file(){
+      const p=path.join(S.translationDirectory(parent,opts.arxiv),"source.tar");
+      if(!files.has(p)){files.set(p,"source");calls.push("download");}
+    }},
+    translateBlocks(){calls.push("translate");return [["a","初稿"]];},
+    discardFallbacks:async()=>{},
+    repairWithTools:async(job,session,{accept,zh})=>{
+      calls.push("repair:"+zh.a);
+      if(state.disconnect)throw Error("disconnected");
+      if(state.edit){
+        files.set(path.join(S.translationDirectory(parent,opts.arxiv),"candidate.pdf"),"%PDF-edited");
+        await accept({pdfReady:true,pages:1,issues:[]},{a:"修订"},{});
+      }else job.reviewOnly=true;
+    }};
+  for(const mod of ["store","agents","events","agent-turn","project","translation-agent","translation-stages","translation","revisions","tasks","study","plan-graph","plans"])
+    new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
+  ctx.session=S.store.createLive(ctx.key,"opencode","default");
+  return {S,ctx,opts,files,state,attachments,opens,calls};
+}
+test("offline draft remains readable, publish before resuming repair, compare, adopt and roll back",async()=>{
+  const {S,ctx,opts,files,state,attachments,opens,calls}=fixture();
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  await job.done;
+  assert.equal(job.error,"disconnected");
+  const first=S.revisions.latest(message.study);
+  assert.equal(first.number,1);
+  await S.revisions.open(message.study,first);
+  assert.deepEqual(opens,["%PDF-original"]);
+  assert.equal(attachments.length,0);
+  state.crash=true;
+  await assert.rejects(S.revisions.publish(ctx,thread,message,first),/crash/);
+  state.crash=false;
+  S.forgetStudy(message);
+  message.study=JSON.parse(JSON.stringify(message.study));
+  const tool=(args)=>S.agents.delegate("revision",{ctx,session:thread},args);
+  const result=await tool({action:"publish",number:1});
+  assert.equal(result.blocked,true);
+  assert.equal(message.study.stage,"repair");
+  assert.equal(attachments.length,1);
+  assert.equal(files.get("/import/10"),"%PDF-original");
+  state.disconnect=false;state.edit=true;state.model="two";
+  const repaired=S.retryStudy(ctx,thread,message,"repair",{resume:true});
+  await repaired.done;
+  assert.equal(repaired.error,undefined);
+  assert.notEqual(repaired.repair.id,job.repair.id);
+  assert.equal(message.study.status,"待采用");
+  assert.equal(attachments.length,1);
+  const comparison=await tool({action:"compare",from:1,number:2});
+  assert.deepEqual(comparison.changed,[{kind:"译文",id:"a",before:"初稿",after:"修订"}]);
+  await tool({action:"publish",number:2});
+  assert.equal(files.get("/import/11"),"%PDF-edited");
+  await tool({action:"adopt",number:1});
+  assert.equal(attachments.length,2);
+  assert.equal(message.study.result,attachments[0].key);
+  assert.equal(message.study.edition,first.edition);
+  await tool({action:"open",number:2});
+  assert.equal(opens.at(-1),11);
+  const events=S.plans.get(thread,message).events;
+  assert.deepEqual(events.filter(e=>e.type.startsWith("revision.")).map(e=>e.type),
+    ["revision.created","revision.published","revision.created","revision.published","revision.adopted"]);
+  const reader={ctx:{...ctx,item:attachments[1]},session:ctx.session};
+  const result2=await S.agents.delegate("revision",reader,{action:"list"});
+  assert.equal(result2.reading,2);
+  assert.equal(result2.versions[0].adopted,true);
+  assert.equal(result2.versions[1].adopted,false);
+  assert.equal(result2.job,job.id);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+  assert.equal(calls.filter(c=>c==="download").length,1);
+});
+test("a follow-up repairs in the same task, reuses the expert and never overwrites the original",async()=>{
+  const {S,ctx,opts,state,calls,attachments}=fixture();
+  state.disconnect=false;
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.equal(job.error,undefined);
+  const first=job.message.study.edition;
+  state.edit=true;
+  const again=S.recompile({...ctx,session:job.thread},job.message.study,"改第 4 页");
+  await again.done;
+  assert.equal(again.error,undefined);
+  assert.equal(again.message,job.message);
+  assert.equal(again.id,job.id);
+  assert.equal(again.repair.id,job.repair.id);
+  assert.equal(calls.filter(c=>c==="compile").length,1);
+  assert.equal(again.message.study.revisions.length,2);
+  assert.equal(again.message.study.revisions[0].edition,first);
+  assert.equal(S.revisions.adopted(again.message.study).number,1);
+  assert.equal(attachments.length,1);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+  assert.equal(calls.filter(c=>c==="workspace").length,1);
+});
+test("a resumed review without changes does not duplicate the manually published draft",async()=>{
+  const {S,ctx,opts,state,attachments}=fixture();
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  await job.done;
+  await S.revisions.publish(ctx,thread,message,S.revisions.latest(message.study));
+  state.disconnect=false;
+  const again=S.retryStudy(ctx,thread,message,"repair",{resume:true});
+  await again.done;
+  assert.equal(again.result,attachments[0]);
+  assert.equal(attachments.length,1);
+  assert.equal(again.error,undefined);
+});
+test("cancelled queued work never overtakes the active writer or delays another paper",async()=>{
+  const {S,ctx}=fixture(),order=[],wait=new AbortController();
+  let release;
+  const running=S.withTranslationParent(ctx.parent,null,null,()=>new Promise(resolve=>{release=resolve;}));
+  const second=S.withTranslationParent(ctx.parent,wait.signal,null,()=>order.push("cancelled"));
+  const third=S.withTranslationParent(ctx.parent,null,null,()=>order.push("third"));
+  wait.abort();await assert.rejects(second,/停止/);
+  await S.withTranslationParent({...ctx.parent,key:"OTHER"},null,null,()=>order.push("other"));
+  assert.deepEqual(order,["other"]);
+  release();await Promise.all([running,third]);
+  assert.deepEqual(order,["other","third"]);
+});
+test("manual delivery interrupted after importing is reconciled even on a skip-and-publish retry",async()=>{
+  const {S,ctx,opts,state,attachments}=fixture();
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  await job.done;
+  state.crash=true;
+  await assert.rejects(S.revisions.publish(ctx,thread,message,S.revisions.latest(message.study)),/crash/);
+  state.crash=false;
+  S.forgetStudy(message);
+  message.study=JSON.parse(JSON.stringify(message.study));
+  const retry=S.retryStudy(ctx,thread,message,"repair",{skip:true,resume:true});
+  await retry.done;
+  assert.equal(retry.error,undefined);
+  assert.equal(retry.result,attachments[0]);
+  assert.equal(attachments.length,1);
+});
+test("a removed attachment can be restored from its own verified PDF without resurrecting or editing the old item",async()=>{
+  const {S,ctx,opts,state,attachments,opens,files}=fixture();
+  state.disconnect=false;
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  await job.done;
+  const first=S.revisions.latest(message.study);
+  attachments[0].deleted=true;
+  await S.revisions.open(message.study,first);
+  assert.equal(opens.at(-1),"%PDF-original");
+  const tool=(args)=>S.agents.delegate("revision",{ctx,session:thread},args);
+  const afterRemoval=await tool({action:"list"});
+  assert.equal(afterRemoval.versions[0].removed,true);
+  assert.equal(afterRemoval.versions[0].result,undefined);
+  await assert.rejects(tool({action:"adopt",number:1}),/尚未入库/);
+  const dir=S.translationDirectory(ctx.parent,opts.arxiv);
+  const file=S.editions.file(dir,first.edition).replace(/json$/,"pdf");
+  files.set(file,"%PDF-altered");
+  await assert.rejects(tool({action:"publish",number:1}),/当前 PDF 不一致/);
+  files.set(file,"%PDF-original");
+  await tool({action:"publish",number:1});
+  assert.equal(attachments.length,2);
+  assert.equal(attachments[0].deleted,true);
+  assert.equal(first.result,attachments[1].key);
+  assert.equal(message.study.result,attachments[1].key);
+  await S.revisions.open(message.study,first);
+  assert.equal(opens.at(-1),attachments[1].id);
+});
+test("forked history stays readable but cannot edit, adopt or resume even through an explicit task link",async()=>{
+  const {S,ctx,opts,state,attachments,calls}=fixture();
+  state.disconnect=false;
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  await job.done;
+  const copy=JSON.parse(JSON.stringify(message));
+  copy.study.forkOwner=thread.id;
+  const fork={id:"fork",messages:[copy,{toolEvents:[{translationSession:thread.id,job:job.id}]}]};
+  const tool=action=>S.agents.delegate("revision",{ctx,session:fork},{action,number:1,job:job.id,instruction:"test"});
+  assert.equal((await tool("list")).readOnly,true);
+  await tool("open");
+  for(const action of ["publish","adopt","revise"])await assert.rejects(tool(action),/分叉/);
+  assert.throws(()=>S.recompile(ctx,copy.study,"change"),/分叉/);
+  assert.throws(()=>S.recompile({...ctx,session:fork},message.study,"change"),/原会话/);
+  assert.equal(attachments.length,1);
+  assert.equal(calls.filter(c=>c==="workspace").length,0);
+});
+test("resuming a disconnected follow-up uses the new workspace even with the original edition PDF",async()=>{
+  const {S,ctx,opts,state}=fixture();
+  state.disconnect=false;
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  await job.done;
+  const first=S.revisions.latest(message.study);
+  state.disconnect=true;
+  const again=S.recompile({...ctx,session:thread},message.study,"改图");
+  await again.done;
+  assert.equal(again.error,"disconnected");
+  const branch=message.study.projectId;
+  assert.ok(branch);
+  assert.notEqual(branch,first.projectId);
+  state.disconnect=false;state.edit=true;
+  const next=S.retryStudy(ctx,thread,message,"repair",{resume:true});
+  await next.done;
+  assert.equal(next.error,undefined);
+  assert.equal(S.revisions.latest(message.study).projectId,branch);
+  assert.equal(S.revisions.adopted(message.study).projectId,first.projectId);
+});
