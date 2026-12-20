@@ -1,5 +1,5 @@
-// All entry points create the same immutable source -> target job. The preview
-// owns host objects. Only identities and a receipt survive a Zotero restart.
+// A saved migration contains decisions, not live items or PDF coordinates.
+// Rebuild native anchors and note handles before offering the preview again.
 (function(S){
 "use strict";
 const files=S.migrationFiles;
@@ -10,7 +10,7 @@ function start(ctx,session,sourceKey,targetKey,retry,hint,choice){
   const parent=source.parentItem || source;
   ctx.study?.dismiss?.("migration",session);
   return S.startStudy({...ctx,session,parent,item:source,title:files.label(source)+" → "+files.label(target)},
-    "migration",{target,choice:choice || retry?.study.choice,hint:hint || retry?.study.instruction},retry);
+    "migration",{target,choice:choice || retry?.study.choice,instruction:hint || retry?.study.instruction},retry);
 }
 function summary(job){
   const cards=job.cards, count=fn=>cards.filter(fn).length;
@@ -20,47 +20,110 @@ function summary(job){
   return ["批注 "+count(c=>!c.note),"子笔记 "+count(c=>c.note),written?"已写入 "+written:"",
     known?"已存在或共享 "+known:"",missing?"未定位 "+missing:"",skipped?"跳过 "+skipped:"","保留原件"].filter(Boolean).join(" · ");
 }
-async function plan({job,api}){
+const fingerprint=(win,value)=>S.studyAPI.fingerprint(win,value);
+function sourceRevision(win,card){
+  const n=card.note;
+  return fingerprint(win,n?JSON.stringify([n.parentID,n.getNote(),n.getTags(),n.getAttachments(),n.getRelations()]):card.sourceStamp);
+}
+function checkpoint(job){
+  if(!job.migrationInputs || !job.cards)return;
+  const rows=job.cards.map(c=>{
+    const key=(c.source || c.note).key;
+    const anchor=c.p && c.text?{id:c.p.id,start:c.p.text.indexOf(c.text),length:c.text.length,revision:c.paragraphRevision}:undefined;
+    return {key,anchor,revision:job.migrationInputs.revisions.get(key),decision:c.decision,
+      rationale:c.rationale,checked:c.checked,userChecked:c.userChecked,saved:!!(c.item || c.duplicate)};
+  });
+  return {version:1,files:job.migrationInputs.files,rows};
+}
+function same(a,b){
+  return a.library===b.library && a.key===b.key && a.parent===b.parent && a.stamp===b.stamp;
+}
+async function prepare({job,api},saved){
   const {ctx,opts}=job,source=ctx.item,target=opts.target;
-  job.target=target;
   job.update("准备迁移清单");
-  await api.identify(job,source);
-  await api.identify(job,target);
+  const files=[await api.identify(job,source),await api.identify(job,target)];
+  if(saved)api.ensure(saved.version===1 && files.every((f,i)=>same(f,saved.files[i])),
+    "迁移来源或目标 PDF 已变化，请重新生成预览。");
   const marks=source.getAnnotations().filter(a=>!a.deleted);
   const pending=new Set(S.migrationMarks.pending(source,target,marks));
+  const before=S.migrationMarks.snapshot(marks);
+  const notes=await S.migrationNotes.plan(source,target);
+  const entries=[...marks.map(source=>({source,sourceStamp:before.get(source.key)})),...notes];
+  const revisions=new Map(await Promise.all(entries.map(async c=>[(c.source || c.note).key,await sourceRevision(job.win,c)])));
+  api.check(job);
+  const prior=new Map(saved?.rows.map(r=>[r.key,r]));
+  const unchanged=key=>revisions.get(key)===prior.get(key)?.revision?prior.get(key):undefined;
   const rows=marks.map(source=>({source,reason:pending.has(source)?"尚未提交定位":undefined}));
-  const annotations=S.migrationMarks.plan(source,target,rows);
-  annotations.forEach((card,i)=>{
-    card.number=i+1;
+  if(saved && marks.some(a=>pending.has(a) && unchanged(a.key)?.anchor)){
+    const paragraphs=await S.pdfParagraphs(ctx,target);
+    api.check(job);
+    const byId=new Map(paragraphs.map(p=>[p.id,p]));
+    // SDT may change paragraph boundaries after an upgrade, even with an
+    // unchanged PDF timestamp. Reuse offsets only for the same paragraph.
+    const digests=new Map();
+    for(const row of rows){
+      const savedRow=unchanged(row.source.key);
+      if(!savedRow?.anchor || !pending.has(row.source))continue;
+      const {id,start,length,revision}=savedRow.anchor,p=byId.get(id);
+      if(p && !digests.has(id))digests.set(id,await fingerprint(job.win,p.text));
+      if(p && start>=0 && length>0 && start+length<=p.text.length && revision===digests.get(id)){
+        Object.assign(row,{p,text:p.text.slice(start,start+length),reason:"",paragraphRevision:revision,
+          method:savedRow.decision==="manual"?"手动定位":"Agent 定位"});
+      }else row.reason="目标段落已变化，请重新定位。";
+    }
+    api.check(job);
+  }
+  const annotations=S.migrationMarks.plan(source,target,rows,before);
+  annotations.forEach(card=>{
     if(!pending.has(card.source) && !card.duplicate)card.decision="unsupported";
   });
-  const notes=await S.migrationNotes.plan(source,target);
-  api.check(job);
+  job.target=target;
+  job.migrationInputs={files,revisions};
   job.cards=[...annotations,...notes];
-  await run(job,opts.hint);
+  job.cards.forEach((card,i)=>{card.number=i+1;});
+  if(saved){
+    for(const c of job.cards){
+      if(c.duplicate || c.decision==="unsupported")continue;
+      const key=(c.source || c.note).key,r=unchanged(key);
+      if(!r){
+        if(prior.has(key))c.reason="来源已修改，需重新核对。";
+        continue;
+      }
+      c.userChecked=r.userChecked;
+      if(c.source && r.decision!=="skip" && !c.p)continue;
+      c.checked=!r.saved && !!r.checked;
+      c.decision=r.decision;
+      c.rationale=r.rationale;
+      if(c.source && r.decision==="skip"){c.reason="";c.method="已跳过";}
+    }
+    job.caption=summary(job);
+    const pending=job.cards.filter(c=>!c.duplicate && !c.decision).length;
+    if(pending)job.warning="还有 "+pending+" 项需核对，可用 /继续迁移 补充要求。";
+  }
+  job.refresh();
+}
+async function plan(scope){
+  await prepare(scope);
+  await run(scope.job,scope.job.opts.instruction);
 }
 async function run(job,hint){
   const {ctx,target}=job;
   const description=pdf=>({key:pdf.key,title:files.describe(pdf)});
   const request={A:description(ctx.item),B:description(target),sameParent:!!ctx.item.parentID && ctx.item.parentID===target.parentID,
-    total:job.cards.length,request:job.opts.hint || "迁移 A 的批注和笔记到 B",
-    followUp:hint!==job.opts.hint?hint:undefined};
+    total:job.cards.length,request:job.opts.instruction || "迁移 A 的批注和笔记到 B",
+    followUp:hint!==job.opts.instruction?hint:undefined};
   try{
-    await S.agentTurn(job,{agent:"migration",label:"迁移 · "+target.key,workspace:S.migrationWorkspace,
-      tools:S.migrationTools,prompt:S.migrationPrompt,request});
+    const workspace=(j,guard)=>S.migrationWorkspace(j,guard,text=>fingerprint(j.win,text));
+    await S.agentTurn(job,{agent:"migration",label:"迁移 · "+target.key,workspace,
+      tools:S.agents.tools("migration"),prompt:S.migrationPrompt,request});
     if(job.undecided)job.warning="还有 "+job.undecided+" 项未决定，可用 /继续迁移 补充要求。";
   }finally{
     job.caption=job.cards.length?summary(job):"来源没有可迁移的批注或子笔记。";
   }
 }
 function resume({ctx,session,message=latest(session)},hint){
-  const job=S.studyJob(message);
-  if(!job?.cards || job.thread!==session)return "请先在本会话创建迁移预览。";
-  if(job.running || job.saving)return "本次迁移正在进行。";
-  return S.tasks.resume(job,ctx.win,async()=>{
-    for(const verify of job.validators)await verify();
-    await run(job,hint || "检查未决定或存疑的项目，继续准备迁移预览。");
-  });
+  if(message?.study?.kind!=="migration")return "请先在本会话创建迁移预览。";
+  return S.tasks.continue({ctx,session,message},hint);
 }
 // Notes are last on write, first on undo. A surviving copied note may refer
 // to any of our annotations, so preserve those if note undo is refused.
@@ -118,13 +181,13 @@ async function request({ctx,session,signal},text){
 }
 // A user can replace a proposed match, including a false negative, without
 // repeating semantic matching. Geometry always comes from the target PDF.
-async function relocate({session,signal,message=latest(session)},arg){
+async function relocate({ctx,session,signal,message=latest(session)},arg){
   const job=S.studyJob(message);
   const match=/^#?(\d+)\s+(?:[pP](\d+)\s+)?([\s\S]+)$/u.exec(arg.trim());
   if(!match)return "用 /重定位 2 目标原句 指定批注。可在引文前加 p5 限定 PDF 第 5 页。";
   const [_,number,page,quote]=match;
   const card=job?.cards?.find(c=>c.number===Number(number));
-  if(!card || job.running || job.saving)return "请在本次迁移预览中选择批注序号。";
+  if(!card?.source || job.running || job.saving)return "请在本次迁移预览中选择批注序号。";
   if(card.item || card.duplicate)return "目标已有该批注。如需修改本次写入，请先撤销。";
   const target=job.target;
   const rows=await S.pdfParagraphs(job.ctx,target,page?Number(page)-1:null);
@@ -132,6 +195,7 @@ async function relocate({session,signal,message=latest(session)},arg){
   const hits=rows.filter(r=>r.text.includes(quote));
   if(!hits.length)return "在目标中找不到这段引文。请复制一段连续的目标 PDF 原文。";
   if(hits.length>1)return "有多个匹配位置，请限定页码或加长引文。";
+  const paragraphRevision=job.migrationInputs && await fingerprint(ctx.win,hits[0].text);
   for(const verify of job.validators)await verify();
   if(signal.aborted)return;
   if(!session.messages.includes(message) || S.studyJob(message)!==job || job.running || job.saving || !job.cards.includes(card) || card.item || card.duplicate)
@@ -139,7 +203,7 @@ async function relocate({session,signal,message=latest(session)},arg){
   S.migrationMarks.verify(card,job.ctx.item,target);
   const [next]=S.migrationMarks.plan(job.ctx.item,target,[{source:card.source,p:hits[0],text:quote,method:"手动定位",checked:true}]);
   if(!next.p || next.duplicate)return next.reason;
-  next.number=card.number;next.decision="manual";
+  next.number=card.number;next.decision="manual";next.paragraphRevision=paragraphRevision;
   job.cards[job.cards.indexOf(card)]=next;
   job.caption=summary(job);job.refresh();
   return "已更新批注 #"+number+" 的预览 · 第 "+(next.p.pageIndex+1)+" 页\n"+quote+"\n确认迁移后写入。";
@@ -155,7 +219,16 @@ async function decide({session},undo){
 const tool={name:"migration_preview",
   description:"Delegate annotation and child-note migration to the migration agent. Provide distinct source and target PDF attachment keys from the current library, never parent keys. Include scope and user preferences in instruction. Works across papers and languages. Only prepares a preview. Do not repeat or claim changes are saved.",
   inputSchema:{type:"object",properties:{source:{type:"string"},target:{type:"string"},instruction:{type:"string"}},required:["source","target"],additionalProperties:false}};
-S.agents.register({id:"migration",label:"迁移 Agent",tools:[tool],commands:{
+const task={kind:"migration",label:"迁移批注与笔记",role:"oc",run:plan,restore:prepare,checkpoint,change,
+  restart:({ctx,session,message,info})=>start(ctx,session,info.item,info.target,message),
+  entries:job=>(job.cards || []).map((c,i)=>({
+    number:c.number || i+1,key:(c.source || c.note)?.key,title:c.title,
+    state:c.item?"written":c.duplicate?"existing":c.decision || "pending",
+    checked:!!c.checked,original:c.original,target:c.text,comment:c.options?.comment,
+    page:c.p && c.p.pageIndex+1,reason:c.rationale || c.reason,warning:c.warning,error:c.error
+  })),
+  continue:({job},hint)=>run(job,hint || "检查未决定或存疑的项目，继续准备迁移预览。")};
+S.agents.register({id:"migration",label:"迁移 Agent",task,tools:[tool],once:{migration_preview:true},commands:{
   迁移:{action:"request",phase:"查找来源和目标 PDF",hint:"批注和笔记 · 来源 → 目标",
     matches:(_,q)=>/^(?:请|帮我|请帮我)?\s*(?:把|将|从).+(?:批注|笔记|高亮|旁注|注释).*(?:迁移|转移|复制|同步)(?:到|至|给).+/u.test(q)},
   继续迁移:{action:"resume",hint:"让迁移 Agent 根据补充要求继续核对",matches:(_,q)=>/^继续迁移/.test(q)},

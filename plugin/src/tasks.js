@@ -1,8 +1,8 @@
 (function(S){
 "use strict";
 const jobs=new Map(),subscribers=new Set();
-const labels={margin:"段落旁注",migration:"迁移批注与笔记",full:"全文翻译"};
-const roleFor=kind=>kind==="full"?"full":kind==="migration"?"oc":"chat";
+const labels=Object.fromEntries((S.agents?.tasks() || []).map(t=>[t.kind,t.label]));
+const roleFor=kind=>S.agents.task(kind)?.role || "chat";
 function taskStatus(job){
   if(!job)return "";
   if(job.saving)return job.writeProgress.action+"中";
@@ -45,14 +45,11 @@ function digest(report){
 function latest(session){
   return session.messages.findLast(m=>m.study?.kind==="full");
 }
-function jobFor(m){
-  const job=jobs.get(m.study.id);
-  return job?.message===m?job:null;
-}
+const jobFor=m=>jobs.get(m) || null;
 function requestStats(t){
   if(!t)return "";
   const extra=[t.supplements && "补译 "+t.supplements,t.splits && "拆批 "+t.splits,
-    t.retries && "限流重试 "+t.retries].filter(Boolean);
+    t.retries && "限流重试 "+t.retries,t.inputChars && "输入 "+t.inputChars+" 字符"].filter(Boolean);
   return ["翻译请求 "+t.requests+" 次",...(extra.length?["首译 "+t.initial,...extra]:[])].join(" · ");
 }
 function describe(m){
@@ -89,17 +86,28 @@ S.reportText=m=>{
   ].filter(Boolean).join("\n"));
   return [info.title,info.arxiv,describe(m),job?.warning,...details].filter(Boolean).join("\n");
 };
+function definition(kind){
+  const task=S.agents.task(kind);
+  if(!task)throw Error("找不到任务类型 "+kind);
+  return task;
+}
+const busy=job=>!!(job && (job.running || job.saving || job.adding));
+function savePreview(job){
+  if(job.restoring || !job.task.checkpoint)return;
+  const snapshot=job.task.checkpoint(job);
+  if(snapshot!=null)job.message.study.snapshot=snapshot;
+}
 function checkpoint(job){
-  // Only persist a small local receipt. Never serialize the live job or its settings.
   const info=job.message.study;
+  savePreview(job);
   if(job.translation){
-    const {requests,initial,supplements,splits,retries,causes,saved,cached}=job.translation;
-    info.requests={requests,initial,supplements,splits,retries,causes,saved,cached};
+    const {requests,initial,supplements,splits,retries,causes,saved,cached,inputChars}=job.translation;
+    info.requests={requests,initial,supplements,splits,retries,causes,saved,cached,inputChars};
   }
   Object.assign(info,{status:taskStatus(job),caption:job.caption || "",result:job.result?.key,
     phase:job.phase,baseEdition:job.opts.baseEdition,saved:job.opts.saved,localOnly:job.opts.localOnly,summary:digest(job.report),samples:job.samples,error:job.error,
-    repairError:job.repairError,layoutNote:job.layoutNote,balanceAvailable:job.balanceAvailable,
-    arxiv:job.opts.arxiv,failed:!!job.error,role:job.flow?.key==="repair" || job.repair?"oc":roleFor(job.kind)});
+    repairError:job.repairError,layoutNote:job.layoutNote,balanceAvailable:job.balanceAvailable,warning:job.warning,
+    arxiv:job.opts.arxiv,failed:!!job.error,role:job.flow?.key==="repair" || job.repair?"oc":job.authRole || job.task.role});
   S.store.touch();
 }
 S.stopRepair=session=>{for(const j of jobs.values())if(j.repair===session)j.abort.abort();};
@@ -109,117 +117,212 @@ S.repairProgress=session=>{
 };
 S.studyActive=id=>{
   if(S.arxivCard?.active(id) || S.choiceCards?.active(id))return true;
-  for(const j of jobs.values())if(j.owner===id && (j.running || j.saving || j.adding))return true;
+  for(const j of jobs.values())if(j.owner===id && busy(j))return true;
   return false;
 };
-S.studyBusy=message=>{
-  const job=jobs.get(message.study.id);
-  return job?.message===message && (job.running || job.saving || job.adding);
-};
-S.forgetStudy=message=>{
-  if(jobs.get(message.study.id)?.message===message)jobs.delete(message.study.id);
-};
+S.studyBusy=message=>busy(jobFor(message));
+S.forgetStudy=message=>{if(!S.studyBusy(message))jobs.delete(message);};
 S.stopStudy=()=>{for(const job of jobs.values())job.abort.abort();jobs.clear();};
+
+// The receipt belongs to one transcript. A fork may contain a copy of the
+// same public ID, but it must never take over another job or its model turn.
+function createJob(ctx,session,message,opts){
+  const info=message.study,task=definition(info.kind);
+  const context={parent:ctx.parent,item:ctx.item,title:info.title,key:ctx.key};
+  const sameThread=info.bindingOwner===session.id;
+  return {id:info.id,kind:info.kind,task,message,thread:session,handoff:ctx.handoff,hint:opts.hint,
+    owner:session.id,ctx:context,opts,label:task.label,validators:[],
+    remoteId:sameThread?info.remoteId:null,provider:sameThread?info.provider:null,
+    trackRemote(id){
+      if(!info.remoteIds.includes(id))info.remoteIds.push(id);
+      if((task.restore || this.sourceRepair) && this.provider){
+        info.bindingOwner=session.id;info.remoteId=id;info.provider=this.provider;
+      }
+      S.store.touch();
+    },
+    // A streamed text delta changes only the timeline. Rebuild potentially
+    // large snapshots when a preview actually changes.
+    notify(){update(this);},
+    refresh(){
+      if(this.running){savePreview(this);S.store.touch();}
+      else checkpoint(this);
+      update(this);
+    },
+    update(phase,fraction){
+      this.phase=info.phase=phase;this.fraction=fraction;update(this);
+    }};
+}
+// All operations acquire the job synchronously, before any model or file I/O.
+function execute(job,win,phase,operation){
+  if(busy(job))throw Error("任务仍在运行。");
+  const abort=new win.AbortController();
+  const info=job.message.study;
+  if(job.restoring && info.error)info.previousFailure=info.error;
+  if(!job.restoring)delete info.previousFailure;
+  Object.assign(job,{win,config:S.config(),abort,signal:abort.signal,started:Date.now(),running:true,
+    error:undefined,warning:"",receipt:"",missingKey:false,fraction:undefined,phase});
+  Object.assign(info,{status:"进行中",phase,error:undefined,failed:false});
+  jobs.set(job.message,job);
+  S.store.touch();
+  S.refreshStudySessions();
+  update(job);
+  job.done=(async()=>{
+    try{
+      await operation({job,api:S.studyAPI});
+      S.studyAPI.check(job);
+    }catch(e){job.error=job.signal.aborted?"任务已停止":e.message || String(e);}
+    finally{
+      job.flow?.finish();
+      job.running=false;job.config=null;job.win=null;
+      if(job.restoring){
+        // A failed rebind never overwrites the recoverable snapshot.
+        jobs.delete(job.message);
+        Object.assign(info,{status:"等待处理",failed:true,error:job.error});
+        S.store.touch();
+      }else job.refresh();
+      S.refreshStudySessions();
+    }
+  })();
+  return job;
+}
 S.startStudy=(ctx,kind,opts,retry)=>{
-  const project=S.store.liveProject(ctx.key);
+  const task=definition(kind),project=S.store.liveProject(ctx.key);
   let session=ctx.session || ctx.view?.state().session || project.sessions.find(s=>s.id===project.active) ||
     project.composer || S.store.compose(ctx.key,ctx.libraryID?"opencode":"chat","default");
   if(retry && !session.messages.includes(retry))throw Error("会话已切换，请返回原会话重试。");
   const parent=ctx.parent;
-  const current=[...jobs.values()].find(j=>j.owner===session.id && j.kind===kind &&
-    j.ctx.parent.id===parent.id && (kind!=="migration" || j.ctx.item.id===ctx.item.id && j.opts.target.id===opts.target.id) && (j.running || j.saving || j.adding));
+  const current=[...jobs.values()].find(j=>j.thread===session && j.kind===kind && busy(j) &&
+    j.ctx.parent.id===parent.id && j.ctx.item?.id===ctx.item?.id && j.opts.target?.id===opts.target?.id);
   if(current){
-    const sameVersion=current.opts.arxiv===opts.arxiv || current.opts.arxiv?.replace(/v\d+$/,"")===opts.arxiv;
-    if(kind==="full" && (current.opts.mode!==opts.mode || !sameVersion || !!current.opts.saved!==!!opts.saved || current.opts.main!==opts.main || retry && retry!==current.message))
+    if(retry && retry!==current.message || task.compatible && !task.compatible(current,opts))
       throw Error("同篇文献已有另一个版本或模式的任务正在运行。");
     ctx.study?.reveal(current.id);return current;
   }
-  const config=S.config();
-  if(kind==="full" && !retry && !opts.saved)
-    session=ctx.translationSession || S.newTranslationSession(ctx,session,ctx.title);
-  const old=retry && jobs.get(retry.study.id);
+  if(!retry && task.openSession)session=task.openSession(ctx,session,opts);
   const prior=retry?.study;
-  const id=prior?.id && (!old || old.message===retry)?prior.id:Zotero.Utilities.randomString(18);
-  const abort=new ctx.win.AbortController();
-  const context={parent,item:ctx.item,title:ctx.title,key:ctx.key};
-  const message=retry || {role:"assistant",local:true,text:labels[kind]};
-  if(kind==="migration" || kind==="margin")message.agent=kind;
-  if(kind==="full")message.agent=opts.saved && !opts.localOnly?"repair":"translator";
-  message.study={id,kind,title:ctx.title,library:parent.libraryID,parent:parent.key,item:ctx.item?.key,
-    remoteIds:message.study?.remoteIds || [],choice:opts.choice,scope:opts.scope,pageIndex:opts.pageIndex,
-    instruction:kind==="migration"?opts.hint:opts.instruction,target:opts.target?.key,mode:opts.mode,repair:opts.repair,arxiv:opts.arxiv,status:"进行中",
+  const id=prior?.id || Zotero.Utilities.randomString(18);
+  const message=retry || {role:"assistant",local:true,text:task.label};
+  message.agent=task.agent;
+  message.study={id,kind,startedAt:Date.now(),title:ctx.title,library:parent.libraryID,parent:parent.key,item:ctx.item?.key,
+    remoteIds:prior?.remoteIds || [],choice:opts.choice,scope:opts.scope,pageIndex:opts.pageIndex,
+    instruction:opts.instruction,target:opts.target?.key,mode:opts.mode,repair:opts.repair,arxiv:opts.arxiv,status:"进行中",
     saved:opts.saved,localOnly:opts.localOnly,baseEdition:opts.baseEdition,balance:opts.balance,hint:opts.hint,
-    main:opts.main,mainChoices:prior?.mainChoices};
+    main:opts.main,mainChoices:prior?.mainChoices,projectId:opts.projectId || prior?.projectId,
+    download:prior?.download,mainReason:opts.main===prior?.main?prior?.mainReason:undefined,
+    fromProject:opts.fromProject,sourceHint:opts.sourceHint,translationHint:opts.translationHint};
+  if(prior && opts.restart!=="source")Object.assign(message.study,{sourceReport:prior.sourceReport,sourceMain:prior.sourceMain});
+  if(prior?.stage==="source" && opts.restart==="source" && opts.resumeStage && prior.main===opts.main &&
+      prior.bindingOwner===session.id && prior.remoteId){
+    Object.assign(message.study,{remoteId:prior.remoteId,bindingOwner:prior.bindingOwner,provider:prior.provider});
+  }
   if(session.pending)S.store.promote(ctx.key,session);
   if(!retry){
-    if(!session.messages.length && kind!=="full")session.title=labels[kind]+" · "+ctx.title.slice(0,26);
+    if(!session.messages.length && !task.openSession)session.title=task.label+" · "+ctx.title.slice(0,26);
     session.messages.push(message);
   }
-  const job={id,kind,message,thread:session,handoff:ctx.handoff,hint:opts.hint,owner:session.id,ctx:context,opts,win:ctx.win,label:labels[kind],config,abort,signal:abort.signal,
-    validators:[],running:true,started:Date.now(),phase:"读取文献",
-    trackRemote(id){message.study.remoteIds.push(id);S.store.touch();},
-    refresh(){if(!this.running)checkpoint(this);update(this);},
-    update(phase,fraction){this.phase=phase;this.fraction=fraction;update(this);}};
-  if(kind==="full")job.flow=S.translationStages.create(job,prior);
-  jobs.set(id,job);
-  S.store.touch();
-  S.refreshStudySessions();
+  const job=createJob(ctx,session,message,opts);
+  task.initialize?.(job,prior);
+  execute(job,ctx.win,"读取文献",task.run);
   ctx.study?.reveal(id);
-  return execute(job,()=>S.runStudyTask(job));
-};
-// A retry reuses the exact transcript receipt, never the current selection.
-S.retryStudy=(ctx,session,message,stage,{resume=false,skip=false,hint,main}={})=>{
-  const info=message.study,live=jobFor(message);
-  if(!session.messages.includes(message) || S.studyBusy(message))throw Error("任务已变化或仍在运行。");
-  if(info.kind==="migration")return S.migration.start(ctx,session,info.item,info.target,message);
-  const parent=Zotero.Items.getByLibraryAndKey(info.library,info.parent);
-  if(!parent || parent.deleted)throw Error("原文献已移除，请重新选择文献。");
-  const item=live?.ctx.item || (info.item && Zotero.Items.getByLibraryAndKey(info.library,info.item));
-  if(info.mode!=="tex" && info.item && (!item || item.deleted))throw Error("原附件已移除，请重新选择 PDF。");
-  if(!live && info.kind==="margin" && info.scope==="selected")throw Error("请重新选中段落后生成旁注。");
-  const opts={...(live?.opts || {choice:info.choice,scope:info.scope,pageIndex:info.pageIndex,mode:info.mode,instruction:info.instruction,repair:info.repair,
-    arxiv:info.arxiv,main:info.main,saved:info.saved,localOnly:info.localOnly,baseEdition:info.baseEdition,balance:info.balance,hint:info.hint})};
-  if(info.kind==="full"){
-    const selected=stage || info.stage || (info.repairError?"repair":"source");
-    if(main!==undefined || info.stages?.[0]?.state==="choice"){
-      if(selected!=="source" || !info.mainChoices?.includes(main) || opts.saved && info.main && main!==info.main)
-        throw Error("请从原稿的候选列表中选择 TeX 主文件。");
-      opts.main=main;
-    }
-    if(!info.stages && selected==="repair" && info.mode==="tex"){
-      Object.assign(opts,{saved:true,repair:true,baseEdition:info.edition,hint:hint || "检查排版并修复问题"});
-    }else if(info.stages){
-      const step=info.stages.find(s=>s.key===selected);
-      if(!step || ["pending","invalid"].includes(step.state) || selected==="publish" && step.state==="done")
-        throw Error("该阶段当前不可重试。");
-      opts.restart=selected;
-      opts.resumeStage=resume || !stage;
-      opts.skipRepair=skip;
-      opts.fresh=selected==="translate" && step.state==="done" && !opts.saved;
-      if(opts.saved && !opts.baseEdition)opts.baseEdition=info.stages.find(s=>s.key==="translate")?.edition;
-      if(selected==="repair" && !skip){
-        opts.repair=true;
-        opts.hint=hint || opts.hint || "检查排版并修复问题";
-      }
-    }
-  }
-  return S.startStudy({...ctx,session,parent,item,title:info.title},info.kind,opts,message);
-};
-function resume(job,win,operation){
-  if(job.running || job.saving || jobFor(job.message)!==job)throw Error("任务已变化，请重新选择。");
-  const abort=new win.AbortController();
-  Object.assign(job,{win,config:S.config(),abort,signal:abort.signal,started:Date.now(),running:true,
-    error:"",warning:"",receipt:"",missingKey:false,fraction:undefined,phase:job.kind==="margin"?"继续旁注":"继续迁移"});
-  job.update(job.phase);S.refreshStudySessions();
-  return execute(job,operation);
-}
-function execute(job,operation){
-  job.done=(async()=>{
-    try{await operation();}
-    catch(e){job.error=job.signal.aborted?"任务已停止":e.message || String(e);}
-    finally{job.flow?.finish();job.running=false;job.config=null;job.win=null;job.refresh();S.refreshStudySessions();}
-  })();
   return job;
+};
+function inputs(ctx,info,live){
+  const itemFor=key=>key && Zotero.Items.getByLibraryAndKey(info.library,key);
+  const parent=itemFor(info.parent),item=live?.ctx.item || itemFor(info.item),target=itemFor(info.target);
+  if(!parent || parent.deleted)throw Error("原文献已移除，请重新选择文献。");
+  if(info.mode!=="tex" && info.item && (!item || item.deleted))throw Error("原附件已移除，请重新选择 PDF。");
+  if(info.target && (!target || target.deleted))throw Error("目标 PDF 已移除。");
+  const opts={...(live?.opts || {choice:info.choice,scope:info.scope,pageIndex:info.pageIndex,mode:info.mode,instruction:info.instruction,repair:info.repair,
+    arxiv:info.arxiv,main:info.main,saved:info.saved,localOnly:info.localOnly,baseEdition:info.baseEdition,balance:info.balance,hint:info.hint,target})};
+  return {context:{...ctx,parent,item,title:info.title},opts};
+}
+function canRestore(message){
+  const info=message?.study;
+  return !!(info?.snapshot && S.agents.task(info.kind)?.restore);
+}
+function canResume(message){
+  const info=message?.study,task=info && S.agents.task(info.kind),job=jobFor(message);
+  if(!task || busy(job))return false;
+  if(task.canResume)return task.canResume(info,job);
+  return !!task.continue && (task.checkpoint?canRestore(message):!!job);
+}
+function continueTask({ctx,session,message},hint,restoreOnly=false){
+  if(!message || !session.messages.includes(message))return "请先在本会话创建预览。";
+  const info=message.study,task=definition(info.kind);
+  let job=jobFor(message);
+  if(job && job.thread!==session)return "请在本会话操作原预览。";
+  if(busy(job))return "任务正在运行，可通过「引导」补充要求。";
+  if(!restoreOnly && !task.continue)return "该任务请使用阶段续跑。";
+  if(job && task.checkpoint && !canRestore(message))return "尚未生成预览，请重试任务。";
+  if(job && restoreOnly)return job;
+  if(!job){
+    if(!canRestore(message))return "本会话没有可恢复的预览。";
+    const {context,opts}=inputs(ctx,info);
+    job=createJob(context,session,message,opts);
+    job.restoring=true;
+  }
+  return execute(job,ctx.win,job.restoring?"恢复原预览":"继续"+task.label,async scope=>{
+    if(job.restoring){
+      await task.restore(scope,info.snapshot);
+      S.studyAPI.check(job);
+      job.restoring=false;
+    }
+    if(restoreOnly){
+      if(info.previousFailure)job.warning=[job.warning,"上次执行 · "+info.previousFailure].filter(Boolean).join(" ");
+      return;
+    }
+    delete info.previousFailure;
+    for(const verify of job.validators)await verify();
+    S.studyAPI.check(job);
+    await task.continue(scope,hint);
+  });
+}
+const restore=scope=>continueTask(scope,"",true);
+function select(job,numbers,checked){
+  if(!job || busy(job) || !job.cards)throw Error("请先恢复预览并等待当前操作结束。");
+  if(typeof checked!=="boolean" || !Array.isArray(numbers) || !numbers.length)
+    throw Error("请指定预览序号和勾选状态。");
+  const requested=new Set(numbers);
+  const selected=job.cards.filter(c=>requested.has(c.number) && !c.item && !c.duplicate && (c.p || c.note));
+  if(selected.length!==requested.size)throw Error("部分预览项已变化或不可选，请重新读取。");
+  for(const c of selected)c.userChecked=c.checked=checked;
+  job.refresh();
+  return {job:job.id,selected:selected.map(c=>c.number),checked,pending:true};
+}
+function control(job,action,instruction){
+  if(!job?.running || job.committing)throw Error("任务不在可控制的运行阶段。");
+  if(action==="guide")return {job:job.id,guide:S.guidance.relay(job,instruction),status:"已排队"};
+  if(action==="stop"){
+    job.abort.abort();job.refresh();
+    return {job:job.id,status:"已请求停止"};
+  }
+  if(!job.sourceRepair && job.repair?.status!=="running")throw Error("此任务尚未进入排版修复。");
+  if(action==="pause")job.pauseRequested=true;
+  else if(action==="resume" && (job.resume || job.pauseRequested)){
+    if(instruction){
+      if(job.sourceRepair)job.sourceDirective=instruction;
+      else job.hint=instruction;
+    }
+    job.pauseRequested=false;job.resume?.();
+  }else throw Error("修复未暂停。");
+  job.refresh();
+  return {job:job.id,status:action==="pause"?"已请求暂停":"已继续"};
+}
+// A retry reuses the exact transcript receipt, never the current selection.
+S.retryStudy=(ctx,session,message,stage,options={})=>{
+  const info=message.study,live=jobFor(message);
+  if(!session.messages.includes(message) || busy(live))throw Error("任务已变化或仍在运行。");
+  if(!stage && canRestore(message) && options.resume)
+    return continueTask({ctx,session,message},options.hint);
+  const task=definition(info.kind);
+  if(task.restart)return task.restart({ctx,session,message,info});
+  const {context,opts}=inputs(ctx,info,live);
+  if(!live && info.kind==="margin" && info.scope==="selected"){
+    if(canRestore(message))return continueTask({ctx,session,message},options.hint);
+    throw Error("请重新选中段落后生成旁注。");
+  }
+  task.retry?.({...options,info,opts,stage});
+  return S.startStudy({...context,session},info.kind,opts,message);
 };
 S.arxivID=parent=>{
   for(const raw of [parent.getField("url"),parent.getField("DOI")?.replace(/^10\.48550\/arxiv\./i,"")]){
@@ -237,7 +340,7 @@ S.agents?.register({id:"tasks",label:"任务进度",commands:{
 },actions:{
   status:({session},q)=>S.reportText(reportFor(session,q)) || "当前对话没有对应任务。"
 }});
-S.tasks={resume,labels,names,digest,taskStatus,roleFor,requestStats,latest,
+S.tasks={continue:continueTask,restore,canRestore,canResume,select,control,labels,names,digest,taskStatus,roleFor,requestStats,latest,
   subscribe(emit){subscribers.add(emit);return ()=>subscribers.delete(emit);}
 };
 })(Scholar);

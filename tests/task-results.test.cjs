@@ -2,11 +2,12 @@ const test=require("node:test"),assert=require("node:assert/strict"),fs=require(
 function setup(){
   const S={toolLabels:{},studyJob:m=>m?.live,tasks:{taskStatus:job=>job.running?"进行中":"待确认"}};
   const session={messages:[]},calls=[];
-  for(const name of ["agents","alignment","task-results"])
+  for(const name of ["agents","alignment","translation-agent","margin-agent","migration-agent","task-results"])
     new Function("Scholar",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S);
-  for(const id of ["margin","migration"])S.agents.register({id,actions:{resume({message},text){
-    calls.push([id,message.study.id,text]);return message.live;
-  }}});
+  S.tasks.canResume=m=>!!(m.live && !m.live.running && S.agents.task(m.study.kind).continue);
+  S.tasks.continue=({message},text)=>{
+    calls.push([message.study.kind,message.study.id,text]);return message.live;
+  };
   const add=(id,kind,extra={})=>{
     const m={study:{id,kind,title:"Example"},live:{id,kind,config:{apiKey:"PRIVATE"},...extra}};
     session.messages.push(m);return m;

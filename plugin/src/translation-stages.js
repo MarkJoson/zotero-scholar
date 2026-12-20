@@ -19,22 +19,33 @@ function create(job,prior){
   let current=rows[index];
   const row=k=>rows.find(s=>s.key===k);
   if(prior){
+    // Keep completed evidence independently from the mutable stage cursor.
+    // A retry invalidates downstream products, not the user's conversation.
+    const run={stage:prior.stage,error:prior.error || prior.repairError,diagnostic:prior.diagnostic,
+      timeline:prior.timeline,activity:[...(prior.activity || [])]};
+    info.previousRuns=[...(prior.previousRuns || [])];
     if(index>keys.indexOf("translate"))info.requests=prior.requests;
     if(index>0)info.inputHash=prior.inputHash;
     if(start!=="publish"){
       // Keep user messages, unrelated tasks and the original repair session.
       for(let i=thread.messages.length-1;i>=0;i--){
         const m=thread.messages[i];
-        if(m.parentTask===prior.id && m.role==="assistant" && (m.agent==="repair" || m.from==="repair"))
+        if(m.parentTask===prior.id && m.role==="assistant" && (m.agent==="repair" || m.from==="repair")){
+          if(m.timeline?.length)run.activity.push({timeline:m.timeline,text:m.text});
           thread.messages.splice(i,1);
+        }
       }
     }
     if(start==="repair" && opts.resumeStage && previous("repair")?.edition){
       current.edition=previous("repair").edition;
       current.pdf=previous("repair").pdf;
     }
-    if(start==="publish")info.caption=prior.caption;
+    if(start==="publish"){
+      info.caption=prior.caption;
+      if(prior.publication)info.publication=prior.publication;
+    }
     info.edition=rows.findLast(s=>s.edition)?.edition;
+    if(run.timeline?.length || run.activity.length || run.error || run.diagnostic)info.previousRuns.push(run);
   }
   function changed(){
     info.stage=current.key;
@@ -84,6 +95,7 @@ function create(job,prior){
       if(!id || !await IOUtils.exists(S.editions.file(dir,id)))
         throw Error("此阶段的译稿缓存已清理，请从翻译阶段重试。");
       const data=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,id)));
+      if(data.projectId)info.projectId=opts.projectId=data.projectId;
       if(rows.findLast(s=>s.edition===id)?.pdf){
         const file=path(dir,id);
         if(!await IOUtils.exists(file))throw Error("此阶段的 PDF 缓存已清理，请从编译阶段重试。");
@@ -93,5 +105,37 @@ function create(job,prior){
     }
   };
 }
-S.translationStages={labels,create};
+// Only the translation workflow knows which downstream editions a retry invalidates.
+function retry({info,opts,stage,resume,skip,hint,main,repair}){
+  Object.assign(opts,{projectId:info.projectId,fromProject:info.fromProject,sourceHint:info.sourceHint,translationHint:info.translationHint});
+  const selected=stage || info.stage || (info.repairError?"repair":"source");
+  if(selected==="source"){
+    if(hint)opts.sourceHint=hint;
+    if(repair)Object.assign(opts,{repair:true,localOnly:false});
+  }
+  if(selected==="translate" && hint)opts.translationHint=hint;
+  if(selected==="compile" && hint)opts.hint=hint;
+  if(main!==undefined || info.stages?.[0]?.state==="choice"){
+    if(selected!=="source" || !info.mainChoices?.includes(main) || opts.saved && info.main && main!==info.main)
+      throw Error("请从原稿的候选列表中选择 TeX 主文件。");
+    opts.main=main;
+  }
+  if(!info.stages && selected==="repair" && info.mode==="tex"){
+    Object.assign(opts,{saved:true,repair:true,baseEdition:info.edition,hint:hint || "检查排版并修复问题"});
+  }else if(info.stages){
+    const step=info.stages.find(s=>s.key===selected);
+    if(!step || ["pending","invalid"].includes(step.state) || selected==="publish" && step.state==="done")
+      throw Error("该阶段当前不可重试。");
+    opts.restart=selected;
+    opts.resumeStage=resume || !stage;
+    opts.skipRepair=skip;
+    opts.fresh=selected==="translate" && step.state==="done" && !opts.saved;
+    if(opts.saved && !opts.baseEdition)opts.baseEdition=info.stages.find(s=>s.key==="translate")?.edition;
+    if(selected==="repair" && !skip){
+      opts.repair=true;
+      opts.hint=hint || opts.hint || "检查排版并修复问题";
+    }
+  }
+}
+S.translationStages={labels,create,retry};
 })(Scholar);

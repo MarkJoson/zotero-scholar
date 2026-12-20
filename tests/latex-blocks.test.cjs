@@ -1,6 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 const S={};
-for(const file of ["models","study","translator"])
+for(const file of ["models","agent-turn","study","translator"])
   new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
 
 const rows=texts=>texts.map((text,i)=>({id:"b-"+i,text}));

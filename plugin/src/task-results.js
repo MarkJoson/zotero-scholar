@@ -1,5 +1,6 @@
 // Agent-to-agent reads use the same conversation receipts the user can see.
-// Never serialize a job, model config, live Zotero item or another session.
+// Delegating readers follow an explicit translation link. Never serialize
+// a job, model config, live Zotero item or an entire conversation.
 (function(S){
 "use strict";
 const job={type:"string",description:"本会话中已有的任务 id。"};
@@ -7,38 +8,31 @@ const number={type:"integer",minimum:1,description:"原始段落、批注或诊�
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
 const read={name:"task_read",description:"查看同一会话的任务与实际进度。不填 job 列出任务（最新在前）。指定 job 读取旁注、迁移预览或排版诊断。number 查看某项，offset 和 nextOffset 用于分页。checked 表示当前勾选，written 才是已写入。请勿轮询。",
   inputSchema:object({job,number,offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1}})};
-const revise={name:"task_continue",description:"用户要求修改已有的旁注或迁移预览时，按 job 精确委托原 Agent 续聊，instruction 传达用户要求。仅后台修订预览，不写入，不重复启动。",
+const revise={name:"task_continue",description:"用户要求修改已有的旁注或迁移预览时，按 job 精确委托原 Agent 续聊，instruction 传达用户要求。已有任务运行中时转交要求。重启后先从本机恢复。修订预览不写入，不重复启动。",
   inputSchema:object({job,instruction:{type:"string"}},["job","instruction"])};
-const control={name:"task_control",description:"按任务编号诊断或处理问题。diagnose 不填 job 读取插件版本、服务配置状态、运行时、arXiv 冷却和近期失败工具。用户要求重连托管 OpenCode 时用 reconnect，不填 job，等所有在途请求结束后释放服务，下次使用时重启。指定 job 诊断失败阶段、请求和缓存。待选择时向用户展示 mainChoices，仅在用户明确指定主文件后用 resume 和 main 传入所选相对路径。翻译出错后 resume 从失败处继续，retry 可按 stage 重做指定阶段并作废下游结果。仅用户明确要求重新付费翻译时才重做已完成的 translate。用户要求处理时可 retry 续跑失败任务、recompile 本地复编、repair 委托排版修复、balance 试排关闭双栏平衡、pause/resume 暂停或继续修复、stop 停止运行。不要盲目重试，禁止轮询。",
-  inputSchema:object({job,main:{type:"string"},stage:{type:"string",enum:["source","translate","compile","repair","publish"]},action:{type:"string",enum:["diagnose","reconnect","retry","recompile","repair","balance","pause","resume","stop"]},instruction:{type:"string"}},["action"])};
+const control={name:"task_control",description:"按任务编号诊断或处理问题。guide 通过 instruction 向运行中的 Agent 传递建议。restore 本地恢复旁注或迁移预览，无需模型。select 按 numbers 序号数组和 checked 修改勾选，写入由用户在预览确认。diagnose 不填 job 读取插件版本、服务配置状态、运行时、arXiv 冷却和近期失败工具。用户要求重连托管 OpenCode 时用 reconnect，不填 job，等所有在途请求结束后释放服务，下次使用时重启。指定 job 诊断失败阶段、请求和缓存。待选择时向用户展示 mainChoices，仅在用户明确指定主文件后用 resume 和 main 传入所选相对路径。翻译出错后 resume 从失败处继续，retry 可按 stage 重做指定阶段并作废下游结果。仅用户明确要求重新付费翻译时才重做已完成的 translate。用户要求处理时可 retry 续跑失败任务、recompile 本地复编、repair 委托排版修复、balance 试排关闭双栏平衡、pause/resume 暂停或继续修复、stop 停止运行。不要盲目重试，禁止轮询。",
+  inputSchema:object({job,numbers:{type:"array",items:number,minItems:1},checked:{type:"boolean"},main:{type:"string"},stage:{type:"string",enum:["source","translate","compile","repair","publish"]},action:{type:"string",enum:["guide","restore","select","diagnose","reconnect","retry","recompile","repair","balance","pause","resume","stop"]},instruction:{type:"string"}},["action"])};
 Object.assign(S.toolLabels,{task_control:"诊断与处理任务",task_read:"查阅任务结果",task_continue:"委托修订预览"});
 const messages=session=>session.messages.filter(m=>m.study?.id).reverse();
+function locate(scope,id){
+  const {session}=scope;
+  if(!id || messages(session).some(m=>m.study.id===id))return session;
+  return S.projects?.linked(scope).find(l=>l.message.study.id===id)?.thread || session;
+}
 function summary(m){
   const t=m.study,live=S.studyJob(m);
   return {job:t.id,kind:t.kind,title:t.title,agent:m.agent,source:t.item,target:t.target,arxiv:t.arxiv,
     status:live?S.tasks.taskStatus(live):t.status,phase:live?.phase || t.phase,parent:t.parent,
-    main:t.main,mainChoices:t.main?undefined:t.mainChoices,result:t.result,caption:live?.caption || t.caption,stage:t.stage,
+    main:t.main || t.sourceMain,mainReason:t.mainReason,download:t.download,sourceReport:t.sourceReport,mainChoices:t.main?undefined:t.mainChoices,result:t.result,caption:live?.caption || t.caption,stage:t.stage,
     stages:t.stages?.map(({key,state,summary})=>({key,state,summary})),
-    canResume:!!(live && !live.running && !live.saving &&
-      (live.kind==="migration" && live.cards || live.kind==="margin" && live.margin))};
+    diagnostic:t.diagnostic,project:t.mode==="tex"?{job:t.id,roots:["src","logs","build"]}:undefined,
+    canRestore:!live && !!S.tasks?.canRestore?.(m),
+    canResume:!!S.tasks?.canResume?.(m)};
 }
-function entries(live){
-  if(live.margin){
-    const {rows,describe}=live.margin;
-    return rows.map(describe);
-  }
-  if(live.kind==="migration")return (live.cards || []).map((c,i)=>({
-    number:c.number || i+1,key:(c.source || c.note)?.key,title:c.title,
-    state:c.item?"written":c.duplicate?"existing":c.decision || "pending",
-    checked:!!c.checked,original:c.original,target:c.text,comment:c.options?.comment,
-    page:c.p && c.p.pageIndex+1,reason:c.rationale || c.reason,warning:c.warning,error:c.error
-  }));
-  return (live.report?.issues || []).map(({id,kind,page,message,severity,pair},i)=>({
-    number:i+1,id,kind,page,message,severity,source:pair?.source,translation:pair?.translation
-  }));
-}
-function inspect({session},{job,number,offset,limit}={}){
+function inspect(scope,{job,number,offset,limit}={}){
+  const session=locate(scope,job);
   const all=messages(session);
+  if(!job)for(const link of S.projects?.linked(scope) || [])all.push(link.message);
   if(!job){
     const page=S.pdfText.page(all,offset,limit);
     return {...page,rows:page.rows.map(summary)};
@@ -46,10 +40,15 @@ function inspect({session},{job,number,offset,limit}={}){
   const m=all.find(m=>m.study.id===job);
   if(!m)return {error:"本会话找不到这个任务，请先用 task_read 确认编号。"};
   const live=S.studyJob(m),t=m.study;
-  const rows=live?entries(live):[];
+  if(!live && scope.ctx && S.tasks?.canRestore?.(m)){
+    const task=S.tasks.restore({...scope,session,message:m});
+    if(typeof task==="string")return {error:task};
+    return task.done.then(()=>task.error?{...summary(m),error:task.error}:inspect({session},{job,number,offset,limit}));
+  }
+  const rows=live && S.agents.task(t.kind)?.entries?.(live) || [];
   const activity=t.activity?.at(-1);
   const latestReply=session.messages.findLast(v=>v.parentTask===job && v.role==="assistant" && v.text);
-  return {...summary(m),warning:live?.warning,failure:live?.error || t.error || t.repairError,
+  return {...summary(m),warning:live?.warning || t.warning,failure:live?.error || t.error || t.repairError || t.previousFailure,
     summary:t.summary,report:activity?.text || latestReply?.text,receiptOnly:!live,
     ...S.pdfText.page(number==null?rows:rows.filter(r=>r.number===number),offset,limit)};
 }
@@ -57,9 +56,12 @@ function resume({ctx,session},{job,instruction}){
   const message=messages(session).find(m=>m.study.id===job);
   if(!message || !instruction?.trim())return {error:"请指定本会话的任务编号和修订要求。"};
   const info=summary(message);
+  const live=S.studyJob(message);
+  if(live?.running && S.tasks.control)return S.tasks.control(live,"guide",instruction);
+  if(info.kind==="full")return {error:"翻译任务请用 task_control 继续。"};
   if(!info.canResume)return {error:"该任务当前不能续接。运行时可用引导，重启后需重建预览。"};
-  const task=S.agents.invoke(info.kind,"resume",{ctx,session,message},instruction);
-  return typeof task==="string"?{error:task}:{agent:info.kind,job:task.id,background:true};
+  const task=S.tasks.continue({ctx,session,message},instruction);
+  return typeof task==="string"?{error:task}:{agent:message.agent || info.kind,job:task.id,background:true};
 }
 function services(){
   const cfg=S.config();
@@ -68,7 +70,8 @@ function services(){
     translation:cfg.fullModel || null,missingKey:!!cfg.fullMissingKey,
     openCode:cfg.managed?.model || null,openCodeMissingKey:!!cfg.managed?.missingKey};
 }
-async function handle({ctx,session,signal},{job,action,instruction,stage,main}){
+async function handle(scope,{job,action,instruction,stage,main,numbers,checked}){
+  const {ctx,signal}=scope,session=locate(scope,job);
   if(signal?.aborted)throw Error("已停止");
   if(action==="reconnect")return S.recycleManaged();
   if(action==="diagnose" && !job){
@@ -84,30 +87,43 @@ async function handle({ctx,session,signal},{job,action,instruction,stage,main}){
   if(action==="diagnose"){
     const t=live?.translation || info.requests;
     const cache=info.mode==="tex"?await S.arxiv.inspect({key:info.parent,libraryID:info.library},live?.opts?.arxiv || info.arxiv):undefined;
-    return {...inspect({session},{job,limit:5}),cache,
+    let workspace;
+    if(info.mode==="tex" && S.projects){
+      try{workspace=await S.projects.invoke({...scope,session},"project",{job,action:"list",path:"logs"});}
+      catch(e){workspace={error:e.message};}
+    }
+    return {...inspect({session},{job,limit:5}),cache,workspace,
       service:services(),
       requests:t && {total:t.requests,retries:t.retries,causes:t.causes,cached:t.cached,saved:t.saved},
       repairError:live?.repairError || info.repairError,summary:info.summary || S.tasks.digest(live?.report)};
   }
-  if(info.kind==="full" && !S.studyBusy(message) && (action==="resume" || action==="retry" || action==="repair" && info.repairError)){
+  const source=info.stage==="source" && !info.edition && info.mode==="tex";
+  if(info.kind==="full" && !S.studyBusy(message) && (action==="resume" || action==="retry" || action==="repair" && (info.repairError || source))){
     if(main!==undefined && info.stages?.[0]?.state!=="choice")return {error:"任务当前无需选择主文件。"};
     if(info.stages?.[0]?.state==="choice" && !main)return summary(message);
     if(!info.failed && !info.repairError && info.status!=="已中断" && !stage && !main)return {error:"请指定要重做的阶段。"};
-    const task=S.retryStudy(ctx,session,message,action==="repair"?"repair":stage,{resume:action!=="retry",hint:instruction,main});
+    const task=S.retryStudy(ctx,session,message,action==="repair"?(source?"source":"repair"):stage,
+      {resume:action!=="retry",hint:instruction,main,repair:action==="repair"});
     return {agent:task.message.agent,job:task.id,status:task.phase,background:true};
   }
-  if(action==="stop" || action==="pause" || action==="resume"){
-    if(!live?.running || live.committing)return {error:"任务不在可控制的运行阶段。"};
-    if(action==="stop"){live.abort.abort();live.refresh();return {job,status:"已请求停止"};}
-    if(!live.repair)return {error:"此任务尚未进入排版修复。"};
-    if(action==="pause")live.pauseRequested=true;
-    else{
-      if(!live.resume && !live.pauseRequested)return {error:"修复未暂停。"};
-      if(instruction)live.hint=instruction;
-      live.pauseRequested=false;live.resume?.();
+  if(["guide","stop","pause"].includes(action) || action==="resume" && live?.running)
+    return S.tasks.control(live,action,instruction);
+  if(action==="resume" && !S.studyBusy(message)){
+    const task=S.tasks.continue({ctx,session,message},instruction);
+    return typeof task==="string"?{error:task}:{job,agent:message.agent,background:true,status:task.phase};
+  }
+  if(action==="restore" || action==="select"){
+    let task=live;
+    if(!task){
+      task=S.tasks.restore({ctx,session,message});
+      if(typeof task==="string")return {error:task};
+      await task.done;
+      if(task.error)return {error:task.error};
     }
-    live.refresh();
-    return {job,status:action==="pause"?"已请求暂停":"已继续"};
+    if(signal?.aborted)throw Error("已停止");
+    if(task!==S.studyJob(message) || !session.messages.includes(message))return {error:"任务已变化。"};
+    if(action==="select")return S.tasks.select(task,numbers,checked);
+    return summary(message);
   }
   if(S.studyBusy(message))return {job,error:"任务仍在运行，不要重复启动。"};
   let task;
@@ -140,7 +156,8 @@ async function localReport(scope){
   }
   return lines.filter(Boolean).join("\n");
 }
-S.agents.register({id:"results",label:"任务与诊断",tools:[read,revise,control],commands:{
+S.agents.register({id:"results",label:"任务与诊断",
+  once:{task_continue:true,task_control:args=>["retry","repair","recompile","balance","guide"].includes(args.action)},tools:[read,revise,control],commands:{
   诊断:{action:"localReport",phase:"检查本机状态",hint:"查看服务、缓存和最近任务，不请求模型"},
   重连:{action:"reconnect",phase:"安排重连",hint:"托管 OpenCode 在空闲后重连"}
 },actions:{task_read:inspect,task_continue:resume,task_control:handle,localReport,

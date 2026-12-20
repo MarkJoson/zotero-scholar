@@ -1,7 +1,7 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 function setup({direct=false,count=3}={}){
   const session={id:"chat",messages:[]},pdf={id:101,key:"PDF",parentID:1,libraryID:1,attachmentModificationTime:10};
-  const ctx={win:{AbortController},key:"paper",title:"Title",parent:{id:1,key:"P",libraryID:1},item:pdf,session};
+  const ctx={win:{AbortController,crypto:require("node:crypto").webcrypto,TextEncoder},key:"paper",title:"Title",parent:{id:1,key:"P",libraryID:1},item:pdf,session};
   const Zotero={Items:{getByLibraryAndKey:()=>pdf},Utilities:{randomString:()=>"testjob"}};
   const data=Array.from({length:count},(_,i)=>({id:"p"+(i+1),pageIndex:0,text:"Paragraph "+(i+1)}));
   const S={config:()=>direct?{baseURL:"demo",model:"test"}:{managed:{id:"mock",url:"demo",model:"test"}},
