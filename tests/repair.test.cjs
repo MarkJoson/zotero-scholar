@@ -2,7 +2,7 @@ const test=require("node:test");
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const S={};
-for(const file of ["mcp","agents","agent-turn","translation-agent","repair"])new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
+for(const file of ["mcp","agents","agent-turn","translation-agent","repair-policy","repair"])new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
 
 function fixture(){
   const events=[],called=[],abort=new AbortController();
@@ -225,7 +225,7 @@ test("a model ending a turn with an improved but undecided trial never auto-publ
 });
 test("a user instruction sent while compiling arrives with the trial and can reverse an improved layout",async()=>{
   const env={};
-  for(const name of ["agents","agent-turn","translation-agent","repair","guidance"])
+  for(const name of ["agents","agent-turn","translation-agent","repair-policy","repair","guidance"])
     new Function("Scholar",fs.readFileSync("plugin/src/"+name+".js","utf8"))(env);
   const thread={messages:[]},session={messages:[]},abort=new AbortController();
   const job={thread,opts:{arxiv:"test"},config:{managed:{}},win:{AbortController},signal:abort.signal,update(){}};
@@ -307,4 +307,44 @@ test("a failed split remains available to repair, then disappears from pending w
     assert.equal((await invoke("translation_read",{id:"other"})).unaligned,undefined);
     return "已采用";
   });
+});
+test("automatic reports lead with evidence and retain access to omitted warnings",async()=>{
+  const {run,job,report}=fixture();
+  job.message={study:{repairDecision:{requested:true}}};
+  report.issues=Array.from({length:25},()=>({kind:"numeric_change"}));
+  const rect=[.2,.3,.4,.6];
+  report.issues.push({kind:"image_overlap",confirmed:true,page:4,rect});
+  await run(async invoke=>{
+    const focused=await invoke("repair_report",{});
+    assert.equal(focused.omitted,25);
+    assert.equal(focused.total,1);
+    assert.deepEqual(focused.issues[0].rect,rect);
+    assert.equal(focused.issues[0].page,4);
+    assert.equal((await invoke("repair_report",{all:true})).nextOffset,20);
+    assert.equal((await invoke("repair_report",{all:true,offset:20})).issues.length,6);
+    return "第 4 页还需要核对，保留当前版本。";
+  });
+});
+test("a discarded trial cannot be blindly repeated by permuting independent edits",async()=>{
+  const {run,called}=fixture();
+  await run(async invoke=>{
+    const edits=[{id:"s",text:"初版"},{id:"t",action:"fit"}];
+    await invoke("repair_report",{});
+    for(const e of edits)await invoke("repair_read",{id:e.id});
+    await decide(invoke,await invoke("repair_apply",{edits}),false);
+    const duplicate=await invoke("repair_apply",{edits:[{action:"fit",id:"t"},{text:"初版",id:"s"}]});
+    assert.match(duplicate.error,/未重复编译/);
+    assert.equal(called.length,1);
+    await edit(invoke,[{id:"s",text:"改进版"}]);
+    assert.equal(called.length,2);
+  });
+});
+test("local trial comparison prioritizes confirmed damage over raw warning counts",()=>{
+  const defect={kind:"text_overlap",page:4,confirmed:true,severity:"warning"};
+  const damage={issues:[defect]};
+  const raw={issues:[{kind:"overflow",severity:"error"},{kind:"numeric_change",severity:"warning"}]};
+  assert.equal(S.improvesLayout(damage,raw),true);
+  assert.equal(S.improvesLayout(raw,damage),false);
+  assert.equal(S.improvesLayout(damage,{issues:[{kind:"audit"}]}),false);
+  assert.equal(S.improvesLayout(damage,{issues:[{...defect,page:5}]}),false);
 });

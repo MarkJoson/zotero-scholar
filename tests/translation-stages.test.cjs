@@ -29,7 +29,7 @@ function fixture(){
     const [mode,,main,id,raw]=args.slice(4);
     calls.push(mode);
     if(main)(state.mains ||= []).push([mode,main]);
-    const report={issues:[{message:"越界",severity:"error"}],pdfReady:true,pages:2};
+    const report={issues:[{kind:"page_overflow",confirmed:true,message:"越界",severity:"error"}],pdfReady:true,pages:2};
     let json=JSON.stringify(mode==="prepare"?{segments:[{id:"b-1",text:"Text"}]}:report);
     if(mode==="workspace" && JSON.parse(raw).action==="fork"){
       state.fork={from:JSON.parse(raw).from,id};
@@ -67,7 +67,7 @@ function fixture(){
       }
       if(state.model==="invalid")throw Error("模型不可用");
     }};
-  for(const mod of ["store","events","agents","agent-turn","project","translation-agent","translation-stages","tasks","translation","revisions","study"])
+  for(const mod of ["store","events","agents","agent-turn","project","translation-agent","translation-stages","repair-policy","tasks","translation","revisions","study"])
     new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
   const session=ctx.session=S.store.createLive(ctx.key,"chat","medium");
   return {S,ctx,opts,state,calls,files,session,attachments};
@@ -566,4 +566,36 @@ test("a reused attachment keeps its warning and improved local typesetting creat
   assert.equal(local.message.study.status,"已完成");
   assert.equal(attachments.length,2);
   assert.deepEqual(calls,["workspace","baseline","compile","publish:%PDF-base"]);
+});
+test("local warnings deliver without OpenCode, explicit edits never persist into a later compile",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.worker=({mode})=>mode==="compile" && {pdfReady:true,pages:32,originalPages:43,issues:[
+    {kind:"vertical_overflow",severity:"error",overflowPt:31},{kind:"untranslated",severity:"warning"}]};
+  const first=S.startStudy(ctx,"full",opts);
+  await first.done;
+  const info=first.message.study;
+  assert.equal(info.repairDecision.requested,false);
+  assert.deepEqual(calls,["source","baseline","prepare","translate","compile","publish:%PDF-base"]);
+  state.model="correct";
+  const manual=S.recompile({...ctx,session:first.thread},info,"只修改表题");
+  await manual.done;
+  assert.equal(calls.filter(c=>c==="correct:原译").length,1);
+  const next={hint:"只修改表题"};
+  S.translationStages.retry({info:manual.message.study,opts:next,stage:"compile"});
+  assert.equal(next.hint,undefined);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+});
+test("a confirmed warning alone can initiate repair, unless explicitly disabled",async()=>{
+  for(const repair of [true,false]){
+    const {S,ctx,opts,state,calls}=fixture();
+    state.model="correct";
+    state.adopt=true;
+    state.worker=({mode})=>mode==="compile" && {pdfReady:true,pages:10,issues:[
+      {kind:"image_overlap",confirmed:true,message:"图片压住正文",page:4,severity:"warning"}]};
+    const job=S.startStudy(ctx,"full",{...opts,repair});
+    await job.done;
+    assert.equal(calls.includes("correct:原译"),repair);
+    assert.equal(job.message.study.repairDecision.remaining,repair?0:1);
+    assert.equal(job.message.study.status,"已完成");
+  }
 });

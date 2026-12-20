@@ -4,7 +4,7 @@ function fixture(){
   const S={},controller=new AbortController();
   const set=(callback,ms)=>{timers.set(callback,ms);return callback;};
   const clear=key=>timers.delete(key);
-  for(const name of ["agents","events","guidance","agent-turn","translation-agent","repair"])
+  for(const name of ["agents","events","guidance","agent-turn","translation-agent","repair-policy","repair"])
     new Function("Scholar","setTimeout","clearTimeout",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,set,clear);
   const opts={win:{AbortController},config:{managed:{options:{timeout:17}}},signal:controller.signal,
     session:{backend:"opencode",messages:[]}};

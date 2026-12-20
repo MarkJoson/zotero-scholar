@@ -147,6 +147,7 @@ test("a cancelled repair trial restores the adopted translation, layout and diag
     return {stdout:{readString(){const out=json;json="";return out;}},stderr:{readString(){return "";}},wait:()=>({exitCode:0})};
   }}})};
   const io={writeUTF8:(name,value)=>files.set(name,value)};
+  new Function("Scholar",fs.readFileSync("plugin/src/repair-policy.js","utf8"))(app);
   new Function("Scholar","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/translation.js","utf8"))(
     app,chrome,{join:(dir,file)=>file},io);
   await assert.rejects(app.compileTranslated(job,"work",[{id:"x",text:"Hello"}],{x:"原译文"},

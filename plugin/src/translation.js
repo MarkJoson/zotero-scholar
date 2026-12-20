@@ -290,25 +290,37 @@ async function compileTranslated(job,dir,segments,zh,api,initialLayout={},blockC
   if(flow && !restored)await flow.save(dir,segments,zh,initialLayout,first,!!best);
   await S.plans?.boundary(job,"review");
   check(job);
-  const needsRepair=first.error || issues.some(i=>i.severity==="error") || job.hint || restored;
-  const repair=!!needsRepair && job.opts.repair!==false && !job.opts.skipRepair;
+  const opts=job.opts;
+  const manual=!!job.hint?.trim();
+  const decision=S.repairPlan(first,{manual,continueRepair:opts.restart==="repair" && !!opts.resumeStage,
+    enabled:opts.repair!==false && !opts.skipRepair && !opts.localOnly});
+  const repair=decision.start;
+  job.manualRepair=manual;
+  const receipt={reason:decision.reason,requested:repair,remaining:decision.targets.length};
+  if(job.message?.study)job.message.study.repairDecision=receipt;
+  const balance=best?.report.issues.find(i=>i.kind==="float_queue" && i.id);
+  job.balanceAvailable=!!balance && issues.some(i=>i.kind==="vertical_overflow");
+  const localTrial=opts.balance && job.balanceAvailable && !opts.skipRepair;
   if(!best && (!repair || job.opts.localOnly))throw Error(first.error || "未生成 PDF。");
   if(flow && !restored){
     flow.begin("repair",first.error || (first.pages?first.pages+" 页 · ":"")+issues.length+" 项提示");
   }
-  if(!repair)flow?.skip(job.opts.skipRepair?"按要求跳过":needsRepair?"未启用":"无需修复");
-  if(repair){
+  if(!repair && !localTrial)flow?.skip(opts.skipRepair?"按要求跳过":opts.localOnly?"仅本地复编":opts.repair===false?"未启用":"无需修复");
+  if(repair || localTrial){
     await S.plans?.boundary(job,"repair");
     check(job);
     try{
-      if(!job.opts.localOnly && cfg && !cfg.missingKey){
+      if(repair && cfg && !cfg.missingKey){
+        job.update("OpenCode · "+decision.reason);
         const session=repairSession(job);
         try{
           await S.agents.invoke("repair","review",{job,session},{report:first,segments,zh,compile,gate:repairGate,
             event,check,accept,initialLayout,progress});
           finishProgress();
           session.status="idle";
-          event("assistant",job.declined?"已按本轮决定丢弃试排，保留上一版。":job.reviewOnly?"本轮仅查阅，未修改译文。":"已保留复验后的版本，剩余 "+best.report.issues.length+" 项核对提示。");
+          const outcome=job.declined?"已丢弃试排，保留上一版。":job.reviewOnly?"本轮仅查阅，未修改译文。":"已保留复验后的版本。";
+          const attention=S.repairSummary(best?.report || first);
+          event("assistant",attention?outcome+"仍需核对 · "+attention:outcome);
         }catch(e){
           finishProgress();
           session.status=job.signal.aborted?"stopped":"error";
@@ -316,13 +328,11 @@ async function compileTranslated(job,dir,segments,zh,api,initialLayout={},blockC
           check(job);
           job.repairError=e.message || String(e);
         }finally{delete job.trialProject;S.store.touch();S.refreshStudySessions?.();}
-      }else if(!job.opts.localOnly){
+      }else if(repair){
         job.repairError=cfg?.missingKey?"OpenCode 接入点缺少密钥。":"请先配置 OpenCode 接入点和模型。";
       }
       check(job);
-      const balance=best?.report.issues.find(i=>i.kind==="float_queue" && i.id);
-      job.balanceAvailable=!!balance && best.report.issues.some(i=>i.kind==="vertical_overflow");
-      if(job.opts.balance && job.balanceAvailable){
+      if(localTrial){
         job.update("关闭双栏平衡并复核分页");
         const layout={...best.layout,[balance.id]:"disable"};
         try{
@@ -340,6 +350,7 @@ async function compileTranslated(job,dir,segments,zh,api,initialLayout={},blockC
     }finally{
       // A cancelled or rejected trial must never become the next saved edition.
       if(best){
+        receipt.remaining=S.repairPlan(best.report).targets.length;
         await inputs(best.current,best.layout);
         await save(path(dir,"quality.json"),best.report);
         job.report=best.report;
@@ -403,8 +414,9 @@ async function typeset(job,dir,cacheDir,api){
         return;
       }
       if(failure && !automatic)throw failure;
-      if(automatic && (failure || original.unresolved || original.missingGlyphs)){
+      if(automatic && (failure || S.repairPlan(original,{source:true}).start)){
         const reason=failure?"原稿编译失败":original.unresolved?"原稿引用未解析":"原稿存在缺字";
+        info.sourceRepairReason=reason;
         job.update(reason+" · 交给 OpenCode 诊断和修复");
         const diagnostic=failure || Object.assign(Error(reason),{report:original});
         original=await S.projects.recover(job,diagnostic);

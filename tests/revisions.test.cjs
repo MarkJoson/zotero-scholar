@@ -30,7 +30,7 @@ function fixture(){
     calls.push(mode);
     if(mode==="compile")files.set(path.join(workdir,"chinese.pdf"),"%PDF-original");
     let data=JSON.stringify(mode==="workspace"?{ok:true}:mode==="prepare"?{segments:[{id:"a",text:"text"}]}:
-      {pdfReady:true,pages:2,issues:[{severity:"error",message:"检查排版"}]});
+      {pdfReady:true,pages:2,issues:[{kind:"blank_page",severity:"error",message:"检查排版"}]});
     return {stdout:{readString(){const v=data;data="";return v;}},stderr:{readString:()=>""},wait:()=>({exitCode:0})};
   }}})};
   const ctx={parent,key:"1:ABCD1234",title:"Research",win:{AbortController}};
@@ -51,7 +51,7 @@ function fixture(){
         await accept({pdfReady:true,pages:1,issues:[]},{a:"修订"},{});
       }else job.reviewOnly=true;
     }};
-  for(const mod of ["store","agents","events","agent-turn","project","translation-agent","translation-stages","translation","revisions","tasks","study","plan-graph","plans"])
+  for(const mod of ["store","agents","events","agent-turn","project","translation-agent","translation-stages","repair-policy","translation","revisions","tasks","study","plan-graph","plans"])
     new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
   ctx.session=S.store.createLive(ctx.key,"opencode","default");
   return {S,ctx,opts,files,state,attachments,opens,calls};

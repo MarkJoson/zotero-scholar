@@ -6,7 +6,7 @@ const builtin={
   full:["paper.translate","全文翻译",[
     ["acquire","获取原稿","tool","source"],["source","准备工程","tool","source"],
     ["translate","翻译正文","tool","translate"],["compile","编译中文版","tool","compile"],
-    ["review","质量检查","agent","compile"],["repair","修订优化","agent","repair"],
+    ["review","本地检查","tool","compile"],["repair","修订优化","agent","repair"],
     ["publish","中文 PDF 入库","tool","publish"]]],
   migration:["paper.migrate","批注与笔记迁移",[
     ["prepare","读取来源与目标","tool"],["draft","对齐批注和笔记","agent"],
@@ -104,7 +104,7 @@ function sync(session,message,job){
     const compiled=stages.find(s=>s.key==="compile");
     const reviewed=compiled?.state==="done";
     mark(p,phase("review"),reviewed?"done":compiled?.state==="invalid"?"invalid":"pending",
-      reviewed?(compiled.summary || "已生成本地检查报告")+" · 语义待核对":undefined);
+      reviewed?(t.repairDecision?.reason || compiled.summary || "已生成本地检查报告"):undefined);
     if((t.result || job?.result) && (!stages.length || stages.at(-1)?.state==="skipped"))
       mark(p,phase("publish"),"done",t.result || job.result.key);
     if(t.arxiv)p.target.arxiv=t.arxiv;

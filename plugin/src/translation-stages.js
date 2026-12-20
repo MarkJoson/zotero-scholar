@@ -24,7 +24,8 @@ function create(job,prior){
     if(opts.newRevision)info.projectId=undefined;
     // Keep completed evidence independently from the mutable stage cursor.
     // A retry invalidates downstream products, not the user's conversation.
-    const run={stage:prior.stage,error:prior.error || prior.repairError,diagnostic:prior.diagnostic,
+    const run={stage:prior.stage,sourceRepairReason:prior.sourceRepairReason,repairUsage:prior.repairUsage,
+      repairDecision:prior.repairDecision,error:prior.error || prior.repairError,diagnostic:prior.diagnostic,
       timeline:prior.timeline,activity:[...(prior.activity || [])]};
     info.previousRuns=[...(prior.previousRuns || [])];
     if(index>keys.indexOf("translate"))info.requests=prior.requests;
@@ -34,11 +35,12 @@ function create(job,prior){
       current.pdf=previous("repair").pdf;
     }
     if(start==="publish"){
+      info.repairDecision=prior.repairDecision;
       info.caption=prior.caption;
       if(prior.publication)info.publication=prior.publication;
     }
     info.edition=rows.findLast(s=>s.edition)?.edition;
-    if(run.timeline?.length || run.activity.length || run.error || run.diagnostic)info.previousRuns.push(run);
+    if(run.timeline?.length || run.activity.length || run.error || run.diagnostic || run.repairUsage)info.previousRuns.push(run);
   }
   function changed(){
     info.stage=current.key;
@@ -106,6 +108,7 @@ function retry({info,opts,stage,resume,skip,hint,main,repair}){
   delete opts.newRevision;
   Object.assign(opts,{projectId:info.projectId,fromProject:info.fromProject,sourceHint:info.sourceHint,translationHint:info.translationHint});
   const selected=stage || info.stage || (info.repairError?"repair":"source");
+  if(selected!=="repair" && !(resume && selected===info.stage && !info.result))delete opts.hint;
   if(selected==="source"){
     if(hint)opts.sourceHint=hint;
     if(repair)Object.assign(opts,{repair:true,localOnly:false});

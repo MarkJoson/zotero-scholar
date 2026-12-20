@@ -38,7 +38,7 @@ function record(job,report){
   const base=previous?.startedAt===info.startedAt?previous:source || adopted(info) || previous;
   revisions.push({number:revisions.length+1,edition:info.edition,base:base?.number,main:info.main,
     startedAt:info.startedAt,projectId:info.projectId||info.id,pages:report?.pages,issues:report?.issues?.length,
-    untranslated:S.untranslatedIds(report).length,summary:S.tasks.digest(report)});
+    attention:S.repairSummary(report),untranslated:S.untranslatedIds(report).length,summary:S.tasks.digest(report)});
   emit(job.thread,job.message,"revision.created",revisions.at(-1));
 }
 function published(job,pdf){
