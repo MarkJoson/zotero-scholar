@@ -14,6 +14,7 @@
 
   let idCounter = 0;
   let projects = new Map();
+  let plans = new Map(), templates = [];
   let statePath = null;
   let dirty = false;
   let debounceTimer = null;
@@ -294,7 +295,13 @@
       }
       defineOwn(projectsOut, key, saved);
     });
-    return JSON.stringify({ version: VERSION, projects: projectsOut });
+    // Commit plans, templates and their conversation references atomically.
+    const refs = new Set();
+    for (const project of projects.values()) for (const session of project.sessions)
+      for (const message of session.messages) if (message.study?.id) refs.add(session.id + "/" + message.study.id);
+    const records = Array.from(plans).filter(([key]) => refs.has(key)).map(([,value]) => value);
+    return JSON.stringify({ version: VERSION, projects: projectsOut,
+      ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) });
   }
 
   // Snapshot only persisted fields. Serialize overlapping writes and let
@@ -352,9 +359,21 @@
     }
     const recovered = { count: 0 };
     projects = normalizeLoaded(raw, recovered);
-    statePath = path;
+    templates = Array.isArray(raw.templates) ? raw.templates.filter(t=>t && typeof t.id==="string") : [];
+    plans = new Map();
+    for (const plan of Array.isArray(raw.plans) ? raw.plans : []) {
+      if (!isPlainObject(plan) || !plan.owner || !plan.id || !Array.isArray(plan.phases) ||
+          !Array.isArray(plan.events) || !Array.isArray(plan.runs) || !Number.isSafeInteger(plan.seq)) continue;
+      try { S.planGraph?.validate(plan.phases); } catch { continue; }
+      plans.set(plan.owner + "/" + plan.id, plan);
+    }
     dirty = false;
-    if (recovered.count) touch();
+    if(S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
+      await IOUtils.copy(path,path+".pre-plans",{noOverwrite:true});
+    }
+    S.plans?.recover(projects);
+    statePath = path;
+    if (recovered.count || dirty) touch();
     return {loaded, recovered: recovered.count};
   }
 
@@ -549,7 +568,11 @@
       messages.push(sanitizeValue(source.messages[i], 0, []));
     }
     interruptTranscript(messages);
-    for(const m of messages)if(m.choice)delete m.choice.undo;
+    for(const m of messages){
+      if(m.choice)delete m.choice.undo;
+      if(S.plans && m.study?.id)m.study.forkOwner=m.study.forkOwner || source.id;
+      if(S.plans && m.editionRef)m.editionRef.forkOwner=m.editionRef.forkOwner || source.id;
+    }
 
     const newId = makeId(collectIds());
     const forked = {
@@ -573,6 +596,7 @@
 
   S.store = {
     init: init,
+    plans: () => plans, templates: () => templates,
     project: project,
     // The controller needs stable references during streaming.
     liveProject: ensureProject,

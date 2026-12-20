@@ -8,7 +8,7 @@
       const messages = Array.isArray(session?.messages) ? session.messages.slice().reverse() : [];
       messages.forEach((message) => {
         const info = message?.study;
-        if (!info || !info.id) return;
+        if (!info || !info.id || info.forkOwner) return;
         const job = S.studyJob(message);
         const status = job ? S.tasks.taskStatus(job) : info.status || "已中断";
         const phase = job?.phase || info.error || info.phase || "";

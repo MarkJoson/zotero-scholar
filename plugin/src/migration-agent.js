@@ -107,6 +107,7 @@ async function plan(scope){
   await run(scope.job,scope.job.opts.instruction);
 }
 async function run(job,hint){
+  await S.plans?.boundary(job,"draft");
   const {ctx,target}=job;
   const description=pdf=>({key:pdf.key,title:files.describe(pdf)});
   const request={A:description(ctx.item),B:description(target),sameParent:!!ctx.item.parentID && ctx.item.parentID===target.parentID,
@@ -117,6 +118,7 @@ async function run(job,hint){
     await S.agentTurn(job,{agent:"migration",label:"迁移 · "+target.key,workspace,
       tools:S.agents.tools("migration"),prompt:S.migrationPrompt,request});
     if(job.undecided)job.warning="还有 "+job.undecided+" 项未决定，可用 /继续迁移 补充要求。";
+    await S.plans?.boundary(job,"review");
   }finally{
     job.caption=job.cards.length?summary(job):"来源没有可迁移的批注或子笔记。";
   }

@@ -73,7 +73,7 @@ async function ask(job,system,data,role,session,signal=job.signal,turn){
   else ensure(cfg.baseURL && cfg.model,"请在设置中配置"+(full?"全文翻译":"对话")+"接入点和模型。");
   const stage=job.phase;
   const result=await S.agentRuntime.run({win,config:cfg,session:session || {backend:agent?"opencode":"chat",title:job.label,effort:"default"},
-    events:S.events?.recorder({target:turn || job.message?.study,agent:full?"translator":job.kind,
+    events:S.events?.recorder({job,target:turn || job.message?.study,agent:full?"translator":job.kind,
       refresh:!turn && job.refresh?()=>job.refresh():undefined,
       batch:full && !turn,goal:turn?data.instruction:job.opts?.instruction || job.label}),
     latexBlock:full && typeof data==="string",
@@ -112,14 +112,21 @@ async function identify(job,pdf){
   return {library,key,parent,stamp};
 }
 S.changeMarks=async(job,undo)=>{
-  if(job.running || job.saving || !job.cards)return;
+  if(job.running || job.saving || !job.cards || S.plans?.extra(job.message))return;
   const selected=job.cards.filter(c=>undo?c.item:c.checked && !c.item && !c.duplicate && (c.p || c.note));
   job.saving=true;job.error="";job.receipt="";
   const progress=job.writeProgress={started:Date.now(),action:undo?"撤销":"写入",done:0,total:selected.length};
   job.refresh();
   try{
     ensure(selected.length,undo?"暂无可撤销的批注。":"请勾选需要写入的条目。");
+    if(!undo && S.plans){
+      job.win=Zotero.getMainWindow();
+      await S.plans.boundary(job,"publish");
+      check(job);
+    }
+    // The preview can sit open while a manual or Agent step runs.
     for(const verify of undo?job.validators.slice(-1):job.validators)await verify();
+    check(job);
     const change=S.agents.task(job.kind)?.change;
     if(change)await change(job,selected,undo,check);
     else for(const c of selected){
@@ -137,7 +144,19 @@ S.changeMarks=async(job,undo)=>{
     const skipped=selected.filter(c=>c.duplicate).length;
     job.receipt="已"+progress.action+" "+(progress.done-skipped)+" 条"+(skipped?" · 跳过 "+skipped+" 条重复批注":"");
   }catch(e){job.error=e.message;}
-  finally{job.saving=false;job.writeProgress=null;job.refresh();}
+  finally{
+    if(job.message?.study)Object.assign(job.message.study,{written:job.cards.filter(c=>c.item).length,writeReceipt:job.receipt});
+    if(!undo && !job.error && S.plans && job.message?.study?.written){
+      job.writeCommitted=true;
+      delete job.message.study.extraError;
+      S.plans.sync(job.thread,job.message,job);
+      try{await S.plans.boundary(job,"end");}
+      catch(e){job.message.study.extraError=e.message;}
+      delete job.writeCommitted;
+    }
+    job.saving=false;job.writeProgress=null;job.refresh();
+    if(S.plans)job.win=null;
+  }
 };
 S.askStudy=ask;
 async function fingerprint(win,value){

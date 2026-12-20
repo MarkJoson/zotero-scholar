@@ -113,6 +113,7 @@ async function direct(job,followUp){
       job.update("概括段落 · "+done+" / "+editable.length,done/editable.length);
       job.margin.retry={from:group[0].number-1,prompt:lane?.prompt(base) || base};
       job.refresh();
+      if(job.planPause)await S.plans.checkpoint(job);
       const raw=await S.askStudy(job,job.margin.retry.prompt,group,"chat");
       for(const {id,text} of S.decodeRows(raw,group,{allowEmpty:true}))propose({id,comment:text});
       done+=group.length;
@@ -124,11 +125,13 @@ async function direct(job,followUp){
 }
 async function run(job,followUp){
   const {rows,workspace,refresh}=job.margin;
+  await S.plans?.boundary(job,"draft");
   try{
-    if(job.authRole==="chat")return await direct(job,followUp);
-    await S.agentTurn(job,{agent:"margin",tools:S.agents.tools("margin"),workspace,prompt,
+    if(job.authRole==="chat")await direct(job,followUp);
+    else await S.agentTurn(job,{agent:"margin",tools:S.agents.tools("margin"),workspace,prompt,
       request:{title:job.ctx.title,scope:job.opts.scope,count:rows.length,instruction:job.opts.instruction,followUp}});
   }finally{refresh(job);}
+  await S.plans?.boundary(job,"review");
 }
 async function prepare({job,api},saved){
   const {ctx,opts}=job,pdf=ctx.item;

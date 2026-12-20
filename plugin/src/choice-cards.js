@@ -17,12 +17,12 @@ function shell(doc,title,icon,cls="zs-choice-card"){
 const labels={count:"统计文库",search:"检索文库",online:"搜索 arXiv",tag:"添加标签",folder:"加入分类"};
 const active=new Map();
 const latest=(session,scope)=>session.messages.findLast(m=>m.study?.kind===scope || scope==="full" && m.editionRef);
-function open(ctx,session,{kind,proposal,command,value="",message,number}){
+function open(ctx,session,{kind,proposal,command,value="",message,number,targets,retry}){
   if(session.archived)return;
   const libraryID=ctx.libraryID || ctx.parent.libraryID;
-  const plan={kind,proposal,libraryID,command,message,number,value:proposal?.value || value,title:command?.name || labels[kind]};
+  const plan={kind,proposal,libraryID,command,message,number,retry,value:proposal?.value || value,title:command?.name || labels[kind]};
   if(kind==="tag" || kind==="folder"){
-    plan.targets=proposal?.targets || S.targets(ctx);
+    plan.targets=proposal?.targets || targets || S.targets(ctx);
     plan.selected=new Set(plan.targets.map(t=>t.key));
     if(kind==="folder"){
       plan.options=S.importDestinations(libraryID).slice(1);
@@ -166,12 +166,21 @@ async function submit(ctx,session,{plan,value,folder}){
 async function run(ctx,session,plan,value,folder){
   const {kind,libraryID,title,proposal}=plan;
   const targets=plan.targets?.filter(t=>plan.selected.has(t.key));
+  const prevUndo=plan.retry?.choice?.undo;
   const choice={kind,title,value:folder?.path || value,status:"running"};
+  if(prevUndo && prevUndo.value===value && (kind==="tag" || prevUndo.folder===folder?.id))choice.undo=prevUndo;
   if(targets)choice.targets=targets.map(t=>t.key);
   if(session.pending)S.store.promote(ctx.key,session);
   if(!session.messages.length)session.title=title+" · "+value.slice(0,26);
-  const message={local:true,role:"assistant",text:targets?"写入中…":kind==="count"?"统计中…":"检索中…",choice};
-  session.messages.push(message);
+  if(plan.retry && !session.messages.includes(plan.retry))throw Error("原任务已移除。");
+  const message=plan.retry || {local:true,role:"assistant",text:targets?"写入中…":kind==="count"?"统计中…":"检索中…",choice};
+  if(plan.retry){message.choice=choice;message.text="写入中…";}
+  if(targets && S.plans){
+    message.study={id:plan.retry?.study.id || Zotero.Utilities.randomString(18),title,library:libraryID,kind:"library",status:"进行中",
+      startedAt:Date.now(),instruction:value,targets:choice.targets};
+  }
+  if(!plan.retry)session.messages.push(message);
+  if(message.study){S.plans.beginRun(session,message);S.plans.sync(session,message);}
   const control=new ctx.win.AbortController();
   active.set(choice,{owner:session.id,control});
   S.store.touch();S.refreshStudySessions();
@@ -179,7 +188,12 @@ async function run(ctx,session,plan,value,folder){
     const data=targets?await S.applyCatalog(libraryID,{kind,targets,value,folder:folder?.id}):
       await S.runCatalog({win:ctx.win,libraryID},{kind,value},[],control.signal);
     message.text=[data.text,...(data.skipped||[]).map(s=>s.title+"："+s.reason)].filter(Boolean).join("\n");
-    if(data.undo?.rows?.length)choice.undo=data.undo;
+    if(data.undo?.rows?.length){
+      const existing=new Map((choice.undo?.rows || []).map(r=>[r.key,r]));
+      for(const r of data.undo.rows)existing.set(r.key,r);
+      choice.undo={...data.undo,rows:[...existing.values()]};
+    }
+    if(message.study && data.skipped?.length)message.study.skipped=data.skipped.map(r=>r.key);
     if(data.results)message.results=data.results;
     if(data.updated)choice.updated=data.updated;
     choice.status="done";
@@ -187,6 +201,12 @@ async function run(ctx,session,plan,value,folder){
   }catch(e){
     choice.status="error";message.text=control.signal.aborted?"检索已停止":e.message;
   }finally{
+    if(message.study){
+      const failed=choice.status!=="done" || !!message.study.skipped?.length;
+      Object.assign(message.study,{status:failed?"等待处理":"已完成",failed,
+        error:failed?message.text:undefined,caption:message.text});
+      S.plans.sync(session,message);S.plans.finishRun(session,message);
+    }
     active.delete(choice);
     S.store.touch();S.refreshStudySessions();
   }

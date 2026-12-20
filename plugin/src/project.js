@@ -102,6 +102,7 @@ async function invoke(scope,name,args={}){
   const {action,path,offset,limit,command}=args;
   if(name!=="bash" && (name!=="project" || !actions.includes(action)))
     throw Error("未知的工程操作。");
+  if((job.message?.study?.forkOwner || job.message?.editionRef?.forkOwner) && modifies(name,action))throw Error("分叉只保留历史引用，请返回原会话修改工程。");
   if(job.paper && action==="check")throw Error("论文工作区不提供 LaTeX 编译检查。");
   if(job.paper && action==="reset")throw Error("论文工作区不支持 reset。");
   const request=name==="bash"?{action:"bash",command}:{action,path,offset,limit};

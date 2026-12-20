@@ -5,7 +5,7 @@
 const active=new Map();
 let seq=0;
 const notify=()=>{S.store?.touch();S.refreshStudySessions?.();};
-const stateLabels={queued:"等待发送",sending:"正在续问",tool:"已随工具结果返回",follow:"已作为续问发送",batch:"已用于后续批次",
+const stateLabels={deferred:"待下一次执行时应用",initial:"已随任务请求发送",queued:"等待发送",sending:"正在续问",tool:"已随工具结果返回",follow:"已作为续问发送",batch:"已用于后续批次",
   cancelled:"已取消",missed:"未送达",interrupted:"送达状态未知"};
 function open({session,mirror,agent,mode,label,signal,jobId}){
   const id=String(++seq);
@@ -28,6 +28,14 @@ function open({session,mirror,agent,mode,label,signal,jobId}){
   }
   const lane={id,hosts,agent,mode,name,jobId,queue,take,close};
   if(!signal?.aborted){
+    // Only messages deliberately saved between turns are replayable. Live
+    // messages whose delivery was interrupted still require user action.
+    if(jobId)for(const m of session.messages){
+      if(m.guide?.state!=="deferred" || m.guide.jobId!==jobId)continue;
+      m.guide.state="queued";
+      m.to=agent;
+      queue.push(m);
+    }
     active.set(id,lane);
     signal?.addEventListener("abort",close,{once:true});
     notify();
@@ -35,7 +43,17 @@ function open({session,mirror,agent,mode,label,signal,jobId}){
   return lane;
 }
 function choices(session){
-  return [...active.values()].filter(l=>l.hosts.has(session)).map(({id,name,mode,queue,agent})=>({id,name,mode,pending:queue.length,agent}));
+  const lanes=[...active.values()].filter(l=>l.hosts.has(session)).map(({id,name,mode,queue,agent,jobId})=>({id,name,mode,pending:queue.length,agent,jobId}));
+  // An ongoing task can be between two model calls, e.g. compiling a PDF.
+  const receipts=session.messages.filter(m=>m.study && S.studyBusy?.(m));
+  for(const message of receipts){
+    const job=S.studyJob?.(message);
+    const {id:jobId,kind,title}=message.study;
+    if(!(job?.running || S.templates?.active(message) || S.plans?.extra?.(message)) || job?.committing || job?.signal?.aborted || !jobId || lanes.some(l=>l.jobId===jobId))continue;
+    const pending=session.messages.filter(m=>m.guide?.state==="deferred" && m.guide.jobId===jobId).length;
+    lanes.push({id:"task:"+jobId,jobId,name:[S.tasks?.labels?.[kind] || "任务",title].filter(Boolean).join(" · "),mode:"defer",pending});
+  }
+  return lanes;
 }
 // A draft survives rerenders, changes of conversation and the end of one
 // of several concurrent agents. Never silently redirect it to another job.
@@ -47,11 +65,29 @@ function recipient(lanes,previous,draft,explicit=false){
 function retryable(question,answer){
   return !answer?.translation && question?.to==="reader" && ["tool","follow"].includes(question.guide?.state);
 }
+function defer(session,jobId,text,from){
+  const m=session.messages.findLast(m=>m.study?.id===jobId);
+  if(!m || m.study.forkOwner || session.archived || !jobId)throw Error("目标任务已变化，输入已保留。");
+  if(!text?.trim())return;
+  const guide={id:Date.now().toString(36)+"-"+(++seq),jobId,state:"deferred",from,
+    name:S.tasks?.labels?.[m.study.kind] || m.study.title || "任务"};
+  session.messages.push({local:true,role:from?"assistant":"user",agent:from,text:text.trim(),guide});
+  if(!from)session.draft="";
+  notify();
+  return guide.id;
+}
 function enqueue(session,id,text,from){
+  if(id.startsWith("task:")){
+    const jobId=id.slice(5);
+    const lane=choices(session).find(l=>l.jobId===jobId);
+    if(!lane)throw Error("目标任务已结束，输入已保留。");
+    if(lane.mode==="defer")return defer(session,jobId,text,from);
+    id=lane.id;
+  }
   const lane=active.get(id);
   if(!lane?.hosts.has(session) || session.archived)throw Error("目标任务已结束，输入已保留。");
   if(!text?.trim())return;
-  const msg={role:from?"assistant":"user",agent:from,local:true,text:text.trim(),to:lane.agent,guide:{from,id:Date.now().toString(36)+"-"+(++seq),state:"queued",name:lane.name}};
+  const msg={role:from?"assistant":"user",agent:from,local:true,text:text.trim(),to:lane.agent,guide:{from,jobId:lane.jobId,id:Date.now().toString(36)+"-"+(++seq),state:"queued",name:lane.name}};
   for(const host of lane.hosts)host.messages.push(msg);
   lane.queue.push(msg);
   if(!from)session.draft="";
@@ -61,10 +97,13 @@ function enqueue(session,id,text,from){
 function relay(job,text){
   if(!text?.trim())throw Error("请提供补充要求。");
   const lane=[...active.values()].find(l=>l.jobId===job.id && l.hosts.has(job.thread));
-  if(!lane)throw Error("当前阶段没有可接收消息的模型回合。");
+  if(!lane)return defer(job.thread,job.id,text,"reader");
   return enqueue(job.thread,lane.id,text,"reader");
 }
 function cancel(session,message){
+  if(message.guide?.state==="deferred" && session.messages.includes(message)){
+    message.guide.state="cancelled";notify();return;
+  }
   for(const l of active.values()){
     const i=l.queue.indexOf(message);
     if(l.hosts.has(session) && i>=0){
@@ -117,6 +156,16 @@ async function generate(opts,send){
   }};
   if(research)messages=messages.map(m=>m.role==="system"?{...m,content:m.content+"\n"+instruction}:m);
   try{
+    // A persisted instruction already exists when the model turn opens.
+    // Include it with the very first request, even when no tool is called.
+    const initial=lane.queue.slice();
+    const notes=lane.take("sending");
+    if(notes.length){
+      followUp=initial;
+      messages=messages.slice();
+      const last=messages.at(-1);
+      messages[messages.length-1]={...last,content:last.content+"\n本任务的补充要求\n"+notes.join("\n")};
+    }
     for(;;){
       if(signal.aborted)throw Error("已停止");
       const answer=await send({...opts,session,messages,research:wrapped,
@@ -126,7 +175,7 @@ async function generate(opts,send){
           opts.onProgress(frame);
         })});
       if(signal.aborted)throw Error("已停止");
-      for(const m of followUp)m.guide.state="follow";
+      for(const m of followUp)m.guide.state=followUp===initial?"initial":"follow";
       followUp=[];
       if(opts.steer.mirror && !lane.queue.length){
         const message=opts.steer.mirror.messages?.findLast(m=>m.partial && m.agent===lane.agent);
@@ -169,5 +218,5 @@ function batch(job,agent){
     close:lane.close
   };
 }
-S.guidance={open,choices,recipient,retryable,enqueue,relay,cancel,generate,batch,stateLabels,finishReply};
+S.guidance={open,choices,recipient,retryable,defer,enqueue,relay,cancel,generate,batch,stateLabels,finishReply};
 })(Scholar);

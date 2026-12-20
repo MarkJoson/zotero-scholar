@@ -53,7 +53,12 @@ function progress(target,text,refresh){
 // session changes while multiple MCP calls are running.
 const outputs=new WeakMap();
 function output(args,frame){outputs.get(args)?.(frame);}
-function recorder({target,agent,goal,refresh,batch=false}){
+function recorder({target,agent,goal,refresh,job,batch=false}){
+  const plan=job?.thread && job.message?.study?.id && S.plans?.get?.(job.thread,job.message);
+  const runNumber=plan?.runs.length;
+  function trace(type,fields){
+    if(plan && plan.runs.length===runNumber)S.plans.event(plan,type,{agent,...fields});
+  }
   const running=new WeakMap();
   const current=()=>typeof target==="function"?target():target;
   function append(event){
@@ -65,6 +70,10 @@ function recorder({target,agent,goal,refresh,batch=false}){
     const event={type:"tool",tool:name,args:snapshot(args,secrets),at:Date.now(),status:"running"};
     if(wireName)event.name=wireName;
     const owner=append(event);
+    if(plan){
+      event.planEvent=plan.seq+1;
+      trace("tool.started",{tool:name,ref:event.planEvent});
+    }
     function finish(result,status,summary){
       if(event.status!=="running")return;
       event.status=status || toolStatus(result);
@@ -72,6 +81,7 @@ function recorder({target,agent,goal,refresh,batch=false}){
       if(result!==undefined)event.result=snapshot(result,secrets);
       const detail=summary || result?.error || (Number.isInteger(result?.exitCode) && "退出码 "+result.exitCode);
       if(detail)event.summary=excerpt(redact([result?.sandbox,detail].filter(Boolean).join(" · "),secrets),500);
+      trace("tool.finished",{tool:name,ref:event.planEvent,status:event.status,summary:event.summary});
       changed(refresh);
     }
     if(!wireName)changed(refresh);
@@ -108,7 +118,9 @@ function recorder({target,agent,goal,refresh,batch=false}){
         if(existing){existing.count++;S.store?.touch?.();return;}
       }
       const tools=research?.tools?.map(t=>"scholar_"+t.name);
-      append({type:"request",model,agent,text,at:Date.now(),goal:excerpt(redact(goal,secrets),500),
+      const purpose=excerpt(redact(goal,secrets),500);
+      trace("model.request",{model,goal:purpose});
+      append({type:"request",model,agent,text,at:Date.now(),goal:purpose,
         ...(tools?.length?{tools}:{}),
         ...(batch?{batch:true,count:1}:{}),...(historyCount?{historyCount}:{})});
       changed(refresh);

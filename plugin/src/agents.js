@@ -6,7 +6,7 @@ const registry=new Map(),commands=new Map(),tasks=new Map(),active=new Map();
 // The relay advertises each wire schema once. A group selects a subset for
 // one caller. Implementation details and replay policies never go over MCP.
 const tools=new Map(),groups=new Map();
-const delegatingTools=new Set(["translation_start","repair_start","margin_start","migration_preview","task_continue","task_control"]);
+const delegatingTools=new Set(["task_create","translation_start","repair_start","margin_start","migration_preview","task_continue","task_control"]);
 const adaptedTools=new WeakMap();
 function adaptDelegatingTool(tool){
   if(!tool || !delegatingTools.has(String(tool.name).replace(/^scholar_/,"")))return tool;
