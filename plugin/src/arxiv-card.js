@@ -8,7 +8,7 @@ function open(ctx,session,value,mode){
   ctx.study?.clearPlan?.();
   if(mode)delete session.arxivPlan;
   delete session.choicePlan;
-  const selected=ctx.win.ZoteroPane?.getSelectedCollection?.();
+  const selected=S.selectedCollection?.(ctx.win);
   const folder=selected?.libraryID===Zotero.Libraries.userLibraryID?selected.id:0;
   const plan=session.arxivPlan ||= {folder,id:"",mode:mode || "metadata",english:false,refresh:false};
   if(value)plan.id=value.trim();

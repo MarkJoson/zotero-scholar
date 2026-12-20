@@ -10,6 +10,7 @@ function fixture(){
   const children=p=>Array.from(new Set([...files.keys()].filter(f=>f.startsWith(p+"/"))
     .map(f=>p+"/"+f.slice(p.length+1).split("/")[0])));
   const io={
+    computeHexDigest:p=>require("node:crypto").createHash("sha256").update(files.get(p)).digest("hex"),
     exists:p=>files.has(p) || children(p).length>0,makeDirectory(){},getChildren:children,
     writeUTF8:(p,s)=>files.set(p,s),readUTF8:p=>files.get(p),
     read:(p,{maxBytes})=>files.get(p).slice(0,maxBytes),
@@ -133,4 +134,57 @@ test("diagnosis and local recompilation never fetch missing sources or metadata"
   await assert.rejects(a.file(j,id,"src"),/未联网/);
   await assert.rejects(a.resolve(j,paper),/版本/);
   assert.equal(calls.length,0);
+});
+test("a single public download serves concurrent libraries, survives loss of item caches and stays versioned",async()=>{
+  const {load,files,job,calls,win}=fixture(),S=load(),a=job(),b=job("OTHER123");
+  b.ctx.parent.libraryID=7;
+  const updates=[[],[]];
+  [a,b].forEach((j,i)=>j.update=t=>updates[i].push(t));
+  const [one,two]=await Promise.all([a,b].map(j=>S.arxiv.file(j,id,"src")));
+  assert.notEqual(one,two);
+  assert.equal(files.get(two).toString(),"source-data");
+  assert.equal(calls.length,1);
+  assert.ok(updates.every(list=>list.some(t=>t.includes("下载 LaTeX"))));
+  files.delete(one);files.delete(two);
+  const next=load().arxiv;
+  win.respond=()=>assert.fail("must stay offline");
+  assert.equal(await next.resolve(b,paper),id);
+  b.opts.localOnly=true;
+  assert.equal(files.get(await next.file(b,id,"src")).toString(),"source-data");
+  await assert.rejects(next.file(b,paper+"v1","src"),/未联网/);
+  assert.equal(calls.length,1);
+});
+test("corrupt shared bytes are never served, private legacy work stays inside its library",async()=>{
+  const {load,files,job,calls}=fixture(),S=load(),a=job(),b=job("OTHER123");
+  b.ctx.parent.libraryID=7;
+  const local=await S.arxiv.file(a,id,"src");
+  const pool="cache/scholar-arxiv/files/"+id+"/source.tar";
+  files.set(pool,Buffer.from("truncated"));
+  files.set(local,Buffer.from("local-edits"));
+  b.opts.localOnly=true;
+  await assert.rejects(S.arxiv.file(b,id,"src"),/未联网/);
+  b.opts.localOnly=false;
+  const other=await S.arxiv.file(b,id,"src");
+  assert.equal(calls.length,2);
+  assert.equal(files.get(other).toString(),"source-data");
+  await S.arxiv.purge(id);
+  assert.ok(!files.has(pool) && !files.has(pool+".sha256"));
+  assert.equal(files.get(local).toString(),"local-edits");
+  assert.equal(files.get(other).toString(),"source-data");
+});
+test("one cancelled window cannot interrupt a different library's download or its progress",async()=>{
+  const {load,job,win,calls}=fixture(),a=load().arxiv,ctrl=new AbortController();
+  const x=job(),y=job("OTHER123"),seen=[];
+  x.signal=ctrl.signal;y.ctx.parent.libraryID=7;y.update=t=>seen.push(t);
+  let resolve;
+  win.respond=()=>new Promise(done=>resolve=done);
+  const first=a.file(x,id,"src"),second=a.file(y,id,"src");
+  await new Promise(r=>setImmediate(r));
+  ctrl.abort();
+  await assert.rejects(first,/已取消/);
+  assert.equal(calls[0].signal.aborted,false);
+  resolve(new Response("a valid source"));
+  await second;
+  assert.equal(calls.length,1);
+  assert.ok(seen.some(t=>t.includes("MB")));
 });

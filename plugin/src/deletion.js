@@ -32,12 +32,14 @@ function resources(session,message){
   return {receipts,attachments,caches,remotes};
 }
 // Only consider known generated files. Keep unrelated user files and the runtime.
+const projectFolder=/^project-[a-zA-Z0-9]{18}$/;
 async function cacheEntries(dir){
   const parent=PathUtils.parent(dir);
   for(const folder of [PathUtils.parent(parent),parent,dir]){
     if(!await IOUtils.exists(folder) || Zotero.File.pathToFile(folder).isSymlink())return [];
   }
-  const files=(await IOUtils.getChildren(dir)).filter(f=>cacheFiles.test(PathUtils.filename(f)));
+  const files=(await IOUtils.getChildren(dir)).filter(f=>cacheFiles.test(PathUtils.filename(f)) ||
+    projectFolder.test(PathUtils.filename(f)) && !Zotero.File.pathToFile(f).isSymlink());
   const cache=PathUtils.join(dir,"cache");
   if(await IOUtils.exists(cache) && !Zotero.File.pathToFile(cache).isSymlink()){
     for(const f of await IOUtils.getChildren(cache)){
@@ -126,8 +128,13 @@ async function erase(ctx,session,message,plan,checked){
     checkTarget(ctx,session,message,selected);
     for(const f of files){
       const raw=sourceFile.test(PathUtils.filename(f));
-      if(raw?checked.raw:checked.cache)await IOUtils.remove(f,{ignoreAbsent:true});
+      if(raw?checked.raw:checked.cache)await IOUtils.remove(f,{ignoreAbsent:true,recursive:projectFolder.test(PathUtils.filename(f))});
     }
+  }
+  if(checked.raw){
+    const ids=new Set(plan.receipts.filter(m=>selected.caches.has(directory(m.study)))
+      .map(m=>m.study.arxiv).filter(Boolean));
+    for(const id of ids)await S.arxiv?.purge?.(id);
   }
   checkTarget(ctx,session,message,selected);
   if(message)session.messages.splice(session.messages.indexOf(message),1);
@@ -201,7 +208,7 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
     if(!pop.open)return;
     option("pdf","译文附件",plan.attachments.size,"中文 PDF 及其批注移入 Zotero 回收站，保留原文");
     option("cache","翻译缓存",translations,"清除译稿、编译文件和翻译进度，保留原文和源码");
-    option("raw","arXiv 原文与源码",originals,"清除本条目的下载副本，下次可能需要重新联网");
+    option("raw","arXiv 原文与源码",originals,"清除本条目和同版本的共享下载缓存，其他条目的副本保留");
     option("oc","OpenCode 记录",plan.remotes.size,"永久删除关联的托管会话，保留其他会话的本地消息");
     const target=new Set(plan.receipts);
     const shared=S.store.allSessions().some(other=>other.messages.some(m=>m.study &&

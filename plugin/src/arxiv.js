@@ -30,23 +30,34 @@ function delay(ms,signal){
   });
 }
 // One caller can leave without cancelling downloads needed by other readers.
-function shared(name,win,signal,run){
+function shared(name,win,signal,run,notify){
   check(signal);
   let task=flights.get(name);
   if(!task || task.control.signal.aborted){
     const Controller=win.AbortController || AbortController;
-    task={control:new Controller(),users:0};
+    const previous=task?.result;
+    task={control:new Controller(),users:0,listeners:new Set()};
     flights.set(name,task);
-    task.result=Promise.resolve().then(()=>run(task.control.signal)).finally(()=>{
+    // A cancelled writer still owns its .part file until cleanup finishes.
+    task.result=Promise.resolve(previous).catch(()=>{}).then(()=>run(task.control.signal,(...args)=>{
+      task.last=args;
+      for(const update of task.listeners){
+        try{update(...args);}catch(e){Zotero.logError(e);}
+      }
+    })).finally(()=>{
       if(flights.get(name)===task)flights.delete(name);
     });
   }
   task.users++;
+  if(notify){
+    task.listeners.add(notify);
+    if(task.last)try{notify(...task.last);}catch(e){Zotero.logError(e);}
+  }
   return new Promise((resolve,reject)=>{
     let done=false;
     function leave(){
       if(done)return;
-      done=true;
+      done=true;task.listeners.delete(notify);
       signal?.removeEventListener("abort",cancel);
       if(!--task.users && flights.get(name)===task)task.control.abort();
     }
@@ -60,6 +71,7 @@ function blocked(){
   return Error("arXiv 暂停联网（HTTP "+policy.status+"），"+until+" 后可手动重试。仍可使用本地缓存。");
 }
 async function request(win,url,signal,consume,phase,start){
+  S.access?.check(url);
   const run=async()=>{
     check(signal);
     policy??=await read("requests") || {};
@@ -70,6 +82,7 @@ async function request(win,url,signal,consume,phase,start){
       await delay(wait,signal);
     }
     check(signal);
+    S.access?.check(url);
     start?.();
     policy={next:Date.now()+3100};
     const timer=win.AbortSignal.timeout(url.includes("/api/query?")?20000:180000);
@@ -162,9 +175,47 @@ async function resolve(job,id){
     }
   }
   if(versions.length===1)return versions[0];
+  if(!versions.length){
+    const files=join(root(),"files");
+    if(await IOUtils.exists(files) && !link(files) && !link(root())){
+      for(const path of await IOUtils.getChildren(files)){
+        const prefix=key(id),name=PathUtils.filename(path);
+        if(!name.startsWith(prefix) || !/^v[1-9]\d*$/.test(name.slice(prefix.length)))continue;
+        const candidate=id+name.slice(prefix.length);
+        if(await publicHit(candidate,"src") || await publicHit(candidate,"pdf"))versions.push(candidate);
+      }
+      if(versions.length===1)return versions[0];
+    }
+  }
   return (await record(job.win,id,job.signal,false,text=>job.update(text))).id;
 }
 
+// Only downloads from arXiv enter the profile-wide pool. Never promote
+// a legacy item file, edited project, or attachment into another library.
+const link=file=>Zotero.File.pathToFile(file).isSymlink();
+const filenameFor=kind=>kind==="pdf"?"original.pdf":"source.tar";
+const pool=id=>join(root(),"files",key(id));
+async function publicFile(id,kind){
+  for(const dir of [root(),join(root(),"files"),pool(id)])
+    if(await IOUtils.exists(dir) && link(dir))throw Error("arXiv 缓存路径不支持链接。");
+  return join(pool(id),filenameFor(kind));
+}
+async function publicHit(id,kind){
+  const file=await publicFile(id,kind);
+  if(!await valid(file,kind))return;
+  const hash=file+".sha256";
+  if(!await IOUtils.exists(hash) || link(hash))return;
+  if(await IOUtils.computeHexDigest(file,"sha256")===await IOUtils.readUTF8(hash))return file;
+}
+async function purge(id){
+  id=S.parseArxiv(id);
+  if(!versioned(id))return;
+  for(const kind of ["src","pdf"]){
+    const file=await publicFile(id,kind);
+    if(flights.has("file:"+file))continue;
+    for(const path of [file,file+".sha256"])await IOUtils.remove(path,{ignoreAbsent:true});
+  }
+}
 async function valid(file,kind){
   if(!await IOUtils.exists(file))return false;
   if(Zotero.File.pathToFile(file).isSymlink())return false;
@@ -174,8 +225,10 @@ async function valid(file,kind){
 }
 async function find(parent,id,kind){
   const root=join(Zotero.Profile.dir,"scholar-translations");
-  const filename=kind==="pdf"?"original.pdf":"source.tar";
+  const filename=filenameFor(kind);
   const own=join(S.translationDirectory(parent,id),filename);
+  const sharedFile=await publicHit(id,kind);
+  if(sharedFile)return sharedFile;
   if(await valid(own,kind))return own;
   if(!await IOUtils.exists(root) || Zotero.File.pathToFile(root).isSymlink())return;
   for(const folder of await IOUtils.getChildren(root)){
@@ -211,7 +264,9 @@ async function download(res,signal,file,kind,phase){
     if(!size || (total>0 && !res.headers?.get("content-encoding") && total!==size))
       throw Error("arXiv 下载不完整，未写入缓存。");
     if(!await valid(tmp,kind))throw Error("arXiv 没有返回有效的"+(kind==="pdf"?" PDF。":" LaTeX 源码。"));
-    await IOUtils.move(tmp,file);
+    const digest=await IOUtils.computeHexDigest(tmp,"sha256");
+    await IOUtils.move(tmp,file,{noOverwrite:false});
+    await IOUtils.writeUTF8(file+".sha256",digest,{tmpPath:file+".sha256.tmp"});
     return file;
   }finally{await reader.cancel().catch(()=>{});await IOUtils.remove(tmp,{ignoreAbsent:true});}
 }
@@ -221,25 +276,41 @@ async function file(job,id,kind){
   const {win,signal,ctx:{parent}}=job;
   const dir=S.translationDirectory(parent,id);
   await mkdir(dir);
-  const target=join(dir,kind==="pdf"?"original.pdf":"source.tar");
-  const phase=(...args)=>{if(!signal?.aborted)job.update(...args);};
-  const source=job.opts?.localOnly?await find(parent,id,kind):await shared("file:"+parent.libraryID+":"+id+":"+kind,win,signal,async stop=>{
-    const cached=await find(parent,id,kind);
-    if(cached)return cached;
-    const url="https://arxiv.org/"+kind+"/"+id;
-    return request(win,url,stop,(res,abort)=>download(res,abort,target,kind,phase),phase,
-      ()=>phase(kind==="pdf"?"下载原文 PDF":"下载 LaTeX 源码"));
-  });
+  const target=join(dir,filenameFor(kind));
+  const remote=await publicFile(id,kind);
+  const phase=(...args)=>{if(!signal?.aborted)job.update?.(...args);};
+  let source=await find(parent,id,kind);
+  let origin=source===remote?"共享缓存":source===target?"本条目缓存":"同库缓存";
+  check(signal);
+  if(!source && !job.opts?.localOnly){
+    source=await shared("file:"+remote,win,signal,async(stop,emit)=>{
+      const hit=await publicHit(id,kind);
+      if(hit)return hit;
+      await mkdir(pool(id));
+      const url="https://arxiv.org/"+kind+"/"+id;
+      return request(win,url,stop,(res,abort)=>download(res,abort,remote,kind,emit),emit,
+        ()=>emit(kind==="pdf"?"下载原文 PDF":"下载 LaTeX 源码"));
+    },phase);
+    origin="联网获取";
+  }
   check(signal);
   if(!source)throw Error("本地缺少"+(kind==="pdf"?"原文 PDF":"LaTeX 源码")+"，本次复编未联网。");
   if(source!==target){
     await shared("copy:"+target,win,signal,async()=>{
-      if(await valid(target,kind))return;
+      const digest=await IOUtils.computeHexDigest(source,"sha256");
+      if(await valid(target,kind) && await IOUtils.computeHexDigest(target,"sha256")===digest)return;
       const tmp=target+".part";
-      try{await IOUtils.copy(source,tmp);await IOUtils.move(tmp,target);}
-      finally{await IOUtils.remove(tmp,{ignoreAbsent:true});}
+      try{
+        await IOUtils.copy(source,tmp,{noOverwrite:false});
+        if(await IOUtils.computeHexDigest(tmp,"sha256")!==digest)throw Error("缓存文件在复制期间改变，请重试。");
+        await IOUtils.move(tmp,target,{noOverwrite:false});
+      }finally{await IOUtils.remove(tmp,{ignoreAbsent:true});}
     });
   }
+  check(signal);
+  const receipt={id,kind,origin};
+  if(job.message?.study)job.message.study.download=receipt;
+  phase(id+" · "+origin);
   return target;
 }
 async function inspect(parent,id){
@@ -250,5 +321,5 @@ async function inspect(parent,id){
   return {...result,original:!!await find(parent,id,"pdf"),source:!!await find(parent,id,"src"),
     manuscript:await IOUtils.exists(join(dir,"zh.json")),report:await IOUtils.exists(join(dir,"quality.json"))};
 }
-S.arxiv={record,search,resolve,file,inspect};
+S.arxiv={record,search,resolve,file,inspect,purge};
 })(Scholar);

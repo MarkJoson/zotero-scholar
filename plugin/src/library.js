@@ -1,5 +1,9 @@
 (function (S) {
   "use strict";
+  S.selectedCollection = win => {
+    const collections=win.ZoteroPane?.getSelectedCollections?.();
+    return collections?.length===1?collections[0]:null;
+  };
   const escape = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\r?\n/g, "<br>");
   S.resolveSource = (ctx, src) => {
