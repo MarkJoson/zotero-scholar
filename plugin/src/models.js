@@ -13,17 +13,20 @@
     S.access?.check(url);
     const res = await win.fetch(url, {method:"POST",headers,redirect:"error",credentials:"omit",body:JSON.stringify(data),signal});
     if(!res.ok){
-      let unavailable=false,toolProtocol=false;
+      let unavailable=false,toolProtocol=false,unsupportedUsage=false;
       if([400,403,404,422].includes(res.status)){
         try{
           const problem=(await res.json()).error;
           unavailable=modelUnavailable(problem);
+          unsupportedUsage=[400,422].includes(res.status) && /stream_options|include_usage/i.test(
+            [problem?.param,problem?.message].join(" "));
           toolProtocol=/requires Responses for tool calls/i.test(problem?.message || "");
         }catch{}
       }
       const error=new Error("HTTP "+res.status+(unavailable?"，"+modelHint(data.model):res.status===429?"，服务限流，请降低并发数或稍后重试。":
         res.status>=500?"，模型服务暂时不可用。":"，请检查服务地址、模型和凭据。"));
       error.status=res.status;
+      error.unsupportedUsage=unsupportedUsage;
       error.modelUnavailable=unavailable;
       error.toolProtocol=toolProtocol;
       const retry=res.headers?.get("retry-after");
@@ -34,11 +37,12 @@
   }
   // The OpenCode message endpoint returns snapshots. Restrict each one to
   // this prompt, and never pass reasoning, tool payloads or raw errors to UI.
-  function readTurn(items,queued){
+  function readTurn(items,queued,meter,final=false){
     const index=items.findIndex(m=>m.type==="user");
     if(index<1 || items[index].id!==queued.id)return null;
     const turn=items.slice(0,index).reverse();
     if(turn.some(m=>m.sessionID && m.sessionID!==queued.sessionID))return null;
+    meter?.(turn,final);
     const steps=[];
     let text="",phase="思考中";
     for(const m of turn){
@@ -60,7 +64,7 @@
     }
     return {steps,text,phase,problem:turn.find(m=>m.error)?.error};
   }
-  function watchTurn(get,path,queued,signal,emit){
+  function watchTurn(get,path,queued,signal,emit,meter){
     if(!emit)return ()=>{};
     let stopped=false,timer,last="",limit=8;
     const active=()=>!stopped && !signal.aborted;
@@ -70,7 +74,7 @@
         const {data}=await get(path+"/message?order=desc&limit="+limit);
         if(!active())return;
         if(data.length>=limit && !data.some(m=>m.type==="user"))limit=Math.min(512,limit*2);
-        const turn=readTurn(data,queued);
+        const turn=readTurn(data,queued,meter);
         if(turn){
           const {steps,text,phase}=turn;
           const signature=JSON.stringify([steps,text,phase]);
@@ -84,7 +88,7 @@
   }
   // OpenCode 2 queues prompts. Wait for completion and bind the response to
   // the exact returned user message, even if another client posts a message.
-  async function v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router,history,protocol,onRequest}) {
+  async function v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router,history,protocol,onRequest,meter}) {
     const rule = {action:"*", resource:"*", effect:"deny"};
     const rules=[rule,...(research?.tools || []).map(t=>({action:"scholar_"+t.name,resource:"*",effect:"allow"}))];
     function validate(room) {
@@ -111,7 +115,7 @@
         if(existing.time?.busy > (existing.time?.idle || 0))throw new Error("旧会话仍在运行，请稍后重试。");
         onPhase?.("接续旧版会话");
         return v2Prompt({get,post,session:{...session,remoteId:null},model,signal,onRemote,onPhase,onProgress,
-          text:history,system,research,router,protocol,onRequest});
+          text:history,system,research,router,protocol,onRequest,meter});
       }
       room = validate(existing);
       if (room.time?.busy > (room.time?.idle || 0)) throw new Error("此 OpenCode 会话仍在运行，请稍后重试。");
@@ -149,7 +153,7 @@
         throw new Error("OpenCode 未确认这条消息，请检查服务端记录。");
       accept(true);
       onPhase?.("思考中");
-      const stop=watchTurn(get,path,queued,signal,onProgress);
+      const stop=watchTurn(get,path,queued,signal,onProgress,meter);
       try{await post("/api/experimental/session/"+room.id+"/wait");}
       finally{stop();}
       onPhase?.("读取回答中");
@@ -159,7 +163,7 @@
         items=(await get(path+"/message?order=desc&limit="+limit)).data;
         if(items.length<limit || items.some(m=>m.type==="user"))break;
       }
-      const turn=readTurn(items,queued);
+      const turn=readTurn(items,queued,meter,true);
       if(!turn)throw new Error("未能确认本轮回答归属，请检查 OpenCode 会话。");
       const {steps,text:answer,problem}=turn;
       if(!signal.aborted)onProgress?.({steps,text:answer,phase:"读取回答中",final:true});
@@ -184,7 +188,7 @@
     } finally { accept(false);if(release)release();signal.removeEventListener("abort",interrupt); }
   }
 
-  async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research,onRequest}) {
+  async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research,onRequest,usageOwner}) {
     const url = new win.URL(config.ocURL);
     if (!["localhost","127.0.0.1","[::1]"].includes(url.hostname) || !["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
       throw new Error("OpenCode 只接受回环地址。");
@@ -217,6 +221,7 @@
       model={providerID,id:name.join("/")};
     }
     return v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router:config.router,history,protocol:config.protocol,
+      meter:usageOwner && S.usage?.turn(usageOwner),
       onRequest:(id,system,input)=>onRequest?.(id,system,(system?"用户提问\n":"")+parts.at(-1)?.content,
         input===history?parts.length-1:0)});
   }
@@ -291,6 +296,7 @@
       signal.removeEventListener("abort",cancel);
     }
   };
+  const noStreamUsage=new Set();
   const generate = async opts => {
     const {win,config,session,messages,signal,onDelta} = opts;
     if(session.backend==="opencode") {
@@ -300,6 +306,10 @@
     const headers={"Content-Type":"application/json"};
     if(config.apiKey) headers.Authorization="Bearer "+config.apiKey;
     const body={model:config.model,messages,stream:true};
+    const metered=opts.usageOwner && S.usage;
+    const url=config.baseURL.replace(/\/+$/,"")+"/chat/completions";
+    const usageKey=JSON.stringify([url,config.model]);
+    if(metered && !noStreamUsage.has(usageKey))body.stream_options={include_usage:true};
     if(session.effort && session.effort!=="default") body.reasoning_effort=session.effort;
     const available=new Map((opts.research?.tools || []).map(tool=>["scholar_"+tool.name,tool]));
     if(available.size){
@@ -313,11 +323,24 @@
       if(signal?.aborted)throw Error("已停止");
       if(!steps.length)opts.onRequest?.(config.model,messages.find(m=>m.role==="system")?.content,
         messages.at(-1)?.content,Math.max(0,messages.filter(m=>m.role!=="system").length-1));
-      const res=await checked(win,config.baseURL.replace(/\/+$/,"")+"/chat/completions",headers,body,signal);
-      const turn=await completion(res,win,opts,(piece,answer)=>{
-        if(steps.length)frame(answer,"生成回答中");
-        else onDelta?.(piece);
-      });
+      let res;
+      try{res=await checked(win,url,headers,body,signal);}
+      catch(error){
+        // Only negotiate a rejected optional parameter, never replay a stream.
+        if(!body.stream_options || !error.unsupportedUsage || signal?.aborted)throw error;
+        noStreamUsage.add(usageKey);
+        delete body.stream_options;
+        res=await checked(win,url,headers,body,signal);
+      }
+      let usage,turn;
+      try{
+        turn=await completion(res,win,opts,(piece,answer)=>{
+          if(steps.length)frame(answer,"生成回答中");
+          else onDelta?.(piece);
+        },value=>{if(value)usage=value;});
+      }finally{
+        if(metered)S.usage.record(opts.usageOwner,opts.usageKind || "chat",usage);
+      }
       if(!turn.calls.length)return turn.text;
       if(!available.size || turn.reason!=="tool_calls")throw Error("服务未完整返回工具请求，未执行。");
       const calls=turn.calls;
@@ -357,7 +380,7 @@
   };
   // Decode one Chat Completions response. A partial SSE function call is never
   // executed, even when its current argument buffer happens to be valid JSON.
-  async function completion(res,win,opts,emit){
+  async function completion(res,win,opts,emit,report){
     const calls=new Map();
     let text="",reason;
     function append(choice,stream){
@@ -379,7 +402,9 @@
       }
     }
     if((res.headers.get("content-type")||"").includes("application/json")){
-      const choice=(await res.json()).choices?.[0];
+      const data=await res.json();
+      report(data.usage);
+      const choice=data.choices?.[0];
       append(choice,false);
       if(!calls.size && typeof choice?.message?.content!=="string" && !opts.latexBlock)
         throw Error("响应中没有回答");
@@ -399,6 +424,7 @@
             if(!raw)continue;
             let data;
             try{data=JSON.parse(raw);}catch{throw Error("流式响应无效");}
+            report(data.usage);
             if(data.error)throw Error("服务端返回错误");
             append(data.choices?.[0],true);
           }

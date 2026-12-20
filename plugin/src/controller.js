@@ -256,7 +256,7 @@
       const migration=!quick && !command && S.migration?.context(scope);
       if(migration)messages[0].content+="\n\n"+migration;
       const request = {
-        win:ctx.win, config, research, events, onInstall,
+        win:ctx.win, config, research, events, onInstall,usageOwner:session,usageKind:translation?"quick":"chat",
         steer:{session,agent:"reader",label:translation?"划词快译":library?"文库助手":"阅读 Agent",
           onGuidedReply(delivered){
             answer=S.guidance.finishReply([session],answer,delivered);

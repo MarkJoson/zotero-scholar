@@ -76,6 +76,7 @@ async function ask(job,system,data,role,session,signal=job.signal,turn){
     events:S.events?.recorder({job,target:turn || job.message?.study,agent:full?"translator":job.kind,
       refresh:!turn && job.refresh?()=>job.refresh():undefined,
       batch:full && !turn,goal:turn?data.instruction:job.opts?.instruction || job.label}),
+    usageOwner:job.thread,usageKind:full?"full":"chat",
     latexBlock:full && typeof data==="string",
     messages:[{role:"system",content:system},{role:"user",content:typeof data==="string"?data:JSON.stringify(data)}],
     signal,onDelta(){},

@@ -177,6 +177,7 @@
 
     const backend = BACKENDS.indexOf(raw.backend) !== -1 ? raw.backend : 'chat';
     const messages = normalizeMessages(raw.messages);
+    const usage = S.usage?.normalize(raw.usage);
     const archived = raw.archived === true;
 
     let status = STATUSES.indexOf(raw.status) !== -1 ? raw.status : 'idle';
@@ -193,6 +194,7 @@
       title: title,
       backend: backend,
       messages: messages,
+      ...(usage && Object.keys(usage).length?{usage}:{}),
       ...(raw.papers?.length?{papers:S.papers.normalize(raw.papers)}:{}),
       archived: archived,
       status: status,
@@ -269,6 +271,7 @@
       title: session.title,
       backend: session.backend,
       messages: sanitizeValue(session.messages, 0, []),
+      ...(session.usage?{usage:S.usage.normalize(session.usage)}:{}),
       ...(session.papers?.length?{papers:S.papers.normalize(session.papers)}:{}),
       archived: session.archived,
       status: session.status,

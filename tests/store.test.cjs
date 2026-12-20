@@ -894,3 +894,19 @@ test('restart retains checked drafts and their owning session without replaying 
   assert.equal(saved[0].study.bindingOwner,session.id);
   assert.equal(saved[0].study.remoteId,'ses_one');
 });
+
+test('usage survives restart as counters only and is not charged to a fork', async () => {
+  const io=makeMockIO();
+  const {sandbox,store}=createSandbox(io);
+  vm.runInContext(fs.readFileSync(path.join(__dirname,'../plugin/src/usage.js'),'utf8'),sandbox);
+  await store.init(STORE_PATH);
+  const owner=store.createLive('paper','chat');
+  owner.messages.push({role:'user',text:'question'},{role:'assistant',text:'reply'});
+  sandbox.Scholar.usage.record(owner,'chat',{prompt_tokens:100,completion_tokens:15});
+  owner.usage.chat.payload='do-not-save';
+  await store.flush();
+  assert.ok(!io.files.get(STORE_PATH).includes('do-not-save'));
+  await store.init(STORE_PATH);
+  assert.equal(store.project('paper').sessions[0].usage.chat.total,115);
+  assert.equal(store.fork('paper',owner.id,1).usage,undefined);
+});
