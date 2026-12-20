@@ -1,5 +1,7 @@
 # 首版验收清单
 
+> 1.1.1 之后的任务系统规划见[分阶段验收清单](task-plan/acceptance.md)。下文保留早期设计。
+
 [开发计划](plan.md) · [模块设计](architecture.md) · [翻译与修复](translation.md) · [原始验收标准](../Scholar-Zotero-PRD-520653fb3d604403b90699d1c1d9d601.md#tests)
 
 **状态**　[0.4.2 试用记录](alpha.md)列出实际验证的部分流程，尚未通过正式首版完整验收。下文 M 编号保留历史含义。[执行清单](rebuild/delivery.md)给出 R0–R6 映射和新增 G1–G8 验收。

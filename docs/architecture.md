@@ -1,5 +1,7 @@
 # 模块与接口设计
 
+> 1.1.1 之后的任务系统规划见[任务、计划和成果的模块边界](task-plan/README.md)。下文保留早期设计。
+
 [开发计划](plan.md) · [翻译与修复](translation.md) · [验收清单](acceptance.md)
 
 > 2026-12-19 更新　本文保留早期设计与专项说明。后续模块职责与进程划分以[重构架构](rebuild/modules.md)和[工具协议](rebuild/protocol.md)为准。已发布的 0.4.2 能力见[试用指南](alpha.md)。

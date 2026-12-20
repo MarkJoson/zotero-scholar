@@ -157,6 +157,8 @@ OpenCode 仅由插件托管。首次使用自动下载并校验固定版本，�
 
 | 阅读顺序 | 用途 |
 |---|---|
+| [1.2 任务与计划设计](docs/task-plan/README.md) | 后续规划，含固定任务区、Agent 协作、多轮修订与旧任务迁移 |
+| [版本路线](docs/task-plan/roadmap.md) · [分阶段验收](docs/task-plan/acceptance.md) | 1.2.0 预发布阶段与正式版，1.3–1.5 模板扩展 |
 | [原始 PRD v1.0](Scholar-Zotero-PRD-520653fb3d604403b90699d1c1d9d601.md) | 原始需求、交互示例、发布标准 |
 | [交互设计与评审](docs/interaction.md) | A 版交互、完整交互走查、反馈记录和开工条件 |
 | [早期计划与产品决策](docs/plan.md) | 已确认的变更、首条完整流程、工作拆分、依赖和阶段出口 |
@@ -164,4 +166,4 @@ OpenCode 仅由插件托管。首次使用自动下载并校验固定版本，�
 | [翻译与修复选型](docs/translation.md) | TeXGlot 与既有项目取舍、验证实验、独立翻译 API、编译和修复流程 |
 | [验收清单](docs/acceptance.md) | PRD A01–A13、新增场景、测试样本、兼容矩阵和发布阻断条件 |
 
-产品范围以原 PRD 和[已确认的决策](docs/plan.md#decisions)为准。后续开发顺序和模块分工见[重构计划](docs/rebuild/README.md)。当前试用版覆盖 M0 和 M1 的部分流程，以及 M2 的题录导入。正式首版保留全部 P0。
+产品范围以原 PRD 和[已确认的决策](docs/plan.md#decisions)为准，保留全部 P0。[早期重构计划](docs/rebuild/README.md)保留设计背景。1.1.1 之后的任务系统按[版本路线](docs/task-plan/roadmap.md)推进。

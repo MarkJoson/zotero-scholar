@@ -1,5 +1,7 @@
 # 开发计划
 
+> 1.1.1 之后的任务系统规划见[版本路线](task-plan/roadmap.md)与[阶段验收](task-plan/acceptance.md)。下文保留早期设计。
+
 [项目入口](../README.md) · [模块设计](architecture.md) · [翻译选型](translation.md) · [验收清单](acceptance.md)
 
 > 2026-12-19 更新　保留本页 D01–D13 和早期里程碑用于追溯。后续开发按[重构计划](rebuild/README.md)与[执行清单](rebuild/delivery.md)推进。已交付的能力见 [0.4.2 试用指南](alpha.md)。

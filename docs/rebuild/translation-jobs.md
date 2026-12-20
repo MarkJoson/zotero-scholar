@@ -1,5 +1,7 @@
 # 从 arXiv 导入到中文阅读的后台任务
 
+> 1.1.1 之后的任务系统规划见[翻译模板与修订流程](../task-plan/README.md)。下文保留早期设计。
+
 [0.8.0 实测与范围](../0.8.0/README.md) · [0.7.0 双语阅读](../0.7.0/README.md) · 下文为设计目标。
 
 [原始要求 T01–T07](../../Scholar-Zotero-PRD-520653fb3d604403b90699d1c1d9d601.md#translate) · [引擎对照实验](../translation.md#experiment) · [双语阅读与批注](research-tools.md)
