@@ -373,6 +373,32 @@ Last paragraph.
             with self.assertRaises((OSError, ValueError)):
                 engine.work("prepare", self.root)
 
+    def test_declared_root_only_when_unambiguous_and_overridable(self):
+        doc = r"\documentclass{article}\begin{document}Content in the paper.\end{document}"
+        names = ["extra.tex", "paper/main.tex"]
+        for rows in [[names[1]], names, ["../wrong.tex"], [None]]:
+            manifest = {"sources": [{"usage": "toplevel", "filename": n} for n in rows]}
+            self.source.write_bytes(archive([(n, doc) for n in names] + [("00README.json", json.dumps(manifest))]))
+            result = self.run_worker("prepare")
+            if rows == [names[1]]:
+                self.assertEqual(result["main"], names[1])
+                self.assertEqual(result["alternatives"], names)
+                self.assertIn("00README", result["mainReason"])
+                self.assertEqual(self.run_worker("prepare", names[0])["main"], names[0])
+            else:
+                self.assertEqual(result["mainChoices"], names)
+
+    def test_editor_root_and_baseline_reuse(self):
+        doc = r"\documentclass{article}\begin{document}Content in the paper.\end{document}"
+        self.source.write_bytes(archive([("supp/extra.tex", "% !TeX root = ../paper.tex\n" + doc), ("paper.tex", doc)]))
+        result = self.run_worker("baseline", "", "mainjob")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["main"], "paper.tex")
+        self.assertTrue(self.run_worker("baseline", "paper.tex", "mainjob")["cached"])
+        self.assertTrue(self.run_worker("baseline", "", "mainjob")["cached"])
+        self.source.write_bytes(archive([("a.tex", "% !TeX root=b.tex\n" + doc), ("b.tex", "% !TeX root=a.tex\n" + doc)]))
+        self.assertIn("mainChoices", self.run_worker("prepare"))
+
     def test_choose_nested_main_before_compilation(self):
         doc = r"\documentclass{article}\begin{document}\input{part}\end{document}"
         self.source.write_bytes(archive([
@@ -486,6 +512,12 @@ Last paragraph.
         )
 
     def test_layout_issues(self):
+        [oversized] = engine.problems(
+            "LaTeX Warning: Float too large for page by 40.34949pt on input line 192.", {}, []
+        )
+        self.assertEqual(oversized["kind"], "vertical_overflow")
+        self.assertIn("192", oversized["message"])
+        self.assertAlmostEqual(oversized["overflowPt"], 40.34949)
         [column] = engine.problems(
             r"Overfull \vbox (30.52pt too high) has occurred while \output is active",
             {},

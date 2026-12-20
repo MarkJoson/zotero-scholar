@@ -1,7 +1,7 @@
 """Scholar's isolated, offline arXiv source worker. Invoked by Zotero using python3 -I -S."""
 
 from collections import Counter
-import ctypes as C
+from contextlib import nullcontext
 import gzip
 import hashlib
 import io
@@ -9,17 +9,18 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unicodedata
 
-# Build injects the two helpers here for the isolated python -c worker.
+# Build injects helpers here for the isolated python -c worker.
 if "layout_project" not in globals():
     from layout import layout_project
     from pdfqa import audit
+    from workspace import TaskWorkspace
+    from isolation import restrict
 
 MiB = 1024 * 1024
 MAX_ARCHIVE = 64 * MiB
@@ -485,7 +486,41 @@ class MainChoice(Exception):
     """Return the archive's selectable entry points before doing any work."""
 
 
-def project(root, paths=None, blocks=True, prose_only=True, selected_main=None):
+def declared_root(root, entries, files):
+    """Honor a single explicit declaration. Never choose by name or file size."""
+    manifest = root / "00README.json"
+    if manifest.is_file() and manifest.stat().st_size <= MiB:
+        try:
+            metadata = json.loads(manifest.read_bytes())
+        except (ValueError, RecursionError):
+            return None, None
+        sources = metadata.get("sources") if isinstance(metadata, dict) else None
+        if isinstance(sources, list):
+            declared = [row.get("filename") for row in sources
+                        if isinstance(row, dict) and row.get("usage") == "toplevel"]
+            if declared:
+                if len(declared) == 1 and isinstance(declared[0], str) and declared[0] in entries:
+                    return declared[0], "00README.json 指定"
+                return None, None
+    # Editor root directives apply to their declaring source. Require every
+    # other entry point to opt in, so an independent supplement stays visible.
+    roots = set()
+    for name, path in entries.items():
+        targets = re.findall(r"(?im)^[ \t]*%[ \t]*!tex[ \t]+root[ \t]*=[ \t]*([^\r\n]+)",
+                             files[path][:4096].decode("utf-8-sig", errors="replace"))
+        if not targets:
+            roots.add(name)
+        for target in targets:
+            relative = os.path.normpath(Path(name).parent / target.strip())
+            if relative not in entries:
+                return None, None
+            roots.add(relative)
+    if len(roots) == 1 and len(entries) > 1:
+        return roots.pop(), "TeX root 指令指定"
+    return None, None
+
+
+def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, selection=None):
     files = {}
     candidates = []
     size = 0
@@ -514,7 +549,12 @@ def project(root, paths=None, blocks=True, prose_only=True, selected_main=None):
     elif len(candidates) == 1:
         main = candidates[0]
     else:
-        raise MainChoice(list(entries))
+        name, reason = declared_root(root, entries, files)
+        if not name:
+            raise MainChoice(list(entries))
+        main = entries[name]
+        if selection is not None:
+            selection.update(main=name, mainReason=reason, alternatives=list(entries))
     statements = None
     if blocks and prose_only:
         statements = STATEMENTS.copy()
@@ -728,88 +768,6 @@ def tex_bin():
     raise ValueError("本机需要安装 XeLaTeX 与 xdvipdfmx。")
 
 
-# Linux Landlock v3 restricts filesystem access, including truncation. A
-# seccomp allowlist prohibits networking, process creation, ptrace and IPC.
-# No unconfined fallback, including when the process runs under another sandbox.
-def restrict(binary, src, out):
-    if os.uname().machine != "x86_64":
-        raise OSError("unsupported platform")
-    libc = C.CDLL(None, use_errno=True)
-    sc = C.CDLL("libseccomp.so.2")
-    if libc.prctl(1, 9, 0, 0, 0):  # PR_SET_PDEATHSIG, stop if Zotero cancels the worker
-        raise OSError("cannot configure parent exit")
-    if libc.syscall(444, 0, 0, 1) < 3 or libc.prctl(38, 1, 0, 0, 0):
-        raise OSError("Landlock unavailable")
-    fields = C.c_uint64((1 << 15) - 1)
-    fd = libc.syscall(444, C.byref(fields), 8, 0)
-    if fd < 0:
-        raise OSError("Landlock rules unavailable")
-
-    def allow(name, bits):
-        p = Path(name)
-        if not p.exists():
-            return
-        descriptor = os.open(p, os.O_PATH | os.O_CLOEXEC)
-        try:
-            rule = (C.c_uint64 * 2)(bits, descriptor)
-            if libc.syscall(445, fd, 1, C.byref(rule), 0):
-                raise OSError("Landlock rule failed")
-        finally:
-            os.close(descriptor)
-
-    # EXECUTE=1, WRITE_FILE=2, READ_FILE=4, READ_DIR=8,
-    # REMOVE_FILE=32, MAKE_REG=256, TRUNCATE=16384.
-    for name in (
-        src,
-        "/usr/lib",
-        "/usr/lib64",
-        "/usr/share/texlive",
-        "/usr/share/texmf",
-        "/var/lib/texmf",
-        "/etc/texmf",
-        "/etc/fonts",
-        "/usr/share/fonts",
-        "/var/cache/fontconfig",
-        "/usr/share/fontconfig",
-        "/usr/share/locale",
-    ):
-        allow(name, 12)
-    if str(binary).startswith("/usr/local/texlive/"):
-        allow(binary.parents[2], 12)
-    allow(binary, 5)
-    allow("/lib64/ld-linux-x86-64.so.2", 5)
-    allow("/etc/ld.so.cache", 4)
-    allow("/dev/null", 6)
-    allow("/dev/urandom", 4)
-    allow(out, 12 | 2 | 32 | 256 | 16384)
-    if libc.syscall(446, fd, 0):
-        raise OSError("Landlock enforcement failed")
-    os.close(fd)
-    resource.setrlimit(resource.RLIMIT_AS, (1200 * MiB,) * 2)
-    resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (64 * MiB,) * 2)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    sc.seccomp_init.restype = C.c_void_p
-    ctx = C.c_void_p(sc.seccomp_init(0x50001))  # EPERM
-    if not ctx:
-        raise OSError("seccomp unavailable")
-    calls = """execve read write readv writev pread64 pwrite64 open openat close dup dup2 dup3
-        access faccessat faccessat2 newfstatat stat fstat lstat statx statfs fstatfs
-        getdents64 readlink readlinkat getcwd lseek fcntl ioctl unlink unlinkat
-        mmap mprotect munmap madvise mremap brk arch_prctl set_tid_address set_robust_list
-        rseq futex sched_getaffinity rt_sigaction rt_sigprocmask rt_sigreturn sigaltstack
-        getpid getppid getuid getgid geteuid getegid gettid getgroups uname getrandom
-        prlimit64 getrlimit getrusage time gettimeofday times clock_gettime clock_getres
-        exit exit_group""".split()
-    for call in calls:
-        n = sc.seccomp_syscall_resolve_name(call.encode())
-        if n >= 0 and sc.seccomp_rule_add(ctx, 0x7FFF0000, n, 0):
-            raise OSError("seccomp rule failed")
-    if sc.seccomp_load(ctx):
-        raise OSError("seccomp enforcement failed")
-
-
 _CTRL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]")
 _WARN = re.compile(r"^(?:LaTeX|Package\s+\S+|Class\s+\S+)\s+Warning")
 _MISS = re.compile(r"File\s+[`'\"]([^`'\"]+)[`'\"]\s+not found")
@@ -896,7 +854,7 @@ def layout_issues(log, origins):
     return [{"id": k, "message": text} for k, text in list(issues.items())[:5]]
 
 
-def run_tex(binary, args, src, out, cwd):
+def run_tex(binary, args, src, out, cwd, task=None):
     env = dict(
         PATH="/usr/bin:/bin",
         HOME="/nonexistent",
@@ -913,14 +871,20 @@ def run_tex(binary, args, src, out, cwd):
         MKTEXTFM="0",
         MKTEXMF="0",
     )
-    with tempfile.TemporaryFile(dir=out) as log:
+    if task:
+        stdout, stderr = task.start(binary.name, args)
+        streams = stdout.open("x+b"), stderr.open("x+b")
+    else:
+        streams = tempfile.TemporaryFile(dir=out), tempfile.TemporaryFile(dir=out)
+    done = None
+    with streams[0] as log, streams[1] as errors:
         try:
             with subprocess.Popen(
                 [binary, *args],
                 env=env,
                 cwd=cwd,
                 stdout=log,
-                stderr=subprocess.STDOUT,
+                stderr=errors,
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
                 preexec_fn=lambda: restrict(binary, src, out),
@@ -931,6 +895,8 @@ def run_tex(binary, args, src, out, cwd):
                             done.wait(timeout=0.2)
                             break
                         except subprocess.TimeoutExpired:
+                            if task:
+                                task.monitor.poll()
                             size = 0
                             with os.scandir(out) as files:
                                 for i, entry in enumerate(files):
@@ -944,14 +910,19 @@ def run_tex(binary, args, src, out, cwd):
                         done.kill()
         except subprocess.SubprocessError:
             raise ValueError("无法建立 Landlock 与 seccomp 隔离，已停止编译。")
-        log.seek(max(0, log.tell() - 65536))
-        text = log.read().decode("utf8", "replace")
+        finally:
+            if task:
+                task.finish(done.returncode if done else None,
+                            out / "scholar.log" if binary.name == "xelatex" else None)
+        for stream in streams:
+            stream.seek(max(0, stream.tell() - 65536))
+        text = (log.read() + b"\n" + errors.read()).decode("utf8", "replace")
         if done.returncode:
             raise LayoutError(text)
         return text
 
 
-def compile_pdf(main, src, out, dest, origins, targets):
+def compile_pdf(main, src, out, dest, origins, targets, task=None):
     directory = tex_bin()
     # arXiv submissions often carry an already formatted bibliography.
     # Keep it available despite the private compiler job name.
@@ -975,6 +946,7 @@ def compile_pdf(main, src, out, dest, origins, targets):
             src,
             out,
             main.parent,
+            task,
         )
         log_file = out / "scholar.log"
         if log_file.exists() and log_file.stat().st_size < 8 * MiB:
@@ -988,6 +960,7 @@ def compile_pdf(main, src, out, dest, origins, targets):
         src,
         out,
         main.parent,
+        task,
     )
     pdf = (out / "result.pdf").read_bytes()
     if not pdf.startswith(b"%PDF-") or b"%%EOF" not in pdf[-1024:]:
@@ -1020,12 +993,19 @@ def compile_pdf(main, src, out, dest, origins, targets):
 
 def references(aux):
     # A page number can legitimately move. Only compare key -> printed number.
-    return {
+    numbers = {
         kind + ":" + key: value
         for kind, key, value in re.findall(
             r"(?m)^\\(newlabel|bibcite)\{([^{}]+)\}\{\{?([^{}\n]*)", aux
         )
     }
+
+    # biblatex writes ordered reference keys per section instead of \bibcite.
+    order = Counter()
+    for section, key in re.findall(r"(?m)^\\abx@aux@defaultrefcontext\{([^{}]+)\}\{([^{}]+)\}", aux):
+        order[section] += 1
+        numbers[f"biblatex:{section}:{key}"] = str(order[section])
+    return numbers
 
 
 def issue(kind, message, **data):
@@ -1153,6 +1133,12 @@ def check_prose(segments, translations, units=()):
 
 
 def problems(log, origins, targets):
+    for amount, line in re.findall(
+        r"Float too large for page by (\d+(?:\.\d+)?)pt on input line (\d+)", log
+    ):
+        yield issue("vertical_overflow",
+                    f"第 {line} 行浮动图表超过页面高度 {float(amount):.1f} pt。",
+                    overflowPt=float(amount), severity="warning")
     vertical = [
         float(v)
         for v in re.findall(r"Overfull \\vbox \((\d+(?:\.\d+)?)pt too high\)", log)
@@ -1212,7 +1198,14 @@ def is_blocking(report):
     return any(i.get("severity") == "error" for i in report["issues"])
 
 
-def compiled_report(root, main, paths, segments, translations, workspace, mode, selected_main=None):
+def baseline_stem(selected_main):
+    # Alternate entry points share the archive but not their pagination or numbering.
+    if selected_main:
+        return "baseline-" + hashlib.sha256(selected_main.encode()).hexdigest()[:16]
+    return "baseline"
+
+
+def compiled_report(root, main, paths, segments, translations, workspace, mode, selected_main=None, task=None):
     fallbacks = []
     origins = rebuild(main, segments, translations, fallbacks)
     notices = [
@@ -1231,7 +1224,7 @@ def compiled_report(root, main, paths, segments, translations, workspace, mode, 
     out.mkdir()
     candidate = root.parent / "checked.pdf"
     try:
-        report = compile_pdf(main, root, out, candidate, origins, targets)
+        report = compile_pdf(main, root, out, candidate, origins, targets, task)
     except LayoutError as exc:
         return {
             "error": str(exc),
@@ -1245,18 +1238,23 @@ def compiled_report(root, main, paths, segments, translations, workspace, mode, 
     report["layoutTargets"] = targets
     report["labels"] = sum(k.startswith("newlabel:") for k in numbers)
     report["citations"] = len(numbers) - report["labels"]
-    # Alternate entry points share the archive but not their pagination or numbering.
-    stem = "baseline"
-    if selected_main:
-        stem += "-" + hashlib.sha256(selected_main.encode()).hexdigest()[:16]
-    saved = workspace / (stem + ".json")
-    reference = workspace / (stem + ".pdf")
-    shasum = hashlib.sha256((workspace / "source.tar").read_bytes()).hexdigest()
+    stem = baseline_stem(selected_main)
+    cache = task.base if task else workspace
+    saved = cache / (stem + ".json")
+    reference = cache / (stem + ".pdf")
+    shasum = task.state["sha"] if task else hashlib.sha256((workspace / "source.tar").read_bytes()).hexdigest()
     if mode == "baseline":
         if candidate.exists():
             candidate.replace(reference)
-        saved.write_text(json.dumps({"sha": shasum, "numbers": numbers}))
-        return {k: v for k, v in report.items() if k != "layoutTargets"}
+        report.pop("layoutTargets")
+        metadata = {"sha": shasum, "numbers": numbers}
+        if task:
+            metadata.update(task.metadata, report=report, size=reference.stat().st_size,
+                            pdfHash=hashlib.sha256(reference.read_bytes()).hexdigest())
+        temp = saved.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(metadata))
+        temp.replace(saved)
+        return report
     if saved.exists():
         baseline = json.loads(saved.read_text())
         if shasum != baseline["sha"]:
@@ -1323,11 +1321,28 @@ def compiled_report(root, main, paths, segments, translations, workspace, mode, 
     return report
 
 
-def work(mode, workspace, selected_main=None):
-    with tempfile.TemporaryDirectory(dir=workspace) as tmp:
+def work(mode, workspace, selected_main=None, job=None, request=None):
+    selected_main = selected_main or None
+    paper = mode == "paper"
+    action = json.loads(request or "{}") if mode in ("workspace", "paper") else {}
+    if action.get("action") == "fork":
+        if paper:
+            raise ValueError("论文工作区不支持分叉。")
+        return TaskWorkspace.fork(workspace, job, action.get("from"), baseline_stem(action.get("main") or selected_main))
+    context = TaskWorkspace(workspace, job or ("paper" if paper else job), mode) if (job or paper) else nullcontext()
+    with context as task, tempfile.TemporaryDirectory(dir=workspace) as tmp:
         root = Path(tmp) / "src"
         root.mkdir()
-        unpack(workspace / "source.tar", root)
+        if task:
+            task.materialize(root, unpack, True if paper else mode == "workspace", action)
+            if paper:
+                return task.handle(action)
+            if mode == "workspace":
+                if action.get("action") != "check":
+                    return task.handle(action)
+                mode = "baseline"
+        else:
+            unpack(workspace / "source.tar", root)
         paths = []
         if mode not in ("prepare", "saved", "baseline", "compile", "trial"):
             raise ValueError("不支持的操作。")
@@ -1335,10 +1350,25 @@ def work(mode, workspace, selected_main=None):
         if mode in ("saved", "compile", "trial"):
             translations = json.loads((workspace / "zh.json").read_text(encoding="utf8"))
         blocks = translations is None or any(str(k).startswith("b-") for k in translations)
+        selection = {}
         try:
-            main, segments = project(root, paths, blocks, selected_main=selected_main)
+            main, segments = project(root, paths, blocks, selected_main=selected_main, selection=selection)
+            selected_main = selection.get("main", selected_main)
         except MainChoice as choice:
             return {"mainChoices": choice.args[0]}
+        except (ValueError, OSError) as exc:
+            if not task:
+                raise
+            return {**selection, "ok": False, "error": str(exc), "issues": [issue("source", str(exc))],
+                    "compiler": task.compiler(selection.get("main", selected_main), root.parent / "build")}
+        if task:
+            stem = baseline_stem(selected_main)
+            segments = task.bind(stem, segments)
+            if mode == "baseline" and not action:
+                cached = task.cached_report()
+                if cached:
+                    return dict(cached, **{**selection, "main": str(main.relative_to(root))},
+                                compiler=task.compiler(str(main.relative_to(root)), root.parent / "build"))
         # Pre-0.15.3 editions also contain table cells. Only re-open that
         # exact layout for old saved maps, never for a fresh API request.
         if blocks and translations is not None and set(translations) != {r[3] for r in segments}:
@@ -1348,16 +1378,44 @@ def work(mode, workspace, selected_main=None):
                 paths, segments = legacy_paths, legacy
         if mode in ("prepare", "saved"):
             return {
-                "main": str(main.relative_to(root)),
+                **selection, "main": str(main.relative_to(root)),
                 "segments": [
                     {"id": key, "text": text} for _, _, _, key, text in segments
                 ],
             }
         if mode == "baseline":
             translations = {key: raw for _, _, _, key, raw in segments}
-        return compiled_report(
-            root, main, paths, segments, translations, workspace, mode, selected_main
-        )
+        try:
+            result = compiled_report(
+                root, main, paths, segments, translations, workspace, mode, selected_main, task
+            )
+        except (ValueError, OSError) as exc:
+            if not task:
+                raise
+            result = {"error": str(exc)}
+        if task:
+            if mode == "baseline":
+                result.pop("layoutTargets", None)
+            result["main"] = str(main.relative_to(root))
+            pdf = None
+            if mode == "baseline" and result.get("ok"):
+                pdf = task.reference
+            elif result.get("pdfReady"):
+                pdf = workspace / "candidate.pdf"
+            compiler = task.compiler(result["main"], root.parent / "build", pdf)
+            result["compiler"] = compiler
+            if result.get("error"):
+                result["ok"] = False
+                if compiler.get("exitCode"):
+                    tail = (compiler["stderr"].strip() or compiler["stdout"].strip())[-1100:]
+                    result["error"] = f"{compiler['program']} · 退出码 {compiler['exitCode']}\n{tail}"
+                if not result.get("issues"):
+                    result["issues"] = [issue("compile", result["error"])]
+            elif action.get("action") == "check" and result.get("ok"):
+                task.promote()
+            result["draft"] = bool(task.state.get("draft"))
+        result.update(selection)
+        return result
 
 
 if __name__ == "__main__":

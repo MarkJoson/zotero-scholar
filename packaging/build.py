@@ -14,7 +14,7 @@ FILES = ["manifest.json", "logo.svg", "bootstrap.js", *[
 def latex_source():
     worker = (PLUGIN / "latex.py").read_text()
     helpers = []
-    for name in ("layout", "pdfqa"):
+    for name in ("layout", "pdfqa", "isolation", "workspace"):
         source = (PLUGIN / (name + ".py")).read_text()
         helpers.append(source.split('if __name__ == "__main__":')[0])
     return "\n".join(helpers + [worker])
