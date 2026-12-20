@@ -6,12 +6,12 @@
   try{
     await Zotero.uiReadyPromise;
     const win=Zotero.getMainWindow();
-    const {cases,model,token}=JSON.parse(await IOUtils.readUTF8(PathUtils.join(dir,"live.json")));
+    const {cases,model,token,only}=JSON.parse(await IOUtils.readUTF8(PathUtils.join(dir,"live.json")));
     const url="http://127.0.0.1:1234/v1";
     const config={managed:{id:"test",url,model,apiKey:token,options:{timeout:180}},
       fullURL:url,fullModel:model,fullKey:token,translationConcurrency:1};
     const rows=(items,prefix)=>items.map((text,i)=>({text,id:prefix+(i+1),pageIndex:i,precise:true}));
-    const item={key:"SOURCE01",rows:rows(cases.map(r=>r.source),"a")};
+    const item={key:"SOURCE01",libraryID:1,parentID:1,attachmentModificationTime:1,rows:rows(cases.map(r=>r.source),"a")};
     const target={key:"TARGET01",rows:rows(cases.flatMap(r=>r.target),"b"),getAnnotations:()=>[]};
     const cards=cases.map((r,i)=>({number:i+1,options:{},source:{
       key:"MARK000"+(i+1),annotationType:"highlight",annotationText:r.mark,
@@ -21,20 +21,53 @@
     S.migrationMarks.plan=(_,target,proposals)=>proposals.map(row=>({...row,options:{text:row.text}}));
     const job=()=>({win,config,thread:{messages:[]},ctx:{item,title:"Model evaluation"},opts:{scope:"all"},
       signal:new win.AbortController().signal,message:{study:{}},trackRemote(){},update(){}});
+    const trace=task=>task.message.study.activity.at(-1).timeline.filter(e=>e.type==="tool").map(e=>e.tool);
     async function evaluate(name,fn){
+      if(only && only!==name)return;
       const entry={name};
       try{Object.assign(entry,await fn());}
       catch(error){entry.error=error.message;}
       results.push(entry);
       await write("checks",JSON.stringify(results));
     }
+    if(["source","toolchain"].includes(only))await evaluate(only,async()=>{
+      const task=job();
+      task.id="SyntheticSource001";
+      task.opts={mode:"tex",arxiv:"0000.00000v1",main:"main.tex"};
+      task.ctx.parent={libraryID:1,key:"TEST0001"};
+      task.refresh=()=>{};
+      const wd=S.translationDirectory(task.ctx.parent,task.opts.arxiv);
+      await IOUtils.makeDirectory(wd,{createAncestors:true});
+      const tex=String.raw`\documentclass{article}
+\begin{document}
+\UnexpectedIndent This is an invented example of an article with a broken command.
+\end{document}`;
+      const archive=PathUtils.join(wd,"source.tar");
+      if(only==="toolchain")await IOUtils.copy(PathUtils.join(dir,"broken.tar"),archive);
+      else await IOUtils.writeUTF8(archive,tex);
+      const digest=await IOUtils.computeHexDigest(archive,"sha256");
+      let failure;
+      try{await S.studyEngine(task,wd,"baseline");}catch(e){failure=e;}
+      if(!failure?.report?.compiler)throw Error("Expected a compiler diagnostic");
+      const report=await S.projects.recover(task,failure);
+      const verified=await S.studyEngine(task,wd,"baseline");
+      const source=await S.studyEngine(task,wd,"workspace",{action:"read",path:"main.tex"});
+      const tools=trace(task);
+      const intact=only==="toolchain"?source.text.includes("\\mathbbm{1}") && source.text.includes("\\cite{demo}") &&
+        !report.unresolved && !report.missingGlyphs && report.citations===1:
+        source.text.includes("This is an invented example of an article with a broken command.");
+      const built=task.message.study.activity.flatMap(t=>t.timeline.filter(e=>e.args?.action==="build").map(e=>e.result?.artifact || e.status));
+      return {tools,built,verified:report.ok,cached:verified.cached,citations:report.citations,unresolved:report.unresolved,
+        pass:!!report.ok && !!verified.cached && tools.includes("project") &&
+          intact && await IOUtils.computeHexDigest(archive,"sha256")===digest};
+    });
     await evaluate("migration",async()=>{
       const task={...job(),cards,target};
       await S.agentTurn(task,{agent:"migration",workspace:S.migrationWorkspace,tools:S.migrationTools,
         prompt:S.migrationPrompt,request:{A:"Version A",B:"Version B",request:"请将 A 全部高亮迁到 B。核对对应实验和结论。没有对应项请跳过。"}});
       const decisions=cards.map((c,i)=>({action:c.decision,target:c.p?.id,reason:c.rationale,
         correct:cases[i].correct===-1?c.decision==="skip":c.checked && c.p?.text===cases[i].target[cases[i].correct]}));
-      return {decisions,tools:task.message.study.activity.at(-1).trace,pass:decisions.every(d=>d.correct)};
+      return {decisions,tools:trace(task),pass:decisions.every(d=>d.correct)};
     });
     await evaluate("margin",async()=>{
       const task=job();
@@ -46,9 +79,11 @@
           guide=task.thread.messages.at(-1);
         }
       };
-      await S.agents.invoke("margin","plan",{job:task},item.rows);
+      task.refresh=()=>{};
+      task.validators=[];
+      await S.agents.task("margin").run({job:task,api:S.studyAPI});
       const notes=task.cards?.map(c=>c.options.comment) || [];
-      return {notes,guide:guide?.guide.state,tools:task.message.study.activity.at(-1).trace,pass:notes.length===3 && guide?.guide.state==="tool" && notes.every(t=>t.startsWith("要点"))};
+      return {notes,guide:guide?.guide.state,tools:trace(task),pass:notes.length===3 && guide?.guide.state==="tool" && notes.every(t=>t.startsWith("要点"))};
     });
     await evaluate("translate",async()=>{
       const task=job();
@@ -79,7 +114,7 @@ Adding the auxiliary loss did not improve F1 on the low-resource split. Training
       return {tools,after,pdf:report.pdfReady,error:task.repairError,
         pass:!!report.pdfReady && !task.repairError && ["translation_draft","repair_apply","repair_decide"].every(t=>tools.includes(t)) && /未|没有|不/.test(after)};
     });
-    if(results.some(r=>!r.pass))status="Review live results";
+    if(results.length!==(only?1:4) || results.some(r=>!r.pass))status="Review live results";
   }catch(e){status=String(e)+"\n"+e.stack;}
   await write("result",status);
 })();

@@ -231,10 +231,11 @@ class Model(BaseHTTPRequestHandler):
         if body.get("model") in ("agent","agent2") or (body["model"]=="demo" and "在阅读页导入并翻译" in user):
             name=body["model"]
             tools = sorted(t["function"]["name"] for t in body.get("tools", []))
+            source="Scholar · 原稿修复" in str(user)
             repair="Scholar · 修复排版" in str(user)
             migration="Scholar · 迁移 Agent。" in str(user)
             margin="Scholar · 旁注 Agent。" in str(user)
-            assert tools == (["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_catalog","scholar_grep","scholar_ls","scholar_margin_start","scholar_migration_preview","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_task_continue","scholar_task_control","scholar_task_read","scholar_translation_draft","scholar_translation_read","scholar_translation_start"]), tools
+            assert tools == (["scholar_bash","scholar_project"] if source else ["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_bash","scholar_project","scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_bash","scholar_catalog","scholar_grep","scholar_host_command","scholar_ls","scholar_margin_start","scholar_migration_preview","scholar_project","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_task_continue","scholar_task_control","scholar_task_read","scholar_translation_draft","scholar_translation_read","scholar_translation_start"]), tools
             messages=body["messages"]
             last=max(i for i,m in enumerate(messages) if m["role"]=="user")
             incoming=str(messages[last]["content"])
@@ -242,11 +243,36 @@ class Model(BaseHTTPRequestHandler):
             def call(tool,args):
                 delta={"role":"assistant","tool_calls":[{"id":"call_"+str(last)+"_"+str(len(results)),
                         "type":"function","index":0,"function":{"name":"scholar_"+tool,"arguments":json.dumps(args)}}]}
+                if source and len(results)==2:
+                    delta["content"]="日志确认了未定义命令，我会在副本中修复。"
                 for d,finish in [(delta,None),({},"tool_calls")]:
                     chunk={"id":"chatcmpl-tools","object":"chat.completion.chunk","created":1,"model":name,
                            "choices":[{"index":0,"delta":d,"finish_reason":finish}]}
                     self.wfile.write(("data: "+json.dumps(chunk)+"\n\n").encode())
                 self.wfile.write(b"data: [DONE]\n\n")
+            if source:
+                assert "diagnostic" in incoming and "xelatex" in incoming
+                if not results:
+                    return call("project",{"action":"list","path":"logs"})
+                logs=json.loads(results[0])
+                if len(results)==1:
+                    path=next(r["path"] for r in logs["rows"] if r["path"].endswith(".stdout"))
+                    return call("project",{"action":"read","path":path})
+                assert "UnexpectedIndent" in results[1], results[1]
+                if len(results)==2:
+                    return call("bash",{"command":"printf 'live-%s' check; sleep 1; sed -i 's/UnexpectedIndent/noindent/' main.tex"})
+                edit=json.loads(results[2])
+                assert edit["exitCode"]==0 and edit["changes"][0]["path"]=="src/main.tex", edit
+                if len(results)==3:
+                    return call("project",{"action":"status"})
+                assert "edit" in json.loads(results[3])["capabilities"]
+                if len(results)==4:
+                    return call("project",{"action":"edit","path":"main.tex","oldText":"Test MIME Title","newText":"Shared MIME-info Database"})
+                assert json.loads(results[4])["changes"][0]["path"]=="src/main.tex"
+                if len(results)==5:
+                    return call("project",{"action":"check"})
+                assert json.loads(results[-1])["ok"], results[-1]
+                return send_rows("原稿复编成功，已核对。")
             if repair:
                 if paper and "核对双栏" in incoming:
                     if not results:
@@ -380,10 +406,33 @@ class Model(BaseHTTPRequestHandler):
                 name="收到工具引导"
             elif "委托迁移预览 " in incoming:
                 a,b=re.search(r"委托迁移预览 (\w{8}) (\w{8})",incoming).groups()
-                if not results:
-                    return call("migration_preview",{"source":a,"target":b})
-                assert "migration" in results[0] and "background" in results[0]
-                name="已交给迁移 Agent"
+                follow="自动核对回执" in incoming
+                saved=globals().get("_migrationFollow") or {}
+                job=saved.get("job")
+                continuation=bool(job and job in incoming)
+                if continuation:
+                    assert "委托迁移预览" in incoming and a and b,"continuation carries original goal"
+                    lowered=incoming.lower()
+                    assert "status" in lowered and "summary" in lowered and "title" in lowered,incoming[:500]
+                    if not results:
+                        return call("task_read",{"job":job})
+                    task=json.loads(results[-1])
+                    assert str(task.get("job"))==str(job),task
+                    status=str(task.get("status") or task.get("state") or "")
+                    assert status and status.lower() not in ("running","pending","queued") and "fail" not in status.lower(),task
+                    name="后台迁移已完成，回执核对无误。"
+                elif not results:
+                    return call("migration_preview",{"source":a,"target":b,"followUp":follow})
+                else:
+                    assert "migration" in results[0] and "background" in results[0]
+                    if follow:
+                        receipt=json.loads(results[-1])
+                        job=receipt.get("job") or receipt.get("id")
+                        assert job,receipt
+                        globals()["_migrationFollow"]={"job":str(job),"goal":incoming}
+                        name="已交给迁移 Agent，完成后自动核对回执。"
+                    else:
+                        name="已交给迁移 Agent"
             elif "委托全文翻译当前 PDF" in incoming:
                 if not results:
                     return call("translation_start",{"source":"pdf"})
@@ -480,7 +529,25 @@ with tarfile.open(work/"multi-root.tar","w") as package:
         package.addfile(member, io.BytesIO(body))
 if live:
     cases=json.loads((root/"tests/migration-cases.json").read_text())
-    (work/"live.json").write_text(json.dumps(dict(cases=cases,model=live.model,token=live.token)))
+    only=os.environ.get("SCHOLAR_LIVE_CASE","")
+    if only not in ("","migration","margin","translate","repair","source","toolchain"):
+        raise ValueError("Invalid SCHOLAR_LIVE_CASE")
+    if only=="toolchain":
+        with tarfile.open(work/"broken.tar","w") as package:
+            for name,body in [
+                ("main.tex", rb"""\documentclass{article}
+\usepackage{bbm}
+\usepackage[backend=biber]{biblatex}
+\addbibresource{refs.bib}
+\begin{document}
+Synthetic test of the indicator $\mathbbm{1}$ and one citation \cite{demo}.
+\printbibliography
+\end{document}"""),
+                ("refs.bib", b"@book{demo, title={Synthetic Book}, author={Example, Alice}, year={2024}}")]:
+                entry=tarfile.TarInfo(name)
+                entry.size=len(body)
+                package.addfile(entry,io.BytesIO(body))
+    (work/"live.json").write_text(json.dumps(dict(cases=cases,model=live.model,token=live.token,only=only)))
 if paper:
     shutil.copyfile(Path(paper)/"source.tar",work/"source.tar")
 recovery=os.environ.get("SCHOLAR_TEST_RECOVER_2401")
@@ -565,7 +632,7 @@ with (work/"log").open("w") as log:
         for _ in range(3000 if live else 1800 if paper or recovery else 600):
             if (work/"result").exists() or p.poll() is not None:
                 break
-            for shot in ("threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
+            for shot in ("sourcefixed","threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
                 if not (work/("capture-"+shot)).exists() or (work/(shot+".png")).exists() or not shutil.which("import"):
                     continue
                 subprocess.run(["import","-window","root",str(work/(shot+".png"))],

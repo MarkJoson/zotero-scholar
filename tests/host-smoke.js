@@ -20,8 +20,12 @@
     await Zotero.uiReadyPromise;
     await wait(1800);
     const win = Zotero.getMainWindow(), doc = win.document;
+    const libraryTab=win.Zotero_Tabs.selectedID;
     assert(Zotero.DataDirectory.dir === PathUtils.join(dir,"data"), "isolated library");
     assert(doc.getElementById("scholar-import"),"library toolbar");
+    assert(typeof S.version==="string" && S.version.length>0,"runtime version "+S.version);
+    const summaryColumns=()=>Zotero.ItemTreeManager.getCustomColumns("main").filter(c=>c.pluginID===S.id);
+    assert(summaryColumns().length===1,"single native Scholar column");
     win.resizeTo(1360,860);
     S.alert = (_,text) => { log.push("alert " + text); };
     const replayPaper=await IOUtils.exists(PathUtils.join(dir,"source.tar"));
@@ -55,6 +59,35 @@
       assert(await IOUtils.readUTF8(files[0])===await IOUtils.readUTF8(third),"cached file across parents "+kind);
     }
     assert(requests===2,"one PDF and one source download for three parents");
+    {
+      const configKey="extensions.zotero.scholar.config";
+      const saved=Services.prefs.getStringPref(configKey,"{}");
+      const ctl=new win.AbortController();
+      const host=()=>S.agents.delegate("host_command",{ctx:{win},signal:ctl.signal},
+        {command:"printf 'fixture only'",directory:dir,reason:"测试本机命令"});
+      assert(!S.agents.hasTool("host_command","repair") && !S.agents.hasTool("host_command","source"),"no unattended host access");
+      Services.prefs.setStringPref(configKey,JSON.stringify({localOnly:true}));
+      const cached=await S.arxiv.file(fileJob("CACHE004"),"2401.16889v3","src");
+      assert(await IOUtils.exists(cached),"local-only arXiv cache read");
+      let blocked=false;
+      try{await S.arxiv.file(fileJob("CACHE004"),"2401.16889v4","src");}catch(e){blocked=e.message.includes("仅本机");}
+      assert(blocked && requests===2,"local-only uncached arXiv request never sent");
+      assert(await host().then(()=>false,e=>e.message.includes("仅本机")),"local-only blocks host commands");
+      Services.prefs.setStringPref(configKey,saved);
+      const pending=host().catch(e=>e);
+      const dialog=()=>doc.querySelector(".scholar-host-approval");
+      assert(dialog()?.open && dialog().textContent.includes(dir) && dialog().textContent.includes("printf"),"command and working directory visible before permission");
+      dialog().querySelector("button").click();
+      assert((await pending).message?.includes("未授权") && !dialog(),"one-shot rejection");
+      const run=host();
+      dialog().querySelector("button:last-child").click();
+      const reply=await run;
+      assert(reply.exitCode===0 && reply.stdout==="fixture only","approved Linux host command");
+      const again=host().catch(e=>e);
+      assert(dialog()?.open,"approval never remembered");
+      ctl.abort();
+      assert((await again).code==="ABORTED" && !dialog(),"stop dismisses prompt");
+    }
     const data = S.parseAtom(atom,"1706.03762");
     const pane=win.ZoteroPane;
     const topic=new Zotero.Collection();
@@ -123,7 +156,7 @@
     }
     assert(lib.root.clientWidth>200 && lib.root.clientHeight>300,"library visible");
     lib.root.querySelector(".zs-attach").click();
-    assert(publicView.state().session.draft.includes("MIME"),"attach selected");
+    assert(publicView.state().session.papers?.[0].title.includes("MIME") && publicView.state().session.draft==="保留输入","attach selected without modifying input");
     const libInput=lib.root.querySelector("textarea");
     const preserved=libInput.value;
     await publicView.act("send","/搜索 attention transformer");
@@ -247,6 +280,12 @@
     await check(()=>pub.messages.at(-1)?.choice?.status==="done","count shortcut");
     assert(pub.draft==="保留草稿" && pub.messages.at(-1).text.includes("共有 "+expected+" 条文献。"),"count keeps draft");
     await win.ZoteroPane.selectItem(parent.id);
+    await publicView.act("attach");
+    await publicView.act("attach");
+    assert(pub.papers.length===1 && pub.papers[0].key===parent.key && pub.draft==="保留草稿" &&
+      lib.root.querySelector(".zs-pinned-badge")?.textContent==="仅题录","pin metadata without overwriting draft");
+    lib.root.querySelector(".zs-pinned-remove").click();
+    assert(!pub.papers.length && pub.draft==="保留草稿","remove pinned paper");
     await publicView.act("send","/标记 待读");
     assert(!parent.hasTag("待读"),"no write before review");
     await shot("results");
@@ -267,6 +306,12 @@
     await shot("folderdone");
     const counted=await S.runCatalog(lib,S.catalogCommand("/统计 当前分类"),[],null,false,group);
     assert(counted.text.includes("「Documents」共有 1 条文献。"),"collection count");
+    const undoFolder=()=>[...lib.root.querySelectorAll(".zs-undo-catalog")].filter(b=>!b.hidden).at(-1);
+    undoFolder().click();
+    assert(parent.inCollection(group.id) && lib.root.querySelector(".zs-choice-card").textContent.includes("撤销"),"undo preview");
+    lib.root.querySelector(".zs-choice-card .zs-work-primary").click();
+    await check(()=>!parent.inCollection(group.id) && !pub.messages.at(-1).choice.undo?.rows?.length,"undo only selected folder addition");
+    assert(parent.hasTag("待读"),"folder undo preserves prior tags");
     lib.root.querySelector(".zs-collapse").click();
     assert(!lib.root.isConnected && lib.deck.style.display!=="none","native pane restored");
     const reopened=S.openLibrary(win);
@@ -313,6 +358,26 @@
     await shot("popup");
     popup().firstChild.click();
     pdfView._onSetSelectionPopup(null);
+    async function measurePopup(){
+      const samples=[];
+      const until=async condition=>{
+        const start=win.performance.now();
+        while(!condition()){
+          if(win.performance.now()-start>1500)throw Error("selection popup timeout");
+          await wait(4);
+        }
+      };
+      for(let i=0;i<50;i++){
+        await until(()=>!popup());
+        const start=win.performance.now();
+        pdfView._onSetSelectionPopup(popupArgs);
+        await until(()=>popup()?.firstChild?.getBoundingClientRect().width>0);
+        samples.push(win.performance.now()-start);
+        pdfView._onSetSelectionPopup(null);
+      }
+      const p95=samples.sort((a,b)=>a-b)[47];
+      assert(p95<=200,"50 warm selection popups p95 "+p95.toFixed(1)+" ms");
+    }
     assert(ctx.view.state().selection?.text.startsWith("The MIME"),"selection");
     assert(ctx.root.querySelector(".zs-selection").clientHeight>0,"quote visible");
     await shot("selection");
@@ -360,6 +425,12 @@
     assert(!field("kind") && !available("oc-endpoint","oc"),"no service mode");
     const tab=id=>config.querySelector('[data-tab="'+id+'"]');
     const save=()=>config.querySelector(".scholar-submit").click();
+    tab("privacy").click();
+    assert(field("local-only").clientHeight && !field("local-only").checked &&
+      field("max-translation-requests").value==="0","privacy tab and unlimited defaults");
+    change("max-translation-requests","500");
+    change("max-translation-chars","5000000");
+    tab("models").click();
     assert(!field("oc-endpoint").getBoundingClientRect().width,"OpenCode on separate tab");
     change("name","");
     change("endpoint","chat");
@@ -438,6 +509,7 @@
     assert(S.config().model==="demo" && S.config().translateModel==="translate" && S.config().translateURL===S.config().baseURL,"settings saved");
     assert(S.config().fullModel==="full" && S.config().fullKey==="synthetic-test","independent full translation route");
     assert(S.config().translationConcurrency===16,"default translation concurrency");
+    assert(S.config().maxTranslationRequests===500 && S.config().maxTranslationChars===5000000,"translation limits persisted");
     const v = ctx.view;
     const input = ctx.root.querySelector("textarea");
     input.value="用一个例子解释 MIME 数据库的作用。";
@@ -533,6 +605,13 @@
       const previews=[];
       const tools=S.researchTurn(ctx,null,[],null,()=>{},data=>previews.push(data.change));
       const invoke=(name,args)=>tools.invoke(name,args,new win.AbortController().signal);
+      const paperWrite=await invoke("bash",{paperKey:parent.key,command:"printf hello > check.txt"});
+      assert(paperWrite.exitCode===0 && paperWrite.changes?.length===1,
+        "paper workspace first write without TeX "+(paperWrite.error || paperWrite.stderr || ""));
+      const env=await invoke("project",{paperKey:parent.key,action:"environment"});
+      assert(env.ok && env.tools.xelatex.path && env.tools.biber.version && !env.network,"workspace executable environment "+env.sandbox);
+      const paperRead=await invoke("project",{paperKey:parent.key,action:"read",path:"check.txt"});
+      assert(paperRead.text==="hello","paper workspace retained across commands");
       const path="papers/"+parent.key+"/"+target.key+".note.md";
       const replace={action:"replace",path,before:"已有的研究假设",text:"新假设 <b>按文本处理</b>"};
       const decide=(card,action)=>S.decideChange(ctx,card,action,()=>{});
@@ -619,8 +698,19 @@
       ctx.selection=null;
       await perform("margin","page");
       assert(job.cards.length>=2 && item.getAnnotations().length===1,"margin preview only");
-      const firstMargin=job.cards[0],marginSession=job.remoteId;
-      firstMargin.checked=false;
+      const previousMargin=job,marginSession=job.remoteId;
+      const marginScope={ctx,session:job.thread};
+      const selectedMargin=await S.agents.delegate("task_control",marginScope,
+        {job:job.id,action:"select",numbers:[job.cards[0].number],checked:false});
+      assert(selectedMargin.pending && !job.cards[0].checked,"agent can revise the preview selection");
+      S.forgetStudy(previousMargin.message);
+      previousMargin.message.study=JSON.parse(JSON.stringify(previousMargin.message.study));
+      S.refreshStudySessions();
+      const restoredPreview=await S.agents.delegate("task_read",marginScope,{job:previousMargin.id});
+      job=S.studyJob(previousMargin.message);
+      assert(job && job!==previousMargin && !job.error && !job.cards[0].checked &&
+        restoredPreview.rows.find(r=>r.number===job.cards[0].number)?.checked===false,"restore margin from transcript");
+      const firstMargin=job.cards[0];
       const marginResult=await S.agents.delegate("task_continue",{ctx,session:job.thread},{job:job.id,instruction:"保留 MIME"});
       await job.done;
       assert(marginSession && job.remoteId===marginSession && marginResult.job===job.id && !job.error &&
@@ -651,6 +741,7 @@
       const translated=job.result,originalThread=job.thread;
       assert(originalThread!==single.thread && originalThread.messages.length===1,"new PDF translation gets its own conversation");
       assert(translated.parentID===parent.id && translated.isPDFAttachment() && await translated.fileExists(),"translated PDF imported");
+      await check(()=>S.columns.summary(parent).includes("翻译已完成"),"column reflects translation receipt");
       await shot("translated");
       await leave();
       const reused=startStudy(ctx,"full",{mode:"current"});await reused.done;
@@ -662,7 +753,12 @@
       filter.value="全文翻译";filter.dispatchEvent(new win.Event("input"));
       assert(ctx.root.querySelectorAll(".zs-hist-main").length===2,"both runs discoverable in history");
       await shot("threads");
-      ui(".zs-hist-main").click();
+      ui(".zs-filters button:nth-child(3)").click();
+      assert(!ctx.root.querySelector(".zs-hist-main") && ctx.root.querySelectorAll(".zs-task-row").length===2,"search tasks across sessions");
+      filter.value=originalThread.messages[0].study.id;filter.dispatchEvent(new win.Event("input"));
+      ui(".zs-task-row").click();
+      assert(v.state().session===originalThread && ctx.root.querySelector(".zs-study-message"),"task opens exact conversation");
+      await v.act("select",reused.thread.id);
       const sharedPop=await deletion(ctx.root,ui(".zs-study-message:last-child .zs-delete-record"));
       assert(sharedPop.textContent.includes("其他任务") && !sharedPop.querySelector("[name=pdf]").disabled &&
         !sharedPop.querySelector("[name=cache]").disabled && sharedPop.querySelector("[name=oc]").disabled,
@@ -681,10 +777,18 @@
         comment:"重点段落",tags:["证据"],color:"#ff6666"});
       await perform("migration");
       assert(job.cards.filter(c=>c.source).length===2 && job.remoteId && !translated.getAnnotations().length,"OpenCode verified quote before writing");
+      const previousMigration=job;
+      S.forgetStudy(job.message);
+      previousMigration.message.study=JSON.parse(JSON.stringify(previousMigration.message.study));
+      S.refreshStudySessions();
+      job=S.tasks.restore({ctx,session:previousMigration.thread,message:previousMigration.message});
+      await job.done;
+      assert(job!==previousMigration && !job.error && job.cards.length===previousMigration.cards.length,
+        "restore migration from transcript "+job.error);
       await shot("migration");
       const titleCard=job.cards.find(c=>c.source===annotation);
       const passageCard=job.cards.find(c=>c.source===underline);
-      assert(titleCard?.rationale==="标题相同" && passageCard?.rationale?.includes("MIME") && job.message.study.activity[0].trace.length===7,"agent recovered from search miss and quote mismatch "+job.cards.map(c=>[c.method,c.reason]));
+      assert(titleCard?.rationale==="标题相同" && passageCard?.rationale?.includes("MIME") && job.message.study.activity[0].timeline.filter(e=>e.type==="tool" && e.name).length===7,"agent recovered from search miss and quote mismatch "+job.cards.map(c=>[c.method,c.reason]));
       passageCard.checked=false;
       annotation.annotationComment="updated after preview";
       await annotation.saveTx();
@@ -852,6 +956,9 @@
       assert(v.state().session===delegated,"open delegated translation from reader response");
       const taskJob=S.studyJob(taskMessage);
       await taskJob.done;
+      await check(()=>requester.messages.some(m=>m.delegation),"translation result reaches original chat");
+      assert(requester.messages.filter(m=>m.agent==="reader" && !m.local).length===1 &&
+        requester.status==="idle","one-step translation has no extra reader turn");
       assert(taskJob.result?.id===translated.id && taskMessage.study.edition,"reader delegation reuses the correct edition "+taskJob.error);
       // A separate parent, a reflowed Chinese PDF, and two types of note links.
       const revision=new Zotero.Item("preprint");
@@ -910,7 +1017,21 @@
       assert(!again.remoteId && again.cards.every(c=>c.duplicate) && revision.getNotes().length===1 &&
         nextPDF.getAnnotations().length===2,"no repeated model call or duplicate copies "+again.error);
       await v.act("send","查一下刚才迁移的结果");
-      assert(v.state().session.messages.at(-1).text.includes("没有新增副本"),"reader inspects migration receipt");
+      assert(v.state().session.messages.some(m=>m.text.includes("没有新增副本")),"reader inspects migration receipt");
+      const followQuery="委托迁移预览 "+item.key+" "+nextPDF.key+" 自动核对回执";
+      const followSession=v.state().session;
+      const usersBefore=followSession.messages.filter(m=>m.role==="user").map(m=>m.text);
+      const previousDelegatedMigration=S.migration.latest(followSession);
+      await v.act("send",followQuery);
+      const follow=S.studyJob(S.migration.latest(followSession));
+      assert(follow && S.migration.latest(followSession)!==previousDelegatedMigration && follow.opts.target.id===nextPDF.id &&
+        v.state().session===followSession,"follow-up migration uses the same reader session");
+      await follow.done;
+      await check(()=>followSession.messages.some(m=>m.text==="后台迁移已完成，回执核对无误。"),"auto-resumed reader final answer");
+      const usersAfter=followSession.messages.filter(m=>m.role==="user").map(m=>m.text);
+      assert(JSON.stringify(usersAfter)===JSON.stringify([...usersBefore,followQuery]),"no fake visible user for auto resume");
+      assert(follow.cards.every(c=>c.duplicate) && revision.getNotes().length===1 &&
+        nextPDF.getAnnotations().length===2 && !follow.error,"follow-up does not duplicate migration "+follow.error);
       await pane.selectItems([item.id,nextPDF.id]);
       const libraryMigration=S.openLibrary(win);
       await libraryMigration.view.act("create","chat");
@@ -961,6 +1082,7 @@
         const real=startStudy({win,parent:paper,key:paper.libraryID+":"+paper.key,title:paper.getField("title")},
           "full",{mode:"tex",arxiv});
         real.hint="核对双栏";
+        await measurePopup();
         await real.done;
         const usage=real.message.study.requests;
         assert(usage.initial>0 && usage.initial<150 && usage.supplements===0 && usage.retries===0 && usage.requests===usage.initial &&
@@ -1037,7 +1159,8 @@
             await IOUtils.makeDirectory(folder,{createAncestors:true,ignoreExisting:true});
             await IOUtils.writeUTF8(PathUtils.join(folder,"source.tar"),String.raw`\documentclass{article}
 \begin{document}
-Shared MIME-info Database
+\UnexpectedIndent
+Test MIME Title
 \end{document}`);
             if(kind==="pdf")await IOUtils.copy(PathUtils.join(dir,"fixture.pdf"),file);
           }
@@ -1069,14 +1192,40 @@ Shared MIME-info Database
           const imported=firstRun.ctx.parent;
           assert(imported.inCollection(leaf.id) && firstRun.error?.includes("模拟源码") && imported.id!==parent.id && imported.getAttachments().length===1,"source failure "+firstRun.error);
           assert(library.root.querySelector(".zs-arxiv-card").textContent.includes("用户选择 · 翻译成中文 + 英文原文"),"visible user selection");
+          let liveOutput=false;
+          const poll=win.setInterval(()=>{
+            if(card.study.activity?.[0]?.timeline?.some(e=>e.tool==="bash" && e.status==="running" && e.result?.stdout==="live-check")
+              && library.root.textContent.includes("live-check"))liveOutput=true;
+          },40);
           await library.view.act("send","诊断这次翻译任务并帮我续跑");
           const retried=S.studyJob(card);
           await retried.done;
+          win.clearInterval(poll);
+          assert(liveOutput,"live command output before process exit");
           const answer=importedThread.messages.findLast(m=>m.toolEvents);
           assert(answer.toolEvents.map(e=>e.tool).join()==="task_read,task_control,task_control" &&
             answer.toolEvents.every(e=>e.status==="completed"),"diagnostic tool results "+JSON.stringify(answer));
           assert(metadata===1 && retried!==firstRun && retried.result?.parentID===imported.id &&
             imported.getAttachments().length===2 && card.study.result===retried.result.key,"retried from conversation "+retried.error);
+          const repairTurn=card.study.activity?.[0];
+          const events=repairTurn?.timeline || [];
+          assert(events.some(e=>e.type==="request" && e.text.includes("原稿修复")) &&
+            events.some(e=>e.tool==="bash" && e.result.changes[0].diff.includes("UnexpectedIndent")) &&
+            events.some(e=>e.tool==="project" && e.result?.ok) &&
+            card.study.timeline.some(e=>e.tool==="xelatex" && e.status==="error") &&
+            !card.study.diagnostic,"workspace recovery transcript "+JSON.stringify(events.map(e=>e.tool || e.type)));
+          assert(library.root.querySelector(".zs-event") && library.root.textContent.includes("原稿复编成功"),"recovery in conversation");
+          const at=events.findIndex(e=>e.tool==="bash");
+          assert(events[at-1]?.type==="text" && events[at-1].text.includes("未定义命令"),"preamble before bash");
+          win.Zotero_Tabs.select(libraryTab);
+          await check(()=>library.root.getBoundingClientRect().width>0,"visible library panel");
+          const command=[...library.root.querySelectorAll(".zs-step-tool")].find(e=>e.event?.tool==="bash");
+          assert(command,"Bash in live transcript");
+          command.open=true;
+          await check(()=>command.textContent.includes("文件变更 · src/main.tex") && command.textContent.includes("UnexpectedIndent"),"expand exact command and output");
+          command.querySelector("summary").scrollIntoView({block:"center"});
+          await shot("sourcefixed");
+          win.Zotero_Tabs.select(reader.tabID);
           await v.act("send","在阅读页导入并翻译 2401.00010v1");
           const readerThread=v.state().session;
           const readerTask=readerThread.messages.findLast(m=>m.study?.arxiv==="2401.00010v1");
@@ -1085,6 +1234,10 @@ Shared MIME-info Database
           await reused.done;
           assert(metadata===1 && first.messages.findLast(m=>m.toolEvents)?.toolEvents.map(e=>e.tool).join()==="arxiv_import,translation_start" &&
             reused.result?.id===retried.result.id && imported.getAttachments().length===2,"reader reuses PDF without new requests "+reused.error);
+          await v.act("select",first.id);
+          await check(()=>ui(".zs-open-study"),"parent shows task link");
+          ui(".zs-open-study").click();
+          assert(v.state().session===readerThread,"receipt opens delegated task");
           await v.act("send","/诊断");
           assert(readerThread.messages.at(-1).text.includes("托管 OpenCode") && readerThread.messages.at(-1).text.includes("原文已缓存") &&
             !readerThread.messages.at(-1).text.includes("synthetic-test"),"offline report");
@@ -1244,9 +1397,15 @@ Shared MIME-info Database
     assert((await read(dirName+"meta.json")).includes("Thomas"),"agent metadata");
     if (Zotero.BetterNotes) await check(() => win.Zotero_Tabs.selectedType === "note","Better Notes");
     assert(!log.some(l => String(l).startsWith("alert ")), "no errors");
+    const markdown=S.sessionMarkdown({title:"导出测试",messages:[
+      {role:"user",text:"问题",source:{text:"quoted",pageIndex:3}},
+      {role:"assistant",text:"answer",timeline:[{type:"request",text:"secret-instruction"}]}]});
+    assert(markdown.includes("第 4 页") && markdown.includes("answer") && !markdown.includes("secret-instruction"),"export visible conversation only");
     S.stop();
+    assert(!summaryColumns().length,"unregister native column");
     assert(!ctx.root.isConnected && !doc.getElementById("scholar-import"),"unload");
     S.start();
+    assert(summaryColumns().length===1,"register column exactly once after reload");
     assert(doc.querySelectorAll("#scholar-import").length === 1,"reload");
   } catch (e) { result = String(e) + "\n" + e.stack; }
   await IOUtils.writeUTF8(PathUtils.join(dir,"checks"),JSON.stringify(log));
