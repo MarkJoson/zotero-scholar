@@ -2,7 +2,7 @@
 
 作者　Scholar、OpenAI Codex
 
-**[构建并安装 Scholar 1.1.1](#build)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
+**[构建并安装 Scholar 1.5.0](#build)　[任务、版本与模板](docs/1.5.0/README.md)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
 
 <a id="build"></a>
 ## 构建与安装
@@ -13,7 +13,7 @@
 python3 -B packaging/build.py
 ```
 
-脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-1.1.1.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。安装包和整篇论文译稿保存在本地 `dist/` 目录。
+脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-1.5.0.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。安装包和整篇论文译稿保存在本地 `dist/` 目录。
 
 在 Linux 上运行自动化测试时，LaTeX 和 PDF 相关用例还需要下文列出的排版依赖。
 
@@ -23,6 +23,8 @@ node --test tests/*.test.cjs tests/*.test.mjs
 ```
 
 ## 版本记录
+
+**1.5.0 任务与计划。** 在输入框旁点「＋」或直接交代任务。进度固定在输入框上方。展开可查看阶段、插入步骤、回看命令与工具结果、保存模板。每篇新翻译独立开会话，后续修订可以从指定版本开始，比较后再采用。旧附件与批注保留。批注迁移、段落旁注和文库整理也能从同一入口开始。[操作、升级和验证范围](docs/1.5.0/README.md)
 
 **1.1.1 全文翻译漏译修复。** 编译时从译文恢复原稿的斜体和粗体，支持提取 floatbox 中的图题。旧版译稿可以直接复编。若公式或引文与原稿不符，侧栏显示未译段数、位置和差异。点「修复漏译」可让 OpenCode 使用已有译稿修正，保留旧附件。
 
@@ -166,4 +168,4 @@ OpenCode 仅由插件托管。首次使用自动下载并校验固定版本，�
 | [翻译与修复选型](docs/translation.md) | TeXGlot 与既有项目取舍、验证实验、独立翻译 API、编译和修复流程 |
 | [验收清单](docs/acceptance.md) | PRD A01–A13、新增场景、测试样本、兼容矩阵和发布阻断条件 |
 
-产品范围以原 PRD 和[已确认的决策](docs/plan.md#decisions)为准，保留全部 P0。[早期重构计划](docs/rebuild/README.md)保留设计背景。1.1.1 之后的任务系统按[版本路线](docs/task-plan/roadmap.md)推进。
+产品范围以原 PRD 和[已确认的决策](docs/plan.md#decisions)为准，保留全部 P0。[早期重构计划](docs/rebuild/README.md)保留设计背景。任务系统的[原定路线](docs/task-plan/roadmap.md)与[本版验收记录](docs/1.5.0/README.md)分别保留。
