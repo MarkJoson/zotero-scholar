@@ -108,6 +108,31 @@ const style=`
 .zs-work-receipt{margin-right:auto;color:var(--zs-accent-ink);font-size:12px}
 @container (max-width:330px){.zs-dock button{padding:4px;font-size:11px;gap:3px}}
 `;
+// Merge host operations and agent turns by start time, keeping equal-time
+// preambles before their tools. A turn's final answer lives outside its log.
+S.renderStudyTimeline=(box,info)=>{
+  const events=[...(info.timeline || [])];
+  const replies=box._replies ||= new WeakMap();
+  for(const turn of info.activity || []){
+    if(!turn.timeline?.length)continue;
+    events.push(...turn.timeline);
+    if(turn.text){
+      const reply=replies.get(turn) || {type:"text"};
+      const last=turn.timeline.at(-1);
+      reply.text=turn.text;
+      reply.at=last.endedAt || last.at;
+      replies.set(turn,reply);
+      events.push(reply);
+    }
+  }
+  events.sort((a,b)=>a.at-b.at);
+  if(info.diagnostic){
+    const diagnostic=box._diagnostic ||= {type:"diagnostic"};
+    diagnostic.result=info.diagnostic;
+    events.push(diagnostic);
+  }
+  S.renderTimeline(box,events);
+};
 S.studyDock=ctx=>{
   const {root,win}=ctx,doc=win.document;
   const el=(tag,cls="",text="")=>{const e=S.el(doc,tag,text);if(cls)e.className=cls;return e;};
@@ -190,7 +215,11 @@ S.studyDock=ctx=>{
       if(!message.study)return;
       const live=S.studyJob(message);
       let slot=slots.get(message);
-      if(slot && slot.root===nodes[i].root && slot.job===live && slot.result===message.study.result)return;
+      if(slot && slot.root===nodes[i].root){
+        if(slot.job===live && slot.result===message.study.result)return;
+        slot.job=live;slot.result=message.study.result;
+        paint(slot);changed=true;return;
+      }
       if(slot)dispose(slot);
       slot={message,job:live,root:nodes[i].root,result:message.study.result};
       slots.set(message,slot);paint(slot);changed=true;
@@ -201,11 +230,24 @@ S.studyDock=ctx=>{
   function refresh(job){
     const slot=slots.get(job.message);
     if(!slot || slot.job!==job)return;
-    const stick=chat.scrollHeight-chat.scrollTop-chat.clientHeight<48;
+    const top=chat.scrollTop,stick=chat.scrollHeight-top-chat.clientHeight<48;
     paint(slot);toolbar();
-    if(stick)chat.scrollTop=chat.scrollHeight;
+    chat.scrollTop=stick?chat.scrollHeight:top;
   }
   function paint(slot){
+    const previous=slot.root.querySelector(".zs-work-body");
+    const top=previous?.scrollTop || 0;
+    const stick=previous && previous.scrollHeight-previous.clientHeight-top<32;
+    const focus=doc.activeElement;
+    const scroll=Array.from(previous?.querySelectorAll(".zs-event[open] pre") || [],p=>[p,p.scrollTop]);
+    paintPanel(slot);
+    const body=slot.root.querySelector(".zs-work-body");
+    if(!body || !previous)return;
+    if(focus && slot.timeline?.contains(focus))focus.focus({preventScroll:true});
+    body.scrollTop=stick?body.scrollHeight:top;
+    for(const [p,y] of scroll)if(y)p.scrollTop=y;
+  }
+  function paintPanel(slot){
     const {job,message,plan:setupPlan}=slot;
     const info=message?.study;
     const mode=info?.kind || setupPlan.kind;
@@ -347,7 +389,7 @@ S.studyDock=ctx=>{
       if(job.kind!=="migration" && job.target)body.append(el("small","","写入目标 · "+(job.target.getField("title") || job.target.attachmentFilename)+" · "+job.target.key));
       if(choices.length>1){
         const toggleAll=button(n===choices.length?"取消全选":"全部选中","check",()=>{
-          choices.forEach(c=>c.userChecked=c.checked=n!==choices.length);render();
+          S.tasks.select(job,choices.map(c=>c.number),n!==choices.length);
         });
         if(job.kind==="migration")actions.insertBefore(toggleAll,commit);
         else body.append(toggleAll);
@@ -367,7 +409,7 @@ S.studyDock=ctx=>{
         if(!card.item && !card.duplicate && (card.note || card.p)){
           const input=el("input");input.type="checkbox";input.checked=card.checked;
           input.disabled=job.saving;
-          input.onchange=()=>{card.userChecked=card.checked=input.checked;n+=card.checked?1:-1;sync();};
+          input.onchange=()=>S.tasks.select(job,[card.number],input.checked);
           label.prepend(input);
         }else label.prepend(sym(card.item || card.duplicate?"check":"page"));
         const line=el("div","zs-work-line");line.style.justifyContent="space-between";
@@ -505,7 +547,10 @@ S.studyDock=ctx=>{
         const note={invalid:"旧结果已作废",waiting:"已暂停，等待处理",running:"进行中",pending:"待执行"}[step.state] ||
           step.summary || (step.state==="skipped"?"已跳过":"已完成");
         text.append(el("small","",note));
-        if(step.key==="source" && info.main)text.append(el("small","zs-main-path","主文件 · "+info.main));
+        if(step.key==="source"){
+          if(info.download)text.append(el("small","",info.download.id+" · "+info.download.origin));
+          if(info.main)text.append(el("small","zs-main-path",(info.mainReason || "主文件")+" · "+info.main));
+        }
         line.append(mark,text);
         if(canAct && !choosing && step.key==="source" && info.main && info.mainChoices?.length>1 && !info.saved){
           line.append(button("更换","",()=>{slot.changeMain=true;render();}));
@@ -540,18 +585,42 @@ S.studyDock=ctx=>{
         body.append(details);
       }else body.append(el("small","",requestStats(stats)));
     }
+    slot.previous ||= new WeakMap();
+    for(const run of info.previousRuns || []){
+      let history=slot.previous.get(run);
+      if(!history){
+        history=el("details","zs-previous-run");
+        history.append(el("summary","","上次执行 · "+(S.translationStages.labels[run.stage] || "全文翻译")));
+        history.ontoggle=()=>{
+          if(!history.open || history.childElementCount>1)return;
+          const timeline=el("div","zs-steps");
+          S.renderStudyTimeline(timeline,run);
+          history.append(timeline);
+          if(run.error)history.append(el("div","zs-stage-tip",run.error));
+        };
+        slot.previous.set(run,history);
+      }
+      body.append(history);
+    }
     slot.timelines ||= new WeakMap();
     for(const turn of info.activity || []){
+      if(turn.timeline?.length)continue;
       const steps=slot.timelines.get(turn) || el("div","zs-steps");
       slot.timelines.set(turn,steps);
-      const collapsed=mode!=="full" && !job?.running && turn.steps.length;
-      S.renderSteps(steps,turn.text && !collapsed?[...turn.steps,{text:turn.text}]:turn.steps,turn.trace);
+      const history=turn.steps || [];
+      const collapsed=mode!=="full" && !job?.running && history.length;
+      S.renderSteps(steps,turn.text && !collapsed?[...history,{text:turn.text}]:history,turn.trace);
       if(collapsed){
         const detail=el("details");
         detail.append(el("summary","","查看执行过程 · "+turn.steps.filter(s=>s.tool).length+" 次工具调用"),steps);
         if(turn.text)body.append(el("div","zs-diagnosis",turn.text));
         body.append(detail);
       }else body.append(steps);
+    }
+    if(info.timeline?.length || info.diagnostic || info.activity?.some(t=>t.timeline?.length)){
+      const timeline=slot.timeline ||= el("div","zs-steps");
+      S.renderStudyTimeline(timeline,info);
+      body.append(timeline);
     }
     const parent=job?.ctx.parent || Zotero.Items.getByLibraryAndKey(info.library,info.parent);
     function balanceOption(){
@@ -573,6 +642,9 @@ S.studyDock=ctx=>{
         body.append(el("small","","改好设置后继续，复用已存译稿。"));
         action("OpenCode 设置","settings",()=>S.settings(win,"oc"));
         if(steps?.some(s=>s.pdf))action("跳过修复并入库","page",()=>retryAt("repair",{resume:true,skip:true}));
+      }else if(stage==="source" && info.mode==="tex" && info.diagnostic){
+        action("OpenCode 设置","settings",()=>S.settings(win,"oc"));
+        action("让 Agent 修复","edit",()=>retryAt("source",{resume:true,repair:true}));
       }else if(stage==="translate"){
         action(auth?"检查接入点":"翻译设置","settings",()=>S.settings(win,"models","full"));
         if(stats?.saved)body.append(el("small","","已缓存 "+stats.saved+" 处译文。同一模型和要求下只请求缺失内容。"));
@@ -597,7 +669,11 @@ S.studyDock=ctx=>{
       if(result && !result.deleted)balanceOption();
       if(result && !result.deleted)action("打开中文 PDF","page",()=>Zotero.Reader.open(result.id),true,"打开中");
       if(parent && !parent.deleted){
-        if(mode==="migration" && info.target)action("重新匹配","refresh",retry,true);
+        if(S.tasks.canRestore(message)){
+          body.append(el("small","","从原始 PDF 恢复候选和勾选，仅在本机核对。"));
+          action("恢复预览","restore",()=>S.tasks.restore({ctx,session:currentSession,message}),true);
+          action("重新生成","refresh",restart);
+        }else if(mode==="migration" && info.target)action("重新匹配","refresh",retry,true);
         else if(mode==="full" && !result){
           action("重试","refresh",retry,true);
           if(info.mode==="tex" && info.arxiv && /v\d+$/.test(info.arxiv)){
@@ -617,23 +693,24 @@ S.studyDock=ctx=>{
         }
         else if(ctx.libraryID || ctx.item?.key===info.item)action("新任务","add",restart);
       }
-      if(!result && !info.error && !info.summary)body.append(el("small","","历史记录 · "+(info.failed?"上次任务未完成。":"实时预览已结束。")));
+      if(!result && !info.error && !info.summary && !S.tasks.canRestore(message))body.append(el("small","","历史记录 · "+(info.failed?"上次任务未完成。":"实时预览已结束。")));
       return;
     }
       if(job.running || job.saving){
         runningPanel(job);
         if(job.saving || job.signal.aborted)return;
-        if(job.repair?.status==="running"){
+        if(job.sourceRepair || job.repair?.status==="running"){
           if(job.resume){
             const note=el("textarea","zs-input");note.placeholder="补充排版指令…";
-            note.value=job.hint || "";note.oninput=()=>{job.hint=note.value;};
+            const field=job.sourceRepair?"sourceDirective":"hint";
+            note.value=job[field] || "";note.oninput=()=>{job[field]=note.value;};
             body.append(note);
-            action("继续修复","arrow",()=>job.resume?.(),true);
+            action("继续修复","arrow",()=>S.tasks.control(job,"resume",note.value),true);
           }else if(job.pauseRequested)body.append(el("small","","当前步骤完成后暂停"));
-          else action("暂停修复","edit",()=>{job.pauseRequested=true;render();});
-          body.append(el("small","","可在论文会话列表查看修复记录。"));
+          else action("暂停修复","edit",()=>S.tasks.control(job,"pause"));
+          body.append(el("small","",job.sourceRepair?"原稿修复过程保存在当前会话。":"可在论文会话列表查看修复记录。"));
         }
-        if(!job.committing)action("停止","stop",()=>{job.abort.abort();job.refresh();});
+        if(!job.committing)action("停止","stop",()=>S.tasks.control(job,"stop"));
         return;
       }
       if(job.caption)body.append(el("small","",job.caption));

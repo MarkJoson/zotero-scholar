@@ -4,7 +4,7 @@ function uninstall() {}
 async function startup({ id, rootURI, version }) {
   Scholar.id = id;
   Scholar.version = version;
-  for (let name of ["icons", "papers", "store", "columns", "runtime", "files", "context", "mcp", "bridge", "changes", "agents", "research", "managed", "events", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "guidance", "agent-turn", "project", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair", "translation-stages", "translation", "deletion", "tasks", "task-results", "host-approval", "host-command", "study-ui", "controller", "host"]) {
+  for (let name of ["icons", "papers", "store", "columns", "runtime", "files", "context", "mcp", "bridge", "changes", "agents", "research", "managed", "events", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "guidance", "agent-turn", "project", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair", "translation-stages", "translation", "deletion", "tasks", "export", "task-results", "delegation", "task-hub", "host-approval", "host-command", "study-ui", "controller", "host"]) {
     Services.scriptloader.loadSubScriptWithOptions(rootURI + "src/" + name + ".js", {
       target: globalThis, ignoreCache: true
     });

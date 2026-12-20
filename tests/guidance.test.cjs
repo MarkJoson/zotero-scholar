@@ -201,7 +201,7 @@ function conversation(backend){
   const S={store:{touch(){},liveProject:()=>({active:session.id,sessions:[session]})},
     mount:()=>({render(){},destroy(){}}),config:()=>({managed:{id:"model",url:"local"},baseURL:"direct",model:"local"}),
     endpoint:s=>s,researchTurn:()=>({description:"tools",invoke:async()=>({total:1})})};
-  for(const name of ["guidance","controller"])
+  for(const name of ["guidance","agent-turn","controller"])
     new Function("Scholar",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S);
   const view=S.connect({key:"project",title:"Paper",win:{AbortController}},null);
   return {session,S,view,steer:text=>S.guidance.enqueue(session,S.guidance.choices(session)[0].id,text)};

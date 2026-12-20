@@ -15,6 +15,7 @@ function load(...modules) {
     },
     Zotero:{Items:{getByLibraryAndKey:()=>({key:"PDF"})},Utilities:{randomString:()=>Math.random().toString(36)},logError:console.error}
   })
+  if(modules.includes('controller'))modules.unshift('agent-turn')
   for(const mod of modules) vm.runInContext(fs.readFileSync('plugin/src/'+mod+'.js','utf8'),ctx)
   return S
 }
@@ -776,4 +777,72 @@ test("a renamed model is distinguished from a missing route without exposing raw
   await assert.rejects(run({type:"model_not_found",message:"the old group PRIVATE"}),e=>
     e.status===404 && e.message.includes("重新获取模型") && e.message.includes("prior") && !e.message.includes("PRIVATE"))
   await assert.rejects(run({message:"No such route"}),e=>e.status===404 && !e.message.includes("重新获取模型"))
+})
+
+test("重试较早回答时固定文献变化不污染原会话且不重放旧托管历史",async()=>{
+  const s=load("settings","catalog","controller","store","papers")
+  await s.store.init("memory")
+  s.mount=()=>({render(){},destroy(){}})
+  s.config=()=>({managed:{id:"one",url:"https://example.test/v1",model:"test"}})
+  const errors=[],sent=[]
+  s.alert=(_,text)=>errors.push(text)
+  s.papers.resolve=(_,session)=>session.papers.slice()
+  s.papers.update=(_,session,entries)=>session.papers=s.papers.normalize(entries)
+  s.targets=()=>[{key:"AAAAAAAA",title:"Focus A"},{key:"BBBBBBBB",title:"Focus B"}]
+  s.researchTurn=(_ctx,_source,targets)=>({tools:[],description:targets.map(t=>t.title).join(",")})
+  s.generate=async req=>{
+    sent.push({messages:JSON.stringify(req.messages),remoteId:req.session.remoteId})
+    req.onRemote("ses_"+sent.length)
+    return "answer "+sent.length
+  }
+  const win={AbortController}
+  const view=s.connect({win,libraryID:1,key:"library:1"},{})
+  await view.act("attach")
+  await view.act("send","compare two")
+  await view.act("send","follow up")
+  const originalQ=view.state().session.messages[2]
+  await view.act("unpin","BBBBBBBB")
+  await view.act("send","narrow request")
+  const sessionID=view.state().session.id
+  await view.act("retry",{index:3,sessionID})
+  assert.equal(sent.length,4)
+  assert.equal(originalQ.newContext,undefined)
+  assert.doesNotMatch(sent[3].messages,/answer 1|compare two/)
+  assert.match(sent[3].messages,/follow up|Focus A/)
+  assert.equal(sent[3].remoteId,null)
+  assert.deepEqual(errors,[])
+})
+test("更改固定文献后不向 OpenCode 重放此前的回答，重载保留资料列表",async()=>{
+  const s=load("settings","catalog","controller","store","papers")
+  await s.store.init("memory")
+  s.mount=()=>({render(){},destroy(){}})
+  s.config=()=>({managed:{id:"one",url:"https://example.test/v1",model:"test"}})
+  const errors=[],sent=[]
+  s.alert=(_,text)=>errors.push(text)
+  s.papers.resolve=(_,session)=>session.papers.slice()
+  s.papers.update=(_,session,entries)=>session.papers=s.papers.normalize(entries)
+  s.targets=()=>[{key:"AAAAAAAA",title:"Focus A"},{key:"BBBBBBBB",title:"Focus B"}]
+  s.researchTurn=(_ctx,_source,targets)=>({tools:[],description:targets.map(t=>t.title).join(",")})
+  s.generate=async req=>{
+    sent.push({messages:JSON.stringify(req.messages),remoteId:req.session.remoteId})
+    req.onRemote("ses_"+sent.length)
+    return "answer "+sent.length
+  }
+  const win={AbortController}
+  const view=s.connect({win,libraryID:1,key:"library:1"},{})
+  await view.act("attach")
+  await view.act("send","compare two")
+  await view.act("send","follow up")
+  assert.equal(sent[1].remoteId,"ses_1")
+  await view.act("unpin","BBBBBBBB")
+  await view.act("send","narrow request")
+  assert.match(sent[2].messages,/Focus A/)
+  assert.doesNotMatch(sent[2].messages,/Focus B|answer 1|compare two|follow up/)
+  assert.equal(sent[2].remoteId,null)
+  assert.deepEqual(errors,[])
+  await s.store.flush()
+  await s.store.init("memory")
+  assert.equal(view.state().session.papers[0].key,"AAAAAAAA")
+  assert.equal(view.state().session.papers.length,1)
+  assert.equal(view.state().session.messages.length,6)
 })

@@ -7,13 +7,255 @@
   var XHTML = 'http://www.w3.org/1999/xhtml';
   var mounted = new WeakMap();
   const tools={
+    host_command:["agent","宿主机命令"],bash:["agent","运行命令"],project:["folder","任务工程"],
     arxiv_import:["import","导入 arXiv"],task_control:["settings","诊断与处理任务"],task_continue:["edit","委托修订预览"],task_read:["page","查阅任务结果"],
     read:["page","读取文件"],ls:["folder","查看目录"],grep:["search","检索正文"],catalog:["search","查询文库"],
     propose_note:["note","起草笔记"],propose_comment:["quote","起草批注"],
     repair_start:["edit","委托排版修复"],repair_decide:["check","选择试排版本"],repair_report:["search","读取排版报告"],repair_read:["page","查看修复目标"],repair_apply:["edit","试排并复验"],
     migration_preview:["migration","委托迁移批注与笔记"],translation_start:["translate","委托全文翻译"],translation_read:["page","查阅原译文"],translation_draft:["translate","委托翻译 Agent 补译"]
   };
+  const states={running:"进行中",completed:"已完成",stopped:"已停止",error:"失败",failed:"失败"};
+  const format=value=>typeof value==="string"?value:JSON.stringify(value,null,2);
+  function timelineDuration(events){
+    const list=Array.isArray(events)?events:[events];
+    const starts=list.map(event=>event.at).filter(value=>typeof value==="number" && Number.isFinite(value));
+    if(!starts.length)return null;
+    const start=Math.min(...starts);
+    let end;
+    if(list.some(event=>event.status==="running"))end=Date.now();
+    else{
+      const ends=list.map(event=>event.endedAt).filter(value=>typeof value==="number" && Number.isFinite(value));
+      if(!ends.length)return null;
+      end=Math.max(...ends);
+    }
+    return end>=start?end-start:null;
+  }
+  function formatElapsed(ms){
+    if(!Number.isFinite(ms))return "";
+    if(ms<1000)return Math.round(ms)+" 毫秒";
+    if(ms<60000)return (ms/1000).toFixed(1)+" 秒";
+    const seconds=Math.round(ms/1000);
+    return Math.floor(seconds/60)+" 分 "+(seconds%60)+" 秒";
+  }
+  function bodyDiffCounts(diff){
+    if(typeof diff!=="string" || !diff)return null;
+    let added=0,removed=0,found=false;
+    for(const line of diff.split(/\r?\n/)){
+      if(/^(?:---|\+\+\+)(?:[ \t]|$)/.test(line))continue;
+      if(line.startsWith("+")){added++;found=true;}
+      else if(line.startsWith("-")){removed++;found=true;}
+    }
+    return found?{added,removed}:null;
+  }
+  function eventChangeCounts(event){
+    const result=event.result;
+    if(!result || typeof result!=="object")return null;
+    let added=0,removed=0,found=false;
+    if(Array.isArray(result.changes)){
+      for(const change of result.changes){
+        const counts=bodyDiffCounts(change?.diff);
+        if(counts){added+=counts.added;removed+=counts.removed;found=true;}
+      }
+    }else{
+      const counts=bodyDiffCounts(result.diff);
+      if(counts){added=counts.added;removed=counts.removed;found=true;}
+    }
+    return found?{added,removed}:null;
+  }
+  function groupChangeCounts(events){
+    let added=0,removed=0,found=false;
+    for(const event of events){
+      const counts=eventChangeCounts(event);
+      if(counts){added+=counts.added;removed+=counts.removed;found=true;}
+    }
+    return found?{added,removed}:null;
+  }
+  function changeSummary(counts){
+    return counts?"+"+counts.added+" -"+counts.removed:"";
+  }
+  function write(node,text){
+    if(node.textContent!==text)node.textContent=text;
+  }
+  function field(doc,title){
+    const row=S.el(doc,"section"),label=S.el(doc,"header",title),copy=S.el(doc,"button","复制"),raw=S.el(doc,"pre");
+    copy.title="复制"+title;
+    copy.onclick=()=>{
+      Zotero.Utilities.Internal.copyTextToClipboard(raw.textContent);
+      copy.textContent="已复制";
+      doc.defaultView.setTimeout(()=>{copy.textContent="复制";},1200);
+    };
+    label.append(copy);
+    row.append(label,raw);
+    return row;
+  }
+  function payload(event){
+    if(event.type==="request")return [
+      ["目标",event.goal],[event.batch?"共享指令":"模型输入",event.text],
+      ["历史消息",event.historyCount?event.historyCount+" 条，此处省略":""],
+      ["声明的工具",event.tools && (event.tools.join("、") || "无")]
+    ];
+    if(event.type==="diagnostic" && !event.result?.compiler)return [["诊断",event.result]];
+    const diagnostic=event.type==="diagnostic";
+    const command=event.args?.command;
+    const args=command?Object.fromEntries(Object.entries(event.args).filter(([k])=>k!=="command" && k!=="args")):event.args;
+    const fields=diagnostic?[["错误",event.result.error]]:
+      [["工具",event.name || event.tool],["命令",command],["参数",command && !Object.keys(args).length?undefined:args]];
+    const result=diagnostic?event.result.compiler:event.result;
+    if(typeof result?.stdout==="string" || typeof result?.stderr==="string" || Array.isArray(result?.changes)){
+      const {stdout,stderr,...metadata}=result;
+      if(command && metadata.command===command){
+        delete metadata.command;
+        delete metadata.args;
+      }
+      if(Array.isArray(metadata.changes)){
+        for(const change of metadata.changes){
+          fields.push(["文件变更 · "+change.path,change.diff || change.status]);
+        }
+        delete metadata.changes;
+      }
+      fields.push(["标准输出",stdout],["标准错误",stderr]);
+      if(Object.keys(metadata).length)fields.push(["返回信息",metadata]);
+    }else fields.push(["输出",result]);
+    return fields;
+  }
+  // Details can include entire prompts or logs. Materialize payloads on
+  // demand and keep each <pre> in place as the next event arrives.
+  function renderPayload(body,event,full=true){
+    let count=0;
+    const fields=full?payload(event):[["工具",event.name || event.tool]];
+    for(const [label,value] of fields){
+      if(value===undefined || value==="")continue;
+      let row=body.children[count++];
+      if(!row || row.dataset.field!==label){
+        const next=field(body.ownerDocument,label);
+        next.dataset.field=label;
+        if(row)row.replaceWith(next);else body.append(next);
+        row=next;
+      }
+      write(row.lastChild,format(value));
+    }
+    while(body.children.length>count)body.lastChild.remove();
+  }
+  function disclosure(doc,kind,icon){
+    const el=S.el(doc,"details"),title=S.el(doc,"summary"),label=S.el(doc,"span"),state=S.el(doc,"span");
+    const body=S.el(doc,"section"),note=S.el(doc,"div");
+    el.className="zs-event zs-step-"+kind;
+    body.className="zs-event-body";
+    label.className="zs-event-label";
+    note.className="zs-event-note";
+    title.append(S.icon(doc,icon,14),label,state,S.icon(doc,"chevron",12));
+    el.append(title,body);
+    el.ontoggle=()=>{if(el.open && el.event)renderPayload(body,el.event);};
+    return {el,label,state,body,note};
+  }
+  function toolInfo(event){
+    const name=event.tool;
+    const [icon,label]=Object.hasOwn(tools,name)?tools[name]:["agent",S.toolLabels?.[name] || name];
+    const args=event.args;
+    if(name==="project"){
+      const action={read:"读取文件",list:"查看目录",check:"编译验证",reset:"丢弃草稿",status:"工程状态",report:"工程报告",
+        build:"构建排版依赖",diff:"查看修改",environment:"检查执行环境",search:"检索工程",edit:"编辑文件",write:"写入文件"}[args?.action];
+      return {icon:({edit:"edit",write:"edit",search:"search",environment:"settings"})[args?.action] || icon,
+        label:action || label,subject:args?.action==="build"?[args.tool,args.font,args.path].filter(Boolean).join(" · "):args?.path || args?.query || ""};
+    }
+    if(!event.name && args?.args && args.command)return {icon,label:"运行命令",subject:args.command};
+    const subject=args?.command || args?.path || args?.query || args?.pattern || args?.arxiv;
+    return {icon,label,subject:typeof subject==="string"?subject:""};
+  }
+  function updateEvent(row,event,group,reuse){
+    const {el,label,state,body,note}=row;
+    if(event.type==="request"){
+      const title=event.batch?"翻译指令 · "+event.count+" 批":"模型请求";
+      write(label,[title,S.agents?.label(event.agent) || event.agent,event.model].filter(Boolean).join(" · "));
+    }else if(event.type==="diagnostic"){
+      write(label,"查看诊断详情");
+    }else{
+      const info=toolInfo(event);
+      const failed=group?.filter(e=>e.status==="error" || e.status==="failed");
+      const active=group?.findLast(e=>e.status==="running");
+      const current=active || failed?.at(-1) || group?.find(e=>e.status==="stopped") || group?.at(-1) || event;
+      const latest=group?active || group.at(-1):event;
+      const subject=toolInfo(latest).subject;
+      write(label,[info.label,subject,group?group.length+" 次":""].filter(Boolean).join(" · "));
+      const duration=timelineDuration(group || event);
+      const changes=group?groupChangeCounts(group):eventChangeCounts(event);
+      write(state,[active || !failed?.length?states[current.status]:"",failed?.length?failed.length+" 次失败":"",
+        formatElapsed(duration),changeSummary(changes)].filter(Boolean).join(" · "));
+      state.className=current.status==="running"?"zs-activity":"";
+      el.dataset.status=failed?.length?"error":current.status;
+      const live=current.status==="running" && (current.result?.stderr || current.result?.stdout);
+      const line=live && live.trimEnd().split(/[\r\n]/).at(-1)?.slice(-180);
+      write(note,line || ((group && !failed?.length && !active) || current.result?.exitCode===0?"":current.summary || ""));
+    }
+    if(group){
+      renderRows(body,group,false,reuse);
+    }else{
+      el.event=event;
+      if(el.open || !body.firstChild && event.type==="tool")renderPayload(body,event,!!el.open);
+    }
+  }
+  // Use the ordered public event stream directly. Only adjacent calls to
+  // the same tool fold together. Text and user guidance break a group.
+  function renderRows(box,events,fold,reuse=new Map()){
+    const doc=box.ownerDocument,old=box._rows,rows=new Map();
+    // A preamble inserted between two tools can split a previously folded
+    // group. Its leaves still belong to the same command events.
+    if(fold)for(const [event,row] of old || []){
+      if(!row.group)reuse.set(event,row);
+      else for(const [tool,leaf] of row.body._rows)reuse.set(tool,leaf);
+    }
+    let anchor=box.firstChild;
+    for(let i=0;i<events.length;i++){
+      const event=events[i],kind=event.type;
+      const expandable=["tool","request","diagnostic"].includes(kind);
+      let group;
+      if(fold && kind==="tool"){
+        const start=i;
+        while(events[i+1]?.type==="tool" && events[i+1].tool===event.tool &&
+          (event.tool!=="project" || events[i+1].args?.action===event.args?.action))i++;
+        if(i>start)group=events.slice(start,i+1);
+      }
+      let row=group?old?.get(event):reuse.get(event);
+      if(!row || row.group!==!!group){
+        const icon=kind==="request"?"send":kind==="diagnostic"?"page":kind==="tool"?toolInfo(event).icon:null;
+        const next=expandable?disclosure(doc,kind,icon):{el:S.el(doc,"div")};
+        next.group=!!group;
+        if(group){
+          next.el.className+=" zs-event-group";
+          next.el.open=!!reuse.get(event)?.el.open;
+        }
+        row=next;
+      }
+      rows.set(event,row);
+      // A late public preamble can be inserted before an already open
+      // tool. Only move nodes whose position changed.
+      if(anchor!==row.el){
+        box.insertBefore(row.el,anchor);
+        if(row.note)box.insertBefore(row.note,anchor);
+      }
+      if(expandable)updateEvent(row,event,group,reuse);
+      else{
+        row.el.className=kind==="guidance"?"zs-event-guide":kind==="progress"?"zs-event-progress":"zs-step-text";
+        if(kind==="guidance"){
+          row.el.title=(event.from?S.agents.label(event.from)+" 转交":"用户引导")+" · 已随工具结果返回";
+          row.el.dataset.delivery=row.el.title;
+        }
+        write(row.el,event.text || "");
+      }
+      anchor=(row.note || row.el).nextSibling;
+    }
+    for(const [event,row] of old || []){
+      if(rows.get(event)===row || row.el.parentNode!==box)continue;
+      row.el.remove();row.note?.remove();
+    }
+    box._rows=rows;
+  }
+  S.renderTimeline=(box,timeline)=>{
+    if(box._stepsSig!==undefined){box.replaceChildren();delete box._stepsSig;}
+    renderRows(box,timeline,true);
+  };
   S.renderSteps=(box,steps=[],trace=[],events=[])=>{
+    if(box._rows){box.replaceChildren();delete box._rows;}
     const doc=box.ownerDocument;
     let toolIndex=0;
     const remaining=[...events];
@@ -165,6 +407,26 @@
 .zs-step-tool>summary span{font-size:11px}
 .zs-step-tool[open]>summary svg:last-child{transform:rotate(180deg)}
 .zs-step-tool>div{padding:4px 0 4px 20px;white-space:pre-wrap;overflow-wrap:anywhere}
+.zs-ui .zs-steps .zs-event{margin:0;color:var(--zs-muted);font-size:12px;min-width:0}
+.zs-event>summary{display:flex;align-items:center;gap:6px;max-width:100%;width:fit-content;list-style:none;line-height:1.7}
+.zs-event>summary:hover{color:var(--zs-accent-ink)}
+.zs-event>summary:focus-visible{outline:2px solid var(--zs-accent);outline-offset:2px}
+.zs-event[open]>summary svg:last-child{transform:rotate(180deg)}
+.zs-event-label{overflow:hidden;min-width:0;white-space:nowrap;text-overflow:ellipsis}
+.zs-event>summary span:last-of-type{flex:none;white-space:nowrap}
+.zs-event>summary span:empty,.zs-event-note:empty,.zs-event-group[open]+.zs-event-note{display:none}
+.zs-event[data-status=running]>summary{color:var(--zs-accent-ink)}
+.zs-event[data-status=error]>summary,.zs-event[data-status=error]+.zs-event-note{color:var(--zs-danger)}
+.zs-event-body{padding-left:12px;border-left:1px solid var(--zs-line-strong);margin:4px 0 6px 7px}
+.zs-event-body>.zs-event{padding:3px 0}
+.zs-event-body header{display:flex;align-items:center;justify-content:space-between;color:var(--zs-muted);font-size:11px}
+.zs-ui .zs-event-body header button{font-size:11px;padding:3px 6px}
+.zs-event-body pre{font:12px/1.65 ui-monospace,monospace;color:var(--zs-ink);margin:0 0 4px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:18em;scrollbar-width:thin;user-select:text!important}
+.zs-event-note,.zs-event-progress{color:var(--zs-muted);font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.zs-event-note{padding-left:20px}
+.zs-steps>.zs-event-note{margin-top:-5px}
+.zs-event-guide{align-self:flex-end;background:var(--zs-user);border-radius:12px 12px 3px 12px;white-space:pre-wrap;overflow-wrap:anywhere;padding:8px 13px;max-width:94%;font-size:14px}
+.zs-event-guide::before{display:block;content:attr(data-delivery);color:var(--zs-accent-ink);font-size:11px}
 .zs-meter{display:flex;gap:3px}
 .zs-meter i{width:5px;height:5px;border-radius:50%;background:var(--zs-accent);animation:zs-pulse 1.1s ease-in-out infinite}
 .zs-meter i:nth-child(2){animation-delay:.16s}
@@ -246,6 +508,10 @@
 .zs-ui .zs-send{color:white;background:#087769;width:32px;height:32px;border-radius:10px}
 .zs-ui .zs-send:not(:disabled):hover{color:white;background:#075c54}
 .zs-ui .zs-send:disabled{opacity:1;background:var(--zs-user);color:var(--zs-faint)}
+.zs-pinned{margin:0 12px 6px;padding:5px 9px;background:var(--zs-user);border-radius:10px;font-size:12px;min-height:0;overflow:auto}
+.zs-pinned-head{justify-content:space-between;font-weight:600;color:var(--zs-accent-ink)}
+.zs-pinned-badge,.zs-pinned-hint{color:var(--zs-muted);font-size:11px}
+.zs-ui .zs-pinned button{padding:3px;font-size:11px}
 .zs-commands{display:flex;align-items:center;flex-wrap:wrap;gap:3px;margin:0 12px 6px}
 .zs-ui .zs-commands button{padding:5px 6px}
 .zs-ui .zs-commands .zs-attach{color:var(--zs-accent-ink);margin-right:auto}
@@ -273,7 +539,12 @@
 .zs-filter.is-active{color:var(--zs-accent-ink);background:var(--zs-accent-soft);border-color:var(--zs-line)}
 .zs-hist-list{flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:thin;padding:2px 5px 6px}
 .zs-hist-row{display:flex;align-items:stretch;gap:1px;border-radius:6px}
-.zs-hist-row:hover{background:var(--zs-accent-soft)}
+.zs-hist-row:hover,.zs-ui .zs-task-row:hover{background:var(--zs-accent-soft)}
+.zs-ui .zs-task-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 7px;width:100%;padding:8px;text-align:left;border-radius:8px}
+.zs-task-row strong,.zs-task-row small{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.zs-task-row strong{font-size:12px;font-weight:550}
+.zs-task-row span{font-size:11px;color:var(--zs-accent-ink)}
+.zs-task-row small{grid-column:1/-1;font-size:11px;color:var(--zs-muted)}
 .zs-ui .zs-hist-main{display:flex;flex-direction:column;align-items:flex-start;gap:1px;flex:1 1 auto;min-width:0;text-align:left;padding:5px 7px;border-radius:6px}
 .zs-hist-title{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--zs-ink)}
 .zs-hist-row.is-active .zs-hist-title{font-weight:600;color:var(--zs-accent-ink)}
@@ -333,6 +604,7 @@
     let steering,steerTo,steerButton,steerTip,lanes=[];
     const recipients=new WeakMap();
     var composer, statusEl, textarea, backendSel, effortSel, stopBtn, sendBtn;
+    var attachBtn, pinnedEl, pinnedSig = null;
     var newMenu, newChatBtn, newAgentBtn;
     var historyEl, historySearch, historyList, filterBtns = {}, historyCloseBtn;
     var actionMenu,contextMenu;
@@ -587,10 +859,14 @@
       add(emptyEl, icon('logo',44), emptyTitle, emptyHint);
       const commands=el('div','zs-commands');
       if(library) {
-        const attach=btn('加入所选','zs-attach');
-        attach.title='把当前选中的文献题名加入输入框';
+        attachBtn=btn('加入所选','zs-attach');
+        const attach=attachBtn;
+        attach.title='把当前选中的文献固定为本会话的资料';
         attach.onclick=()=>{act('attach');focusComposer();};
         commands.append(attach);
+        pinnedEl=el('div','zs-pinned');
+        pinnedEl.hidden=true;
+
         const grid=el('div','zs-shortcuts');
         for(const [name,label,cmd] of [
           ['search','检索当前文库','检索'],['online','搜索 arXiv','搜索'],
@@ -710,6 +986,8 @@
 
       add(shell, headEl, switchRow, renameRow, chatEl, library?commands:contextEl, composer);
 
+      if(library)commands.before(pinnedEl);
+
       /* New-session menu */
       newMenu = el('div', 'zs-pop zs-menu');
       newMenu.setAttribute('role', 'menu');
@@ -750,7 +1028,7 @@
         renderHistoryList();
       });
       var filters = el('div', 'zs-filters');
-      var filterDefs = [['all', '全部'], ['running', '运行中'], ['archived', '已归档']];
+      var filterDefs = [['all', '全部'], ['running', '运行中'], ['tasks', '任务'], ['archived', '已归档']];
       for (var f = 0; f < filterDefs.length; f++) {
         (function (key) {
           var b = btn(filterDefs[f][1], 'zs-filter');
@@ -890,6 +1168,13 @@
     let optionForm;
     function updateTranscript(session, switched) {
       var msgs = session && Array.isArray(session.messages) ? session.messages : [];
+      const delivered=new Set();
+      for(const msg of msgs){
+        for(const owner of [msg,msg.study,...(msg.study?.activity || [])]){
+          for(const item of owner?.timeline || [])
+            if(item.type==="guidance" && item.guideId)delivered.add(item.guideId);
+        }
+      }
       // A stage retry can remove generated turns before another task receipt.
       if (switched || msgNodes.some((node,i)=>node.receipt && msgs[i]!==node.receipt)) clearMessageNodes();
       if(msgs.length < msgNodes.length){
@@ -914,7 +1199,10 @@
         }
         node.index=j;
         if(m.arxiv)S.arxivCard.receipt(node.root,m,session,api);
-        else if(!m.study)updateMsgNode(node, m, session ? session.backend : 'chat');
+        else if(!m.study){
+          show(node.root,!delivered.has(m.guide?.id));
+          updateMsgNode(node, m, session ? session.backend : 'chat');
+        }
       }
       const plan=session.arxivPlan || session.choicePlan;
       updateEmpty(session, msgs.length || !!plan);
@@ -972,19 +1260,39 @@
       const fix=btn("检查接入点","zs-tool");
       fix.prepend(icon("settings",13));
       add(tools, copyB, forkB, noteB,retry,fix);
+      const tasks=el('div','zs-child-tasks');
       const catalog=el('div','zs-results');
       const trace=el('details','zs-trace');
       trace.append(el('summary'),el('div'));
       const steps=el('div','zs-steps');
       const changes=el('div','zs-changes');
-      add(r, role, excerpt, steps, trace, txt, changes, catalog, tools,past);
-      const node={ root: r, excerpt, steps, trace, changes, catalog,index, retry,past,role: role, text: txt, tools: tools, source: sourceB, lastText: null, lastSource: null };
+      add(r, role, excerpt, steps, trace, txt, changes, tasks, catalog, tools,past);
+      const node={ root: r, excerpt, steps, trace, changes, tasks, catalog,index, retry,past,role: role, text: txt, tools: tools, source: sourceB, lastText: null, lastSource: null, taskRefs: [] };
       return node;
     }
 
     function updateChanges(node,m){
       const cards=m.partial || m.failed ? null : m.changes;
       show(node.changes,!!cards?.length);
+      const resolvedTasks=[];
+      for(const ref of m.childTasks || []){
+        const session=findSession(ref.sessionId);
+        const message=session?.messages.find(x=>x.study?.id===ref.job);
+        if(message && !session.archived)resolvedTasks.push({session,message,title:ref.title || session.title});
+      }
+      if(node.taskRefs.length!==resolvedTasks.length ||
+          resolvedTasks.some(({message,title},i)=>node.taskRefs[i].message!==message || node.taskRefs[i].title!==title)){
+        node.taskRefs=resolvedTasks;
+        clearNode(node.tasks);
+        for(const item of resolvedTasks){
+          const b=btn('','zs-result zs-open-study');
+          b.append(S.icon(doc,"page",14),el('span',null,'查看任务 · '+item.title));
+          b.title=item.title;
+          b.onclick=()=>act("openStudy",item);
+          node.tasks.append(b);
+        }
+      }
+      show(node.tasks,!!resolvedTasks.length);
       if(!cards?.length){node.cardKey=null;return;}
       const sig=JSON.stringify(cards.map(c=>[c.status,c.error]));
       if(node.cards===cards && node.cardKey===sig)return;
@@ -1059,6 +1367,12 @@
         setText(node.summary,"用户选择 · "+c.value+(c.targets?" · "+c.targets.length+" 篇":""));
         show(node.stopSearch,c.kind==="online" && c.status==="running");
         node.stopSearch.onclick=()=>S.choiceCards.stop(c);
+        if(!node.undo){
+          node.undo=btn("预览撤销","zs-proposal zs-undo-catalog");
+          node.role.append(node.undo);
+        }
+        node.undo.onclick=()=>act("undoCatalog",m);
+        show(node.undo,!!c.undo?.rows?.length && c.status==="done" && !lastSession.archived);
       }
       if(m.guide){
         const state=S.guidance.stateLabels[m.guide.state] || S.guidance.stateLabels.interrupted;
@@ -1084,10 +1398,12 @@
       show(node.restoreGuide,!lastSession.archived && ["missed","interrupted"].includes(m.guide?.state));
       const timed=!isUser && !m.partial && !m.local && Number.isFinite(m.durationMs);
       show(node.duration,timed);
-      const timeline=!!m.steps || !!m.toolEvents || m.partial;
-      S.renderSteps(node.steps,m.steps,timeline?m.trace:[],m.toolEvents);
-      show(node.trace,!timeline && !!m.trace?.length);
-      if(m.trace?.length){
+      const timeline=!!m.timeline?.length;
+      const steps=!!m.steps || !!m.toolEvents || m.partial;
+      if(timeline)S.renderTimeline(node.steps,m.timeline);
+      else S.renderSteps(node.steps,m.steps,steps?m.trace:[],m.toolEvents);
+      show(node.trace,!timeline && !steps && !!m.trace?.length);
+      if(!timeline && !steps && m.trace?.length){
         setText(node.trace.firstChild,(m.changes?.length?'操作记录 · ':'查阅记录 · ')+m.trace.length);
         setText(node.trace.lastChild,m.trace.join('\n'));
       }
@@ -1220,6 +1536,50 @@
       act("steer",{id:steerTo.value,text});
       textarea.focus();
     }
+    function renderPinned(session) {
+      if (!pinnedEl) return;
+      const papers = Array.isArray(session && session.papers) ? session.papers : [];
+      const disabled = !!(session && (session.status === 'running' || session.archived));
+      if (attachBtn) attachBtn.disabled = disabled;
+      const sig = (disabled ? '1|' : '0|') + papers.map(p => [p && p.key, p && p.title, p && p.noPDF ? 1 : 0].join('\u0001')).join('\u0002');
+      if (pinnedSig === sig) return;
+      pinnedSig = sig;
+      pinnedEl.replaceChildren();
+      pinnedEl.hidden = !papers.length;
+      if (!papers.length) return;
+      const head = el('div','zs-pinned-head');
+      head.style.display='flex'; head.style.alignItems='center'; head.style.gap='6px';
+      head.append(el('span','zs-pinned-count','已固定 '+papers.length+' 篇'));
+      const clear = el('button','zs-pinned-clear','清空');
+      clear.type='button';
+      clear.disabled=disabled;
+      clear.title='清空已加入的文献';
+      clear.setAttribute('aria-label','清空已加入的文献');
+      clear.onclick=()=>act('unpin',null);
+      head.append(clear);
+      const list = el('div','zs-pinned-list');
+      list.style.maxHeight='110px'; list.style.overflowY='auto';
+      for (const p of papers) {
+        const row = el('div','zs-pinned-row');
+        row.style.display='flex'; row.style.alignItems='center'; row.style.gap='6px';
+        const title = el('span','zs-pinned-title',(p && (p.title || p.key)) || '');
+        title.style.flex='1'; title.style.minWidth='0'; title.style.overflow='hidden';
+        title.style.textOverflow='ellipsis'; title.style.whiteSpace='nowrap';
+        row.append(title);
+        if (p && p.noPDF) row.append(el('span','zs-pinned-badge','仅题录'));
+        const remove = el('button','zs-pinned-remove');
+        remove.type='button';
+        remove.disabled=disabled;
+        remove.title='移除 '+((p && (p.title || p.key)) || '');
+        remove.setAttribute('aria-label',remove.title);
+        remove.append(icon('close',14));
+        remove.onclick=()=>act('unpin',p && p.key);
+        row.append(remove);
+        list.append(row);
+      }
+      const hint = el('div','zs-pinned-hint','更改范围后从新上下文提问');
+      pinnedEl.append(head,list,hint);
+    }
     function updateComposer(session) {
       lanes=S.guidance?.choices(session) || [];
       show(steering,lanes.length && !session.archived);
@@ -1244,6 +1604,7 @@
       var draft = session && typeof session.draft === 'string' ? session.draft : '';
       if (textarea.value !== draft) textarea.value = draft;
       show(backendSel.parentElement,!!session.pending);
+      renderPinned(session);
       backendSel.value=session.backend;
       var canChat = !session.archived;
       textarea.disabled = !canChat;
@@ -1401,6 +1762,7 @@
       historyEl.style.maxHeight=Math.max(120,root.clientHeight-top-8)+'px';
     }
     function updateFilters() {
+      historySearch.placeholder=historyFilter==="tasks"?"搜索任务、论文或状态…":"搜索会话…";
       for (const [k,b] of Object.entries(filterBtns)) {
         b.classList.toggle("is-active",k===historyFilter);
         b.setAttribute("aria-pressed",String(k===historyFilter));
@@ -1409,6 +1771,14 @@
     function renderHistoryList() {
       const query=historySearch.value.trim().toLowerCase();
       const p=api.state().project;
+      if(historyFilter==="tasks"){
+        historySig=null;
+        S.taskHub.render(historyList,p,query,(session,message)=>{
+          closePopups();
+          act("openStudy",{session,message});
+        });
+        return;
+      }
       const rows=p.sessions.filter(s=>s.archived===(historyFilter==="archived") &&
         (historyFilter!=="running" || s.status==="running" || S.studyActive?.(s.id)) &&
         (s.title+" "+backendLabel(s.backend)).toLowerCase().includes(query));
@@ -1456,6 +1826,7 @@
         render();
       });
       option(s.archived?"恢复":"归档",()=>{act("archive",{id,flag:!s.archived});focusComposer();});
+      option("导出 Markdown…",()=>act("export",s));
       const remove=menuItem("删除会话","",()=>{
         const anchor=remove.getBoundingClientRect();
         closePopups();
@@ -1493,7 +1864,11 @@
       }
       if(e.key==="Escape" && (historyOpen||actionsOpen||newOpen)) {e.stopPropagation();closePopups();}
     }
+    const unsubscribe=S.tasks?.subscribe?.(()=>{
+      if(historyOpen && historyFilter==="tasks")renderHistoryList();
+    });
     function destroy() {
+      unsubscribe?.();
       destroyed=true;
       root.querySelector(".zs-delete-pop")?.remove();
       stopClock();
