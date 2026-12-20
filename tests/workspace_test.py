@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packaging"))
-from build import latex_source
+from build import latex_source, latex_code, pack_worker
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -259,11 +259,11 @@ This is a test of the working copy.
         self.assertEqual(self.archive.read_text(), self.document)
 
     def test_desktop_probe_failure_and_missing_isolation(self):
-        code = latex_source().replace('probe = bubblewrap_probe(env)', 'probe = "bwrap: RTM_NEWADDR"')
+        code = latex_code().replace('probe = bubblewrap_probe(env)', 'probe = "bwrap: RTM_NEWADDR"')
 
         def run(worker, command):
             proc = subprocess.run(
-                ["/usr/bin/python3", "-I", "-S", "-c", worker, "workspace", self.root, "", "job",
+                ["/usr/bin/python3", "-I", "-S", "-c", pack_worker(worker), "workspace", self.root, "", "job",
                  json.dumps(dict(action="bash", command=command))],
                 capture_output=True, check=True, timeout=12)
             return json.loads(proc.stdout)

@@ -337,12 +337,65 @@ Body text.
         segment=self.run_worker("prepare")["segments"][0]
         report=self.translate({segment["id"]:"参见未解析的引用"})
         self.assertTrue(report["unresolved"] and report["pdfReady"])
+        self.assertTrue(any(i.get("confirmed") and i["kind"]=="references" for i in report["issues"]))
         pdf=self.root / "chinese.pdf"
         before=pdf.read_bytes()
         (self.root / "zh.json").write_text(json.dumps({segment["id"]:"另一种排版"}))
         self.assertTrue(self.run_worker("trial")["pdfReady"])
         self.assertNotEqual((self.root / "candidate.pdf").read_bytes(),before)
         self.assertEqual(pdf.read_bytes(),before)
+
+    def test_compiler_evidence_preserves_hints_without_false_charges(self):
+        quiet = ["Label(s) may have changed.", "Label 'name' multiply defined.",
+                 "Missing character: There is no \u200b (U+200B) in font test!"]
+        for line in quiet:
+            result = list(engine.compiler_findings(line, True))
+            self.assertTrue(result and not any(i["confirmed"] for i in result), line)
+        self.assertFalse(list(engine.compiler_findings("Some font shapes were not available.", False)))
+        findings = list(engine.compiler_findings(
+            "LaTeX Warning: Citation 'missing' undefined.\n"
+            "Missing character: There is no 中 (U+4E2D) in font test!", False))
+        self.assertEqual([i["kind"] for i in findings if i["confirmed"]], ["references", "glyphs"])
+
+    def test_reference_identity_allows_renumbering_and_independent_counters(self):
+        before = engine.references("\\newlabel{eq:energy}{{1}{4}}\n\\newlabel{fig:robot}{{2}{5}}\n"
+                                   "\\bibcite{smith}{{1}{2018}}\n\\bibcite{lee}{2}\n")
+        self.assertEqual(len(before), 4)
+        def confirmed(after):
+            return [i for i in engine.numbering_findings(before, after) if i["confirmed"]]
+        for after in (before, {**before, "newlabel:eq:energy":"2"},
+                      {**before, "bibcite:smith":"2", "bibcite:lee":"1"},
+                      {**before, "newlabel:eq:extra":"1"}):
+            self.assertFalse(confirmed(after))
+        for key in before:
+            self.assertTrue(confirmed({k:v for k,v in before.items() if k != key}))
+            self.assertTrue(confirmed({**before, key:""}))
+        clash = confirmed({**before, "bibcite:lee":"1"})
+        self.assertEqual(clash[0]["keys"], ["bibcite:lee", "bibcite:smith"])
+
+    def test_missing_translated_content_verifies_rendered_source_and_reflow(self):
+        original = "We trained a policy for this task and measured the final return across all independent trials."
+        expected = "我们为此任务训练了一个策略，并在所有独立试验中测量最终回报。"
+        rows = [(self.source, 0, len(original), "key", original)]
+        def issues(source, target, fallbacks=(), captions=()):
+            return list(engine.rendered_losses([{"text":source}], [{"text":target}], rows,
+                                               {"key":expected}, fallbacks, captions))
+        self.assertFalse(issues(original, "新一页\n"+expected))
+        self.assertFalse(issues("macro not rendered", "无对应正文"))
+        self.assertFalse(issues(original, "无对应正文", fallbacks={"key"}))
+        for ids, kind in [([], "body_loss"), (["key"], "caption_loss")]:
+            result, = issues(original, "无对应正文", captions=ids)
+            self.assertTrue(result["confirmed"])
+            self.assertEqual((result["kind"], result["id"], result["originalPage"]), (kind, "key", 1))
+
+    def test_untranslated_caption_skips_proper_names(self):
+        self.plan(r"\begin{figure}\caption{Training results on different robot platforms.}\end{figure}" +
+                  r"\begin{table}\caption{OpenAI DeepMind NASA}\end{table}")
+        segments = self.run_worker("prepare")["segments"]
+        report = self.translate({s["id"]: s["text"] for s in segments})
+        self.assertTrue(report["pdfReady"])
+        self.assertEqual([i["id"] for i in report["issues"]
+                          if i["kind"]=="untranslated_segment" and i.get("confirmed")], [segments[0]["id"]])
 
     def test_prose_severity(self):
         def review(sources, output=None):
@@ -353,6 +406,11 @@ Body text.
         short = "The robot can walk at speeds of up to 1.2 meters per second."
         sentence = "We evaluate the policy in the real world with multiple robots."
         long = sentence + " " + short
+        # A translated heading alone should not conceal a whole copied paragraph.
+        mixed = review(["Training. " + long], ["训练（Training）。" + long])
+        self.assertEqual([i["kind"] for i in mixed if i.get("confirmed")], ["untranslated_segment"])
+        self.assertFalse([i for i in review(["Training. " + long], ["训练（Training）。" + names])
+                          if i.get("confirmed")])
         for source in (names, short, sentence):
             self.assertEqual([i["severity"] for i in review([source])], ["warning"])
         self.assertEqual([i["severity"] for i in review([long])], ["error"])

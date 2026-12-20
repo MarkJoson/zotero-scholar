@@ -101,6 +101,22 @@ class QualityTests(unittest.TestCase):
                     ],
                 )
 
+    def test_full_page_picture_and_short_ending_are_not_blank(self):
+        picture = "q 520 0 0 680 50 60 cm /Pic Do Q\n"
+        issues = self.check([picture, line("A short summary"), line("Done")])
+        self.assertFalse(any(i["severity"] == "error" or i.get("confirmed") for i in issues))
+        self.assertIn("blank_page", [i["kind"] for i in self.check([picture, line("2")])])
+
+    def test_missing_figure_even_with_caption_and_page_count_unchanged(self):
+        caption = line("Figure 1: A complete experiment", y=100)
+        figure = "q 290 0 0 220 55 260 cm /Pic Do Q\n"
+        other = line("Section 2: tests")
+        source = [caption + figure, other]
+        def lost(pages):
+            return [i for i in self.check(pages, source) if i["kind"] == "image_loss" and i.get("confirmed")]
+        self.assertEqual([i["originalPage"] for i in lost([caption, other])], [1])
+        self.assertEqual(lost([other, caption + figure.replace("290", "190")]), [])
+
     def test_english_without_code_or_proper_names(self):
         self.assertTrue(qa._english("中文。" + PROSE))
         self.assertFalse(
@@ -178,8 +194,50 @@ class QualityTests(unittest.TestCase):
         label = line("Motion after the external perturbation", y=705)
         body = line("An independent sentence crosses the picture")
         self.assertFalse(self.check([picture + label], [picture + label]))
+        changed = picture + line("Motion after a variable perturbation", y=705)
+        self.assertFalse(any(i.get("confirmed") for i in self.check([changed], [picture + label])))
+        crossing = picture + line("An independent sentence crosses the picture", x=370)
+        self.assertTrue(any(i.get("confirmed") for i in self.check([crossing])))
         issues = self.check([picture + label + body], [picture + label])
         self.assertIn("image_overlap", [i["kind"] for i in issues])
+        self.assertTrue(next(i for i in issues if i["kind"] == "image_overlap")["confirmed"])
+
+    def test_actual_text_overlap_vs_columns_and_duplicate_layer(self):
+        left = line("Left column contains enough regular text")
+        right = line("Right column contains enough regular text", x=320)
+        collide = line("Another line covering the first sentence", y=679)
+        table = line("A wide table row intrudes into next column", x=202)
+        issues = self.check([left + right, left + left, left + collide, table + right])
+        self.assertEqual([(i["page"], i["kind"]) for i in issues if i.get("confirmed")],
+                         [(3, "text_overlap"), (4, "text_overlap")])
+
+    def test_float_void_needs_adjacent_picture_in_same_column(self):
+        before = "".join(line("The new policy controls the aircraft.", y=y) for y in (695, 680, 665))
+        picture = "q 160 0 0 100 70 120 cm /Pic Do Q\n"
+        clean = before + "q 160 0 0 100 70 530 cm /Pic Do Q\n"
+        misplaced = before + picture
+        cases = [before, before + picture.replace("70 120", "360 120"),
+                 before + line("This begins a separate section", y=100)]
+        for page in cases:
+            with self.subTest(page=page):
+                baseline = clean if "/Pic" in page else before
+                self.assertFalse(any(i.get("confirmed") for i in self.check([page], [baseline])))
+        self.assertFalse(any(i.get("confirmed") for i in self.check([misplaced], [misplaced])))
+        issues = self.check([misplaced], [clean])
+        gap = next(i for i in issues if i["kind"] == "layout_gap")
+        self.assertTrue(gap["confirmed"])
+        self.assertGreater(gap["rect"][3] - gap["rect"][1], 0.4)
+
+    def test_caption_gap_and_real_clipping(self):
+        picture = "q 230 0 0 100 70 620 cm /Pic Do Q\n"
+        caption = "Figure 1: Policy results"
+        issues = self.check([
+            picture + line(caption, y=180),
+            line("The end of this equation is not visible", x=540),
+            "q 220 0 0 100 520 620 cm /Pic Do Q\n",
+        ], [picture + line(caption, y=600)])
+        self.assertEqual([(i["page"], i["kind"]) for i in issues if i.get("confirmed")],
+                         [(1, "caption_gap"), (2, "page_overflow"), (3, "page_overflow")])
 
     def test_sparse_cover_and_vanishing_body(self):
         full = "".join(line(PROSE, y=730 - 24 * n) for n in range(10))

@@ -1,6 +1,7 @@
 """Rendered PDF checks for the arXiv translation worker (stdlib + Poppler)."""
 
 from collections import Counter
+import hashlib
 from pathlib import Path
 import re
 import resource
@@ -55,17 +56,18 @@ def _ink(data):
         page = data[start : start + w * h]
         start += w * h
         occupied = sum(p < 245 for p in page) / (w * h)
-        gap = 0
+        gaps = []
         for left, right in ((0.05, 0.49), (0.51, 0.95)):
             hits = []
             for y in range(int(h * 0.06), int(h * 0.95)):
                 strip = page[y * w + int(w * left) : y * w + int(w * right)]
                 if sum(p < 245 for p in strip) >= 2:
                     hits.append(y)
-            # Exclude a lone running header or page number.
-            for a, b in zip(hits[3:-4], hits[4:-3]):
-                gap = max(gap, (b - a - 1) / h)
-        yield occupied, gap
+            # Preserve the position and column for the float check below.
+            for a, b in zip(hits, hits[1:]):
+                if (b - a - 1) / h > 0.32:
+                    gaps.append((left, (a + 1) / h, right, b / h))
+        yield occupied, gaps
 
 
 def _overlaps(image, line):
@@ -76,6 +78,40 @@ def _overlaps(image, line):
     return (
         dx > 0 and dy > 0 and area > 0 and picture >= 0.001 and dx * dy >= 0.30 * area
     )
+
+
+def _same_column(a, b):
+    return min(a[2], b[2]) - max(a[0], b[0]) > 0.06
+
+
+def _text_collision(lines):
+    # Poppler can split a line into runs, especially near formulas and links.
+    # Only compare substantial runs sharing at least half a line's height.
+    active = []
+    for box, text in sorted(set(lines), key=lambda item: (item[0][1], item[0], item[1])):
+        active = [(b, t) for b, t in active if b[3] > box[1]]
+        for other, previous in active:
+            height = max(other[3] - other[1], box[3] - box[1])
+            dy = min(other[3], box[3]) - box[1]
+            dx = min(other[2], box[2]) - max(other[0], box[0])
+            if previous != text and dy > 0.5 * height and dx > 0.022:
+                return (max(other[0], box[0]), box[1], min(other[2], box[2]), box[1] + dy)
+        active.append((box, text))
+
+
+def _float_gap(gaps, images, lines, captions):
+    # Require the blank strip to actually border the float, in the same column.
+    for gap in sorted(gaps, key=lambda b: b[3] - b[1], reverse=True):
+        before = any(_same_column(b, gap) and abs(b[3] - gap[1]) < 0.025 for b, _ in lines)
+        for image in images:
+            if not _same_column(image, gap) or image[3] - image[1] < 0.04:
+                continue
+            if before and abs(image[1] - gap[3]) < 0.035:
+                return ("layout_gap", gap)
+            if abs(image[3] - gap[1]) < 0.035 and any(
+                _same_column(c, gap) and abs(c[1] - gap[3]) < 0.025 for c in captions
+            ):
+                return ("caption_gap", gap)
 
 
 def _english(text):
@@ -103,8 +139,13 @@ def _english(text):
 
 def _layout(pdf):
     xml = _poppler(pdf, "pdftohtml", "-xml", "-stdout", "-dataurls", "-zoom", "1")
+    # Both PDFs come from the same TeX project. Identify an unchanged
+    # raster even when it moved or was scaled to fit the column.
+    def fingerprint(match):
+        digest = hashlib.sha256(memoryview(xml)[match.start():match.end()]).hexdigest()
+        return b' fingerprint="' + digest.encode() + b'"'
     try:
-        pages = ET.fromstring(re.sub(rb' src="data:[^"]*"', b"", xml)).findall("page")
+        pages = ET.fromstring(re.sub(rb' src="data:[^"]*"', fingerprint, xml)).findall("page")
     except ET.ParseError as exc:
         raise ValueError("PDF 页面结构无法解析。") from exc
     if not pages:
@@ -132,11 +173,17 @@ def _read_pages(pdf, visual):
             x, y = float(e.get("left")) / w, float(e.get("top")) / h
             return x, y, x + float(e.get("width")) / w, y + float(e.get("height")) / h
 
-        images = [box(n) for n in page.findall("image")]
+        rasters = [(n.get("fingerprint"), box(n)) for n in page.findall("image")]
+        images = [b for _, b in rasters]
         images = [b for b in images if (b[2] - b[0]) * (b[3] - b[1]) >= 0.001]
         body, all_lines = [], []
-        overlap = set()
-        outside = clipped = False
+        overlap = {}
+        lines, figure_labels = [], []
+        outside = None
+        clipped = None
+        for image in images:
+            if min(image[:2]) < -0.025 or max(image[2:]) > 1.025:
+                outside = clipped = image
         for node in page.findall("text"):
             line = "".join(node.itertext()).strip()
             if not line:
@@ -156,15 +203,24 @@ def _read_pages(pdf, visual):
             if not refs:
                 body.append(line)
             b = box(node)
+            if re.match(r"^(?:Fig(?:ure)?\.?|图)\s*(?:\d+|[IVXLCDM]+)\s*[:：.．]", line, re.I):
+                figure_labels.append(b)
             if len(line) > 1 and (min(b[:2]) < -0.01 or max(b[2:]) > 1.01):
-                outside = True
-                if b[2] < 0 or b[3] < 0 or b[0] > 1.01 or b[1] > 1.01:
-                    clipped = True
+                outside = b
+                if min(b[:2]) < -0.015 or max(b[2:]) > 1.015:
+                    clipped = b
             if b[2] - b[0] > 0.14 and (
                 len(line) >= 24 or len(re.findall("[一-鿿]", line)) >= 9
             ):
-                if any(_overlaps(img, b) for img in images):
-                    overlap.add("".join(line.split()))
+                if 0.06 <= b[1] <= 0.94 and b[3] > b[1]:
+                    lines.append((b, line))
+                for image in images:
+                    if _overlaps(image, b):
+                        # Labels embedded in figures can move together with a
+                        # float. Crossing its boundary is stronger evidence.
+                        crosses = b[0] < image[0] - 0.02 or b[2] > image[2] + 0.02
+                        overlap["".join(line.split())] = (b, crosses)
+                        break
         full = "\n".join(all_lines)
         prose = "\n".join(body)
         amount = len(re.findall(r"[A-Za-z]{2,}", prose)) + 0.55 * len(
@@ -178,19 +234,22 @@ def _read_pages(pdf, visual):
         ):
             kind = "图" if match[1].lower().startswith(("f", "图")) else "表"
             captions.add(kind + match[2].upper())
-        occupied, gap = pixels[i] if visual else (None, None)
+        occupied, gaps = pixels[i] if visual else (None, [])
         result.append(
             dict(
                 text=full,
                 body=prose,
                 amount=amount,
                 images=len(images),
+                rasters=rasters,
                 captions=captions,
                 overlap=overlap,
                 outside=outside,
                 clipped=clipped,
                 ink=occupied,
-                gap=gap,
+                gap=max((b[3] - b[1] for b in gaps), default=0),
+                float_gap=_float_gap(gaps, images, lines, figure_labels),
+                collision=_text_collision(lines),
             )
         )
     return result
@@ -255,6 +314,10 @@ def _assess(source, translated, same_cover=False):
                 finding(
                     "sparse_cover", number, "原稿和译文首页均仅有相同的短标题，请核对。"
                 )
+            elif number == len(translated) and number > 1 and any(
+                c.isalpha() for c in p["text"]
+            ):
+                finding("sparse_page", number, "末页仅有少量文字。")
             else:
                 finding(
                     "blank_cover" if number == 1 else "blank_page",
@@ -272,22 +335,55 @@ def _assess(source, translated, same_cover=False):
                 )
             elif number < len(translated):
                 finding("sparse_page", number, "本页仅有少量文字，请检查意外分页。")
-        if p["gap"] > 0.32:
+        float_gap = p["float_gap"]
+        if float_gap:
+            kind, rect = float_gap
+            existing = any(
+                original["float_gap"] and original["float_gap"][0] == kind and (
+                    p["captions"] & original["captions"]
+                    or (i == number and not (p["captions"] or original["captions"]))
+                )
+                for i, original in enumerate(source, 1)
+            )
+            finding(
+                kind,
+                number,
+                ("图片与图题之间" if kind == "caption_gap" else "图片上方")
+                + "连续留白约 %.0f%% 页高。" % (100 * (rect[3] - rect[1])),
+                confirmed=not existing, rect=rect,
+            )
+        elif p["gap"] > 0.32:
             finding(
                 "layout_gap",
                 number,
                 "栏内连续留白约 %.0f%% 页高，请核对图表位置。" % (100 * p["gap"]),
             )
-        if p["overlap"] - original_labels:
-            finding(
-                "image_overlap", number, "正文行与图像框重叠，可能是图内文字，请核对。"
+        new = p["overlap"].keys() - original_labels
+        if new:
+            rect, crosses = max(
+                (p["overlap"][line] for line in new), key=lambda item: (item[1], item[0])
             )
+            # A renamed label in place is not sufficient evidence. Look for
+            # text crossing a border or an extra line over the same figure.
+            strong = crosses or (
+                number <= len(source)
+                and source[number - 1]["images"] == p["images"]
+                and len(p["overlap"]) > len(source[number - 1]["overlap"])
+            )
+            finding(
+                "image_overlap", number,
+                "正文与图像框重叠。" if strong else "可能是图内文字，请核对。",
+                rect=rect, confirmed=strong and 0.06 <= rect[1] <= 0.94,
+            )
+        if p["collision"]:
+            finding("text_overlap", number, "正文行相互覆盖。", confirmed=True, rect=p["collision"])
         if p["outside"]:
             finding(
                 "page_overflow",
                 number,
-                "检测到文字越过纸张边界，检查宽公式、表格和图片。",
+                "检测到内容越过纸张边界，检查宽公式、表格和图片。",
                 "error" if p["clipped"] else "warning",
+                confirmed=bool(p["clipped"]), rect=p["clipped"] or p["outside"],
             )
         contexts = Counter(_question_contexts(p["text"]))
         if contexts:
@@ -344,6 +440,20 @@ def _assess(source, translated, same_cover=False):
             if not answer["images"] and answer["originalImages"] >= 3
             else "warning",
         )
+
+    # A different image encoding, reflow or tiling is not proof of loss.
+    # Require a uniquely identifiable, substantial figure to have vanished
+    # without any newly introduced image data elsewhere in the manuscript.
+    original = Counter(k for p in source for k, _ in p["rasters"] if k)
+    current = Counter(k for p in translated for k, _ in p["rasters"] if k)
+    if original - current and not (current - original):
+        for number, p in enumerate(source, 1):
+            for key, rect in p["rasters"]:
+                if not key or original[key] != 1 or current[key]:
+                    continue
+                if (rect[2] - rect[0]) * (rect[3] - rect[1]) >= 0.03:
+                    finding("image_loss", None, f"原稿第 {number} 页的图片在整份译稿中消失。",
+                            confirmed=True, originalPage=number, rect=rect)
 
     def captions(rows):
         return set().union(*(p["captions"] for p in rows))
@@ -406,10 +516,14 @@ def _assess(source, translated, same_cover=False):
     return answer
 
 
-def audit(original, candidate):
-    source = _read_pages(original, False) if original else []
+def audit(original, candidate, verify_content=None):
     translated = _read_pages(candidate, True)
-    return _assess(source, translated, _same_sparse_cover(original, source, translated))
+    compare_gaps = any(p["float_gap"] for p in translated)
+    source = _read_pages(original, compare_gaps) if original else []
+    result = _assess(source, translated, _same_sparse_cover(original, source, translated))
+    if verify_content and source:
+        result["issues"].extend(verify_content(source, translated))
+    return result
 
 
 if __name__ == "__main__":

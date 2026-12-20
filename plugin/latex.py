@@ -722,7 +722,7 @@ def place_reference(original, text, source, end):
     return text, end
 
 
-def rebuild(main, segments, translations, fallbacks=None):
+def rebuild(main, segments, translations, fallbacks=None, captions=None):
     if not isinstance(translations, dict) or set(translations) != {
         s[3] for s in segments
     }:
@@ -746,6 +746,11 @@ def rebuild(main, segments, translations, fallbacks=None):
         line = 1
         lines = {}
         for a, b, text, original, key in grouped.get(p, []):
+            if captions is not None and re.search(
+                r"\\(?:sub)?caption(?:of\s*\{[^}]+\}|box)?\*?\s*(?:\[[^\]]*\]\s*)?\{\s*$",
+                s[max(a-500, 0):a],
+            ):
+                captions.add(key)
             inserted = (
                 s[a:b]
                 if text == original
@@ -1031,29 +1036,34 @@ def compile_pdf(main, src, out, dest, origins, targets, task=None):
     if not pdf.startswith(b"%PDF-") or b"%%EOF" not in pdf[-1024:]:
         raise ValueError("生成的 PDF 不完整。")
     (out / "result.pdf").replace(dest)
-    unresolved = bool(
-        re.search(
-            r"undefined (?:references|citations)|(?:Citation|Reference) .{0,150}undefined|multiply defined",
-            log,
-        )
-    )
     issues = list(problems(log, origins, targets))
-    if unresolved or rerun:
-        issues.append(
-            issue("references", "引用未解析、标签重复或多轮编译后编号仍未稳定。")
-        )
-    missing = log.count("Missing character:")
-    if missing:
-        issues.append(issue("glyphs", f"有 {missing} 处缺字。"))
+    issues.extend(compiler_findings(log, rerun))
     return {
         "ok": True,
         "issues": issues,
-        "unresolved": unresolved or rerun,
+        "unresolved": any(i["kind"] == "references" and i["confirmed"] for i in issues),
         "numbers": references((out / "scholar.aux").read_text(errors="replace")),
         "overfull": log.count("Overfull "),
-        "missingGlyphs": missing,
+        "missingGlyphs": sum(i["count"] for i in issues if i["kind"] == "glyphs" and i["confirmed"]),
         "passes": cycle + 1,
     }
+
+
+def compiler_findings(log, rerun):
+    # A rerun hint, including one caused by a table of contents, is not an
+    # unresolved citation. Preserve the hint without launching a repair.
+    if re.search(r"undefined (?:references|citations)|(?:Citation|Reference) .{0,150}undefined", log):
+        yield issue("references", "编译后仍有未解析的引用。", confirmed=True)
+    elif rerun or "multiply defined" in log:
+        yield issue("references", "标签重复或编译器仍提示重新排版。", severity="warning", confirmed=False)
+    missing = re.findall(r"Missing character:([^\n]*)", log)
+    if missing:
+        # XeTeX also reports zero-width formatting marks as missing glyphs.
+        points = [int(c, 16) for line in missing for c in re.findall(r"\(U\+([0-9A-Fa-f]{4,6})\)", line)]
+        visible = sum(c <= 0x10ffff and unicodedata.category(chr(c))[0] not in "CZ" for c in points)
+        count = visible + max(0, len(missing) - len(points))
+        yield issue("glyphs", f"有 {count} 处可见字符缺失。" if count else "排版日志仅报告不可见字符缺失。",
+                    count=count, confirmed=bool(count), severity="error" if count else "warning")
 
 
 def references(aux):
@@ -1071,6 +1081,34 @@ def references(aux):
         order[section] += 1
         numbers[f"biblatex:{section}:{key}"] = str(order[section])
     return numbers
+
+
+def numbering_findings(before, after):
+    if before == after:
+        return
+    lost = sorted(key for key, value in before.items()
+                  if key not in after or value and not after[key].strip())
+    if lost:
+        yield issue("numbering", f"原稿的 {len(lost)} 个标签或引用键在译稿中缺失或编号为空，含 "
+                    + "、".join(lost[:4])[:210], confirmed=True, keys=lost[:4])
+
+    # Printed figure, section and equation numbers can overlap, even within
+    # the same chapter. A newly merged numeric bibliography entry is distinct.
+    owners = {}
+    conflicts = set()
+    for key in before.keys() & after.keys():
+        value = after[key]
+        if key.startswith("bibcite:") and value.isdecimal() and before[key].isdecimal():
+            other = owners.setdefault(value, key)
+            if before[key] != before[other]:
+                conflicts.update((key, other))
+    if conflicts:
+        example = sorted(conflicts)[:4]
+        yield issue("numbering", "原稿中不同的文献在译稿中共用编号，含 "
+                    + "、".join(example)[:210], confirmed=True, keys=example)
+    if not lost and not conflicts:
+        yield issue("numbering", "标签或引文编号顺序与原稿不同，未发现缺失或新冲突。",
+                    severity="warning", confirmed=False)
 
 
 def issue(kind, message, **data):
@@ -1122,7 +1160,21 @@ def copied_prose(segments, translations):
     for path, _, _, key, source in segments:
         text = translations[key]
         # Ignore typographic spacing, but not Chinese added by the translator.
-        if source.split() != text.split() or re.search("[一-龥]", source):
+        if re.search("[一-龥]", source):
+            previous = None
+            continue
+        if source.split() != text.split():
+            # A translated heading can hide a whole copied paragraph in the
+            # same block. Require a verbatim passage from this specific source.
+            original = "".join(source.split())
+            for fragment in re.split(r"[\u3400-\u9fff]+", text):
+                words = list(re.finditer(r"\b[a-z]{2,}\b", fragment))
+                if len(words) < 18 or len({m[0] for m in words} & connectors) < 3:
+                    continue
+                passage = "".join(fragment[words[0].start():words[-1].end()].split())
+                if passage in original:
+                    copied.add(key)
+                    break
             previous = None
             continue
         # Proper names, acronyms, and lists of symbols can legitimately survive
@@ -1140,7 +1192,7 @@ def copied_prose(segments, translations):
     return copied
 
 
-def check_prose(segments, translations, units=()):
+def check_prose(segments, translations, units=(), captions=()):
     # An echoed English paragraph can be valid TeX but still untranslated.
     copied = copied_prose(segments, translations)
     # Chinese word order can shift a number or clause across an inline reference.
@@ -1157,9 +1209,15 @@ def check_prose(segments, translations, units=()):
     for path, _, _, key, source in segments:
         text = translations[key]
         group, whole, translated = grouped.get(key, (key, source, text))
-        if key in copied:
+        # Captions are shorter than paragraphs. Only count an unchanged
+        # descriptive caption, leaving names and acronyms alone.
+        echoed_caption = (key in captions and source.split() == text.split()
+                          and not re.search("[一-龥]", source)
+                          and len(re.findall(r"\b[a-z]{3,}\b", source)) >= 3)
+        if key in copied or echoed_caption:
             yield issue(
-                "untranslated_segment", path.name + " 中有英文正文原样返回。", id=key
+                "untranslated_segment", path.name + (" 中有图表题未翻译。" if echoed_caption else " 中有英文正文原样返回。"),
+                id=key, confirmed=True
             )
         elif key == group and len(re.findall(r"[a-zA-Z]{2,}", whole)) >= 8 and (
             not re.search("[一-龥]", translated)
@@ -1195,6 +1253,42 @@ def check_prose(segments, translations, units=()):
                 id=key,
                 severity="warning",
             )
+
+
+def rendered_losses(source, candidate, segments, translations, fallbacks, captions):
+    """Match the expected Chinese text to the *entire* PDF, after reflow.
+
+    A source segment may be in a disabled branch or an unused macro. Confirm
+    it was rendered in the baseline before treating absence as evidence.
+    """
+    def normalized(text, pattern):
+        return re.sub(pattern, "", unicodedata.normalize("NFKC", text)).lower()
+
+    def probes(text, width):
+        mid = (len(text) - width) // 2
+        return (text[:width], text[mid:mid+width], text[-width:])
+
+    english = [normalized(p["text"], "[^A-Za-z]") for p in source]
+    chinese = normalized("".join(p["text"] for p in candidate), "[^一-鿿]")
+    for path, _, _, key, original in segments:
+        if key in fallbacks:
+            continue
+        caption = key in captions
+        target_width, source_width = (4, 8) if caption else (8, 20)
+        expected = normalized(translations[key], "[^一-鿿]")
+        if len(expected) < 3 * target_width or any(sample in chinese for sample in probes(expected, target_width)):
+            continue
+        raw = normalized(original, "[^A-Za-z]")
+        if len(raw) < 3 * source_width:
+            continue
+        marks = probes(raw, source_width)
+        hits = [i for i, page in enumerate(english, 1) if all(sample in page for sample in marks)]
+        if len(hits) != 1:
+            continue
+        label = "图表题" if caption else "正文"
+        yield issue("caption_loss" if caption else "body_loss",
+                    f"{path.name} · 原稿第 {hits[0]} 页的{label}在译稿全文均未找到对应译文，请检查排版。",
+                    id=key, originalPage=hits[0], confirmed=True)
 
 
 def problems(log, origins, targets):
@@ -1272,7 +1366,8 @@ def baseline_stem(selected_main):
 
 def compiled_report(root, main, paths, segments, translations, workspace, mode, selected_main=None, task=None):
     fallbacks = {}
-    origins = rebuild(main, segments, translations, fallbacks)
+    captions = set()
+    origins = rebuild(main, segments, translations, fallbacks, captions)
     notices = [
         issue("inline_fallback", f"{p.name} · 第 {n} 段暂用原文。{fallbacks[k]}。", id=k)
         for n, (p, _, _, k, _) in enumerate(segments, 1) if k in fallbacks
@@ -1323,27 +1418,17 @@ def compiled_report(root, main, paths, segments, translations, workspace, mode, 
         baseline = json.loads(saved.read_text())
         if shasum != baseline["sha"]:
             raise ValueError("源文件已变更，请重新预检。")
-        if numbers != baseline["numbers"]:
-            changed = [
-                key
-                for key in sorted(numbers.keys() | baseline["numbers"].keys())
-                if numbers.get(key) != baseline["numbers"].get(key)
-            ]
-            report["issues"].append(
-                issue(
-                    "numbering",
-                    f"有 {len(changed)} 个编号与原稿不一致，含 "
-                    + "、".join(changed[:4])[:210],
-                )
-            )
+        report["issues"].extend(numbering_findings(baseline["numbers"], numbers))
     report["issues"][:0] = notices
-    report["issues"].extend(i for i in check_prose(segments, translations) if i.get("id") not in fallbacks)
+    report["issues"].extend(i for i in check_prose(segments, translations, captions=captions)
+                            if i.get("id") not in fallbacks)
     report["segments"] = len(segments)
     if candidate.exists():
         # Use the same sources and toolchain for both sides of the layout audit.
         try:
             baseline_pdf = reference if saved.exists() and reference.is_file() else None
-            rendered = audit(baseline_pdf, candidate)
+            rendered = audit(baseline_pdf, candidate, verify_content=lambda source, target:
+                             rendered_losses(source, target, segments, translations, fallbacks, captions))
             if baseline_pdf:
                 rendered["reference"] = "baseline"
         except Exception:
@@ -1352,7 +1437,7 @@ def compiled_report(root, main, paths, segments, translations, workspace, mode, 
         report.update(rendered)
         # An active balance output routine may silently discard queued floats.
         if report["unresolved"] or any(
-            i["kind"]
+            i.get("confirmed") is not False and i["kind"]
             in ("blank_page", "caption_loss", "numbering", "vertical_overflow")
             for i in report["issues"]
         ):
