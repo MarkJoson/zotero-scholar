@@ -19,6 +19,7 @@
   const instruction="Scholar · 修复排版。用 scholar_repair_report 读取诊断，按需用 scholar_repair_read 查看具体目标。"+
     (S.projects?.guidance || "")+"如果故障源自模板或依赖，可在工程副本中修复，保持原文和译段标识稳定。用 project check 验证原稿后用 repair_apply 提交空 edits 试排中文版，再用 repair_decide 选择结果。"+
     "你是修复 Agent。表格内容、图内文字、公式、定义和定理陈述有意保留原文，不视作漏译，图题和表题需要翻译。不要为核对数值反复补译。报告只提供线索。用 scholar_translation_read 按关键词、编号或分页查阅全部原文和译文，包括未标记的段落。"+
+    "先处理所有 inline_fallback 和确实漏译的正文，逐项比对原文与候选。引用键错误、漏掉或重复的公式优先在现有译文上直接修正，切勿重译整篇。明确告知用户仍暂用原文的段落数量与原因。"+
     "需要改译时可用 scholar_translation_draft 把指定 id 和具体要求委托给翻译 Agent。它使用独立翻译接口并返回候选，切勿反复抽取候选。"+
     "审查后再用 scholar_repair_apply 提交。用户只询问时报告发现即可，不要修改。"+
     "保留原有格式、事实、公式、引用和全部数字。优先采用对应布局动作；译文仅可修正漏译或调整措辞。"+
@@ -87,6 +88,8 @@
       return {paper:job.ctx?.title,arxiv:job.opts?.arxiv,main:job.opts?.main,segments:segments.length,translationRequests:job.translation?.requests,
         pages:current.pages,originalPages:current.originalPages,overfull:current.overfull,compiler:current.compiler,
         unresolved:current.unresolved,missingGlyphs:current.missingGlyphs,error:current.error,total:problems.length,
+        fallbackIds:problems.filter(i=>i.kind==="inline_fallback").map(i=>i.id),
+        untranslatedIds:S.untranslatedIds(current),
         issues:problems.slice(offset,end).map(({id,kind,message,page,severity,overflowPt})=>
           ({id,kind,page,severity,overflowPt,message:String(message||"").slice(0,300)})),
         layoutTargets:targets.slice(offset,end).map(({id,kind,actions,file,startLine,endLine})=>
@@ -222,7 +225,7 @@
       const response=await S.agentTurn(job,{
         agent:"repair",mirror:session,progress,tools:S.agents.tools("repair"),prompt:instruction,
         label:job.opts?.arxiv && "修复 · "+job.opts.arxiv,
-        goal:hint || "检查并修复译稿排版",
+        goal:hint || (issues().some(i=>i.kind==="inline_fallback")?"修正 PDF 中退回原文的段落，复编并核对剩余漏译、公式和引用，再检查排版":"检查并修复译稿排版"),
         request:{hint,priorMessages:job.handoff},
         workspace:()=>({invoke,busy:()=>!!working})
       });

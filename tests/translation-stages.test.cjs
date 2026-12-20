@@ -507,3 +507,48 @@ test("source resume after lost live job binds only its own original repair sessi
   await resumed.done;
   assert.equal(resumed.error,undefined);
 });
+
+test("unrendered translations stay visible until the adopted PDF really uses the correction",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.model="working";
+  state.worker=({mode})=>mode==="compile" && {pdfReady:true,pages:2,issues:[
+    {id:"b-1",kind:"inline_fallback",severity:"error",message:"第 1 段暂用原文。缺少 $x$。"}]};
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  const {message,thread}=job,info=message.study;
+  assert.ok(info.result);
+  assert.equal(info.status,"1 段未译");
+  assert.match(info.summary,/缺少 \$x\$/);
+  assert.equal(info.samples.inline_fallback.translation,"原译");
+  assert.deepEqual((await S.editions.load(info)).fallbacks,["b-1"]);
+  S.forgetStudy(message);
+  state.adopt=true;
+  const repaired=S.recompile({...ctx,session:thread},info,"修复漏译");
+  await repaired.done;
+  assert.equal(repaired.message.study.status,"已完成");
+  assert.notEqual(repaired.message.study.result,info.result);
+  assert.deepEqual((await S.editions.load(repaired.message.study)).fallbacks,[]);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+  assert.equal(calls.filter(c=>c==="source").length,1);
+});
+
+test("a reused attachment keeps its warning and improved local typesetting creates a new revision",async()=>{
+  const {S,ctx,opts,state,calls,attachments}=fixture();
+  state.worker=({mode})=>mode==="compile" && {pdfReady:true,pages:2,issues:[
+    {id:"b-1",kind:"inline_fallback",severity:"error",message:"未采用旧译文"}]};
+  const original=S.startStudy(ctx,"full",{...opts,repair:false});
+  await original.done;
+  const reused=S.startStudy(ctx,"full",opts);
+  await reused.done;
+  assert.equal(reused.message.study.status,"1 段未译");
+  assert.match(reused.message.study.summary,/未采用旧译文/);
+  assert.equal(attachments.length,1);
+  state.worker=({mode})=>mode==="compile" && {pdfReady:true,pages:2,issues:[
+    {kind:"untranslated",severity:"warning",page:2,message:"图内仍有英文"}]};
+  calls.length=0;
+  const local=S.recompile({...ctx,session:original.thread},original.message.study,"",true);
+  await local.done;
+  assert.equal(local.message.study.status,"已完成");
+  assert.equal(attachments.length,2);
+  assert.deepEqual(calls,["workspace","baseline","compile","publish:%PDF-base"]);
+});

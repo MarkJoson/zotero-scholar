@@ -380,7 +380,9 @@ async function typeset(job,dir,cacheDir,api){
     if(job.opts.saved){
       job.update("复用已有译文，不重新调用翻译服务");
       if(job.opts.baseEdition){
-        ({zh,layout,segments}=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,job.opts.baseEdition))));
+        const base=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,job.opts.baseEdition)));
+        ({zh,layout,segments}=base);
+        job.previousOmissions=base.report?S.untranslatedIds(base.report):base.fallbacks;
       }else{
         ({segments}=await engine(job,dir,"saved"));
         zh=JSON.parse(await IOUtils.readUTF8(path(dir,"zh.json")));
@@ -398,6 +400,10 @@ async function typeset(job,dir,cacheDir,api){
   }
   check(job);
   const report=await compileTranslated(job,dir,segments,zh,api,layout,blockCache,restored);
+  if(job.previousOmissions?.length){
+    const remaining=S.untranslatedIds(report);
+    job.recoveredText=remaining.length<job.previousOmissions.length && remaining.every(id=>job.previousOmissions.includes(id));
+  }
   job.caption="LaTeX 中文版"+(report.pages?" · "+report.pages+" 页":"");
 }
 S.translationDirectory=(parent,id,item)=>path(Zotero.Profile.dir,"scholar-translations",parent.libraryID+"-"+parent.key,
@@ -452,7 +458,12 @@ S.translatePaper=async(job,api)=>{
       }else if(previous && await previous.fileExists()){
         const receipt=S.store.allSessions().flatMap(s=>s.messages).find(m=>m.study?.edition &&
           m.study.library===parent.libraryID && m.study.parent===parent.key && m.study.result===previous.key);
-        if(receipt)Object.assign(job.message.study,{edition:receipt.study.edition,projectId:receipt.study.projectId || receipt.study.id});
+        if(receipt){
+          const {edition,projectId,id,samples,untranslated,summary}=receipt.study;
+          Object.assign(job.message.study,{edition,projectId:projectId || id});
+          job.samples=samples;
+          job.reused={untranslated,summary};
+        }
         job.caption="已复用同一来源的中文附件";job.result=previous;return;
       }
       else if(previous)throw Error("同名译文附件缺失，请先同步或移除失效附件。");
@@ -481,7 +492,7 @@ S.translatePaper=async(job,api)=>{
       }
       await typeset(job,dir,cacheDir,api);
       if(flow.row("source").state==="choice")return;
-      if(previous && opts.saved && !opts.restart && !job.layoutChanged && (job.reviewOnly || job.repair?.status!=="idle")){
+      if(previous && opts.saved && !opts.restart && !job.layoutChanged && !job.recoveredText && (job.reviewOnly || job.repair?.status!=="idle")){
         job.result=previous;job.caption="保留原有中文 PDF";return;
       }
     }else{

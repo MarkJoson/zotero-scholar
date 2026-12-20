@@ -474,7 +474,10 @@ S.studyDock=ctx=>{
       head.append(button("取消","close",clearPlan));
       setup();return;
     }
-    const status=job?taskStatus(job):info.repairError?"等待处理":info.status==="进行中"?"已中断":info.status;
+    const omissions=info.untranslated ?? !!info.samples?.inline_fallback;
+    const status=job?taskStatus(job):info.repairError?"等待处理":info.status==="进行中"?"已中断":
+      omissions && info.status==="已完成"?"部分未译":info.status;
+    if(omissions)sheet.dataset.error="true";
     const toggle=button(slot.collapsed?"展开":"收起","chevron",()=>{slot.collapsed=!slot.collapsed;render();});
     toggle.setAttribute("aria-expanded",String(!slot.collapsed));
     head.append(el("span","zs-task-state",status));
@@ -514,6 +517,11 @@ S.studyDock=ctx=>{
     const steps=info.stages;
     const canAct=!S.studyBusy(message);
     const retryAt=(stage,options)=>S.retryStudy(ctx,currentSession,message,stage,options);
+    if(canAct && info.result && info.mode==="tex" && info.edition && omissions){
+      body.append(el("div","zs-repair-error","部分段落在 PDF 中仍为原文。可复用已存译稿，仅修复漏译处。"));
+      action("修复漏译","edit",()=>S.recompile({...ctx,session:currentSession},info,
+        "仅修复暂用原文和原样返回的段落。优先修正已有译文的公式、引用和格式，复编并报告剩余漏译。"));
+    }
     function chooseMain(changing){
       const box=el("div","zs-work-card"),options=el("div","zs-main-list");
       box.append(el("strong","",changing?"更换 TeX 主文件":"哪一个文件是论文正文？"));
@@ -732,7 +740,7 @@ S.studyDock=ctx=>{
             group.append(el("summary","",(names[kind] || items[0].message)+" · "+items.length));
             for(const issue of items){
               const row=el("div","zs-diagnosis",(issue.page?"第 "+issue.page+" 页 · ":"")+issue.message);
-              if(issue.pair)row.append(el("small","","原文  "+issue.pair.source),el("div","","译文  "+issue.pair.translation));
+              if(issue.pair)row.append(el("small","","原文  "+issue.pair.source),el("div","",(kind==="inline_fallback"?"未采用的译文  ":"译文  ")+issue.pair.translation));
               if(issue.page && job.result)row.append(button("定位","page",()=>Zotero.Reader.open(job.result.id,{pageIndex:issue.page-1}),"","定位中"));
               group.append(row);
             }

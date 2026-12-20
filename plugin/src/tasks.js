@@ -16,6 +16,9 @@ function taskStatus(job){
   if(job.error && job.flow)return "等待处理";
   if(job.error)return job.missingKey?"待配置":/\b401\b/.test(job.error)?"HTTP 401":"未完成";
   if(job.message?.study?.stages?.[0]?.state==="choice")return "待选择";
+  const remaining=job.reused?.untranslated ?? S.untranslatedIds?.(job.report).length;
+  if(remaining)return remaining+" 段未译";
+  if(job.reused && job.samples?.inline_fallback)return "部分未译";
   if(job.cards?.some(c=>!c.item && !c.duplicate && (c.p || c.note)))return "待确认";
   if(job.cards?.some(c=>!c.duplicate && !c.p && !c.note))return "有未定位项";
   return "已完成";
@@ -74,7 +77,7 @@ S.reportText=m=>{
   const pairs=job?.report?.issues || [];
   const details=pairs.map(issue=>[
     issue.page?"第 "+issue.page+" 页":"",issue.message,
-    issue.pair?"\n原文  "+issue.pair.source+"\n译文  "+issue.pair.translation:""
+    issue.pair?"\n原文  "+issue.pair.source+(issue.kind==="inline_fallback"?"\n未采用的译文  ":"\n译文  ")+issue.pair.translation:""
   ].filter(Boolean).join(" "));
   if(!details.length)for(const pair of Object.values(info.samples || {}))
     details.push("原文  "+pair.source+"\n译文  "+pair.translation);
@@ -105,7 +108,8 @@ function checkpoint(job){
     info.requests={requests,initial,supplements,splits,retries,causes,saved,cached,inputChars};
   }
   Object.assign(info,{status:taskStatus(job),caption:job.caption || "",result:job.result?.key,
-    phase:job.phase,baseEdition:job.opts.baseEdition,saved:job.opts.saved,localOnly:job.opts.localOnly,summary:digest(job.report),samples:job.samples,error:job.error,
+    untranslated:job.reused?.untranslated ?? (job.report && S.untranslatedIds?.(job.report).length),
+    phase:job.phase,baseEdition:job.opts.baseEdition,saved:job.opts.saved,localOnly:job.opts.localOnly,summary:job.reused?.summary || digest(job.report),samples:job.samples,error:job.error,
     repairError:job.repairError,layoutNote:job.layoutNote,balanceAvailable:job.balanceAvailable,warning:job.warning,
     arxiv:job.opts.arxiv,failed:!!job.error,role:job.flow?.key==="repair" || job.repair?"oc":job.authRole || job.task.role});
   S.store.touch();
