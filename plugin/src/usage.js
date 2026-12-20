@@ -20,7 +20,7 @@ function add(to,from){
 }
 // Chat completion details are included in the parent counts. OpenCode v2
 // reports disjoint buckets, including cache writes and reasoning.
-function record(owner,kind,raw,scope){
+function record(owner,kind,raw,scope,onContextInput){
   if(!owner || !Object.hasOwn(labels,kind))return;
   const oc=kind==="opencode";
   const read=oc?raw?.cache?.read:raw?.prompt_tokens_details?.cached_tokens ?? raw?.prompt_cache_hit_tokens;
@@ -29,6 +29,7 @@ function record(owner,kind,raw,scope){
   const input=oc?count(raw?.input)+count(read)+write:raw?.prompt_tokens;
   const output=oc?count(raw?.output)+count(reasoning):raw?.completion_tokens;
   const split=valid(input) && valid(output);
+  onContextInput?.(split && input>0?input:null);
   const total=!oc && valid(raw?.total_tokens)?raw.total_tokens:split?input+output:0;
   const row=clean();
   if(!total || !valid(total))row.missing++;
@@ -42,7 +43,7 @@ function record(owner,kind,raw,scope){
 }
 // A preview and the final GET may contain the same completed steps. Only
 // accept steps from the prompt already matched by readTurn.
-function turn(owner,scope){
+function turn(owner,scope,onContextInput){
   const seen=new Set();
   return (messages,final)=>{
     for(const [index,m] of messages.entries()){
@@ -50,7 +51,7 @@ function turn(owner,scope){
       if(m.type!=="assistant" || seen.has(id))continue;
       if(!final && (!m.finish || !m.tokens || !(m.tokens.input || m.tokens.output)))continue;
       seen.add(id);
-      record(owner,"opencode",m.tokens,scope);
+      record(owner,"opencode",m.tokens,scope,onContextInput);
     }
   };
 }

@@ -1633,13 +1633,15 @@
       const hint = el('div','zs-pinned-hint','更改范围后从新上下文提问');
       pinnedEl.append(head,list,hint);
     }
-    function updateUsage(usage) {
-      const key=JSON.stringify(usage);
+    function updateUsage(usage,session) {
+      const extras=S.memory?.describe(session) || [];
+      const key=JSON.stringify([usage,extras]);
       if(key===usageData)return;
       usageData=key;
       const info=S.usage?.describe(usage);
       show(usageWrap,!!info);
       if(!info)return;
+      info.lines.push(...extras);
       setText(usageBadge,info.badge);
       usageBadge.setAttribute("aria-label",info.lines.map(row=>row.slice(0,2).join(" ")).join("，"));
       clearNode(usageDetail);
@@ -1648,7 +1650,7 @@
       }
     }
     function updateComposer(session) {
-      updateUsage(session.usage);
+      updateUsage(session.usage,session);
       lanes=S.guidance?.choices(session) || [];
       const task=api.study?.taskId?.();
       if(task)lanes.sort((a,b)=>Number(b.jobId===task)-Number(a.jobId===task));

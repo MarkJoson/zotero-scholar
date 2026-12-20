@@ -188,7 +188,7 @@
     } finally { accept(false);if(release)release();signal.removeEventListener("abort",interrupt); }
   }
 
-  async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research,onRequest,usageOwner,usageScope}) {
+  async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research,onRequest,usageOwner,usageScope,onContextInput}) {
     const url = new win.URL(config.ocURL);
     if (!["localhost","127.0.0.1","[::1]"].includes(url.hostname) || !["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
       throw new Error("OpenCode 只接受回环地址。");
@@ -221,7 +221,7 @@
       model={providerID,id:name.join("/")};
     }
     return v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router:config.router,history,protocol:config.protocol,
-      meter:usageOwner && S.usage?.turn(usageOwner,usageScope),
+      meter:usageOwner && S.usage?.turn(usageOwner,usageScope,onContextInput),
       onRequest:(id,system,input)=>onRequest?.(id,system,(system?"用户提问\n":"")+parts.at(-1)?.content,
         input===history?parts.length-1:0)});
   }
@@ -339,7 +339,7 @@
           else onDelta?.(piece);
         },value=>{if(value)usage=value;});
       }finally{
-        if(metered)S.usage.record(opts.usageOwner,opts.usageKind || "chat",usage,opts.usageScope);
+        if(metered)S.usage.record(opts.usageOwner,opts.usageKind || "chat",usage,opts.usageScope,opts.onContextInput);
       }
       if(!turn.calls.length)return turn.text;
       if(!available.size || turn.reason!=="tool_calls")throw Error("服务未完整返回工具请求，未执行。");

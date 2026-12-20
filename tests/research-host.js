@@ -36,6 +36,25 @@
    }
    root.querySelector('.zs-lab [aria-label="关闭研究工具"]').click();
    expect(root.querySelector(".zs-lab").hidden,"closed cleanly");
+   S.lab.open(ctx,"memory");
+   const pref=S.memory.save(ctx,session,{scope:"paper",kind:"preference",topic:"MIME",text:"保留缩写 MIME"});
+   expect((await invoke("memory",{action:"list"})).records.some(r=>r.id===pref.id),"paper memory visible");
+   const config=S.config,generate=S.generate,requests=[];
+   S.config=()=>({...config(),baseURL:"https://fixture.invalid/v1",model:"mock",chatMissingKey:false});
+   S.generate=async opts=>{
+     requests.push(opts.messages[0].content);
+     S.usage.record(opts.usageOwner,"chat",{prompt_tokens:90,completion_tokens:10},undefined,opts.onContextInput);
+     return "测试回答";
+   };
+   await ctx.view.act("send","概括研究动机");
+   expect(requests[0]?.includes("保留缩写 MIME"),"reader sent explicit preference");
+   S.memory.mutate(ctx,pref,"forget");
+   S.memory.setCompression(session,true);
+   await ctx.view.act("send","介绍实验");
+   expect(requests.length===2 && !requests[1].includes("保留缩写 MIME"),"forgotten memory excluded");
+   expect(session.messages.at(-1).contextUsage?.input===90 && session.usage.chat.total===200,"last request separate from total");
+   expect(root.querySelector(".zs-usage-detail")?.textContent.includes("上限未知") || root.textContent.includes("上限未知"),"context usage panel");
+   S.config=config;S.generate=generate;
    await S.store.flush();
    const raw=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
    expect(Object.values(raw.research.focus.marks)[0].question===saved.question,"position persisted");
