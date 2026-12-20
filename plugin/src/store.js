@@ -114,7 +114,7 @@
         message.guide.state = 'interrupted';
         changed = true;
       }
-      if (message.study?.status === '进行中') {
+      if (['进行中','写入中','撤销中','添加原文中'].includes(message.study?.status)) {
         message.study.status = '已中断';
         for(const step of message.study.stages || []){
           if(step.state==="running")step.state="waiting";
@@ -133,8 +133,10 @@
       }
       stopSteps(message.steps);
       stopSteps(message.toolEvents);
+      stopSteps(message.timeline);
+      stopSteps(message.study?.timeline);
       if (Array.isArray(message.study?.activity)) {
-        for (const turn of message.study.activity) stopSteps(turn?.steps);
+        for (const turn of message.study.activity) { stopSteps(turn?.steps); stopSteps(turn?.timeline); }
       }
       if (message.role !== 'assistant' || !message.partial) continue;
       message.text += '\n上次回复已中断';
@@ -190,6 +192,7 @@
       title: title,
       backend: backend,
       messages: messages,
+      ...(raw.papers?.length?{papers:S.papers.normalize(raw.papers)}:{}),
       archived: archived,
       status: status,
       draft: draft,
@@ -224,6 +227,7 @@
       composer = blank(raw.composer.backend, raw.composer.effort, usedIds);
       usedIds.push(composer.id);
       if (EFFORTS.includes(raw.composer.effort)) composer.effort = raw.composer.effort;
+      if(raw.composer.papers?.length)composer.papers=S.papers.normalize(raw.composer.papers);
       if (typeof raw.composer.draft === "string") composer.draft = raw.composer.draft;
     }
     if (active === null && !(composer && raw.active === null)) {
@@ -264,6 +268,7 @@
       title: session.title,
       backend: session.backend,
       messages: sanitizeValue(session.messages, 0, []),
+      ...(session.papers?.length?{papers:S.papers.normalize(session.papers)}:{}),
       archived: session.archived,
       status: session.status,
       draft: session.draft,
@@ -285,6 +290,7 @@
       if (project.composer) {
         const {backend,effort,draft} = project.composer;
         saved.composer = {backend,effort,draft};
+        if(project.composer.papers?.length)saved.composer.papers=S.papers.normalize(project.composer.papers);
       }
       defineOwn(projectsOut, key, saved);
     });
@@ -300,6 +306,7 @@
       if (!dirty || !statePath) return;
       dirty = false;
       try {
+        S.columns?.refresh();
         await IOUtils.writeUTF8(statePath, serializeState(), {
           tmpPath: statePath + ".tmp", flush: true
         });
@@ -542,11 +549,13 @@
       messages.push(sanitizeValue(source.messages[i], 0, []));
     }
     interruptTranscript(messages);
+    for(const m of messages)if(m.choice)delete m.choice.undo;
 
     const newId = makeId(collectIds());
     const forked = {
       id: newId,
       title: '分叉 · ' + source.title,
+      ...(source.papers?.length?{papers:S.papers.normalize(source.papers)}:{}),
       backend: source.backend,
       messages: messages,
       archived: false,
@@ -567,6 +576,7 @@
     project: project,
     // The controller needs stable references during streaming.
     liveProject: ensureProject,
+    entries: () => projects.entries(),
     allSessions: () => Array.from(projects.values()).flatMap(p=>p.sessions),
     compose, promote, createLive,
     create: create,

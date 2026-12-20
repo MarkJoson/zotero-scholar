@@ -674,6 +674,7 @@ test('a busy session resists destructive changes, and a persisted request recove
     endpoint:value=>value,config:()=>({baseURL:'https://example.invalid',model:'local'}),
     generate:async opts=>{opts.onDelta('半句');await gate.promise;return '完整回答';}
   });
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(STORE_FILE),'agent-turn.js'),'utf8'),sandbox);
   vm.runInContext(fs.readFileSync(path.join(path.dirname(STORE_FILE),'controller.js'),'utf8'),sandbox);
   const view=S.connect({key:'p',win:{AbortController},title:'paper'});
   const pending=view.act('send','问题');
@@ -872,4 +873,24 @@ test('restart keeps the choice and interrupts a pending write without replaying 
   const [session]=store.allSessions();
   assert.deepEqual(toPlain(session.messages[0].choice),{...choice,status:'error'});
   assert.match(session.messages[0].text,/核对结果/);
+});
+
+test('restart retains checked drafts and their owning session without replaying interrupted writes', async()=>{
+  const io=makeMockIO();
+  const snapshot={version:1,file:{library:1,key:'SOURCE',stamp:42},revision:'abc',
+    drafts:[{id:'p1.2',comment:'段落旁注',checked:false},{id:'p1.3',comment:'保留',checked:true}]};
+  const messages=['写入中','撤销中','添加原文中'].map((status,index)=>({role:'assistant',local:true,
+    text:'任务',study:{id:'task'+index,kind:index===2?'full':'margin',status,
+      ...(index===2?{}:{bindingOwner:'id',remoteId:'ses_one',snapshot})}}));
+  writeFixture(io,STORE_PATH,{version:1,projects:{p:{active:'id',sessions:[{id:'id',status:'idle',messages}]}}});
+  const {store}=createSandbox(io);
+  assert.equal((await store.init(STORE_PATH)).recovered,1);
+  await store.flush();
+  assert.equal((await store.init(STORE_PATH)).recovered,0);
+  const [session]=store.allSessions();
+  const saved=toPlain(session.messages);
+  assert.ok(saved.every(m=>m.study.status==='已中断'));
+  assert.deepEqual(saved[0].study.snapshot,snapshot);
+  assert.equal(saved[0].study.bindingOwner,session.id);
+  assert.equal(saved[0].study.remoteId,'ses_one');
 });

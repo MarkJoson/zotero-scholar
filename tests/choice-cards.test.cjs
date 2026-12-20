@@ -6,6 +6,7 @@ function fixture(){
   const writes=[],calls=[];
   const papers=["A","B","C"].map(key=>({
     key,libraryID:1,title:"论文 "+key,isRegularItem:()=>true,isEditable:()=>true,getField(){return this.title;},
+    getTags(){return [...this.tags].map(tag=>({tag}));},getCollections(){return [...this.folders];},
     tags:new Set(),folders:new Set(),hasTag(v){return this.tags.has(v);},addTag(v){this.tags.add(v);},
     inCollection(id){return this.folders.has(id);},addToCollection(id){this.folders.add(id);},async save(){writes.push(key);}
   }));
@@ -49,7 +50,7 @@ test("ambiguous names require a path, and an existing membership is not written 
   assert.deepEqual([...papers[0].folders],[4]);
   assert.equal(session.messages[0].choice.value,target.path);
 });
-test("changed paper or deleted destination fails before any writes",async()=>{
+test("changed paper is skipped while deleted destination stops all writes",async()=>{
   const {session,writes,open,submit,papers,folders}=fixture();
   const plan=open("tag");
   papers[1].title="changed";
@@ -57,8 +58,9 @@ test("changed paper or deleted destination fails before any writes",async()=>{
   const group=open("folder",{value:"控制"});
   folders[0].deleted=true;
   await submit(group,"控制",group.options[0]);
-  assert.deepEqual(writes,[]);
-  assert.deepEqual(session.messages.map(m=>m.choice.status),["error","error"]);
+  assert.deepEqual(writes,["A"]);
+  assert.deepEqual(session.messages.map(m=>m.choice.status),["done","error"]);
+  assert.ok(!papers[1].hasTag("待核对"));
 });
 test("only the current plan may run and stopping arXiv search releases the session",async()=>{
   const {S,session,open,submit}=fixture();

@@ -48,7 +48,7 @@ function open(ctx,session,{kind,proposal,command,value="",message,number}){
 }
 function form(doc,session,api){
   const plan=session.choicePlan,{kind,command}=plan;
-  const {el,root,body,button}=shell(doc,plan.title,command?"agent":kind);
+  const {el,root,body,button}=shell(doc,plan.title,command?"agent":kind==="undo"?"tag":kind);
   root.plan=plan;
   const editing=!!plan.targets;
   const error=el("div","zs-work-error");
@@ -64,7 +64,7 @@ function form(doc,session,api){
     body.append(input);
     return input;
   }
-  if(kind==="folder"){
+  if(kind==="undo"){field=null;}else if(kind==="folder"){
     field=el("select");field.setAttribute("aria-label","选择已有分类");
     const first=el("option",null,plan.value?"请核对分类 · "+plan.value:"选择已有分类");
     first.value="";field.append(first);
@@ -94,12 +94,12 @@ function form(doc,session,api){
       field.placeholder=locate?"粘贴目标 PDF 原句":"补译要求（可选）";
       field.setAttribute("aria-label",field.placeholder);
     }
-    body.append(field);
+    if(field)body.append(field);
   }
   if(editing){
     const count=el("small");
     const update=()=>{count.textContent=plan.targets.length?
-      "已选 "+plan.selected.size+" / "+plan.targets.length+" 篇 · 保留已有标签和分类":"请先在文库中选择文献。";};
+      "已选 "+plan.selected.size+" / "+plan.targets.length+(plan.undoRef?" 项 · 仅撤销本次添加":" 篇 · 保留已有标签和分类"):"请先在文库中选择文献。";};
     const list=el("div","zs-choice-list");
     for(const target of plan.targets){
       const row=el("label","zs-work-check"),check=el("input");
@@ -108,12 +108,20 @@ function form(doc,session,api){
       row.append(check,target.title);list.append(row);
     }
     update();body.append(count,list);
-    if(!plan.proposal)button("更新所选",()=>api.act("choice",{kind,value:plan.options?.find(c=>c.id===plan.folder)?.name || plan.value}));
+    if(!plan.proposal && !plan.undoRef)button("更新所选",()=>api.act("choice",{kind,value:plan.options?.find(c=>c.id===plan.folder)?.name || plan.value}));
   }else if(!command)body.append(el("small",null,kind==="online"?"只向 arXiv 发送关键词，优先使用缓存。":"在当前文库中查找，点击结果定位条目。"));
   body.append(error);
   const cancel=button("取消",close);
-  const submit=button(editing?"确认写入":command?"确认":"检索",()=>{
+  const submit=button(editing?(plan.undoRef?"确认撤销":"确认写入"):command?"确认":"检索",()=>{
     if(session.choicePlan!==plan || submit.disabled)return;
+    if(plan.undoRef){
+      if(!plan.selected.size){error.textContent="请选择要撤销的文献。";return;}
+      if(session.status==="running" || S.choiceCards.active(session.id)){
+        error.textContent="当前操作完成后可以撤销。";return;
+      }
+      S.buttonTask(submit,"正在撤销",()=>api.act("choiceSubmit",{plan}));
+      return;
+    }
     const folder=plan.options?.find(c=>c.id===plan.folder);
     let value=folder?.name || field.value.trim();
     if(kind==="folder" && !folder){error.textContent="请选择已有分类。";return;}
@@ -144,6 +152,7 @@ function form(doc,session,api){
 }
 async function submit(ctx,session,{plan,value,folder}){
   if(session.archived || session.choicePlan!==plan)return;
+  if(plan.undoRef)return undoSubmit(ctx,session,plan);
   const {proposal,command}=plan;
   if(proposal && (proposal.done || !session.messages.some(m=>m.proposal===proposal)))throw Error("原提议已变化，请重新选择。");
   if(plan.message && !session.messages.includes(plan.message))throw Error("原任务已移除。");
@@ -169,7 +178,8 @@ async function run(ctx,session,plan,value,folder){
   try{
     const data=targets?await S.applyCatalog(libraryID,{kind,targets,value,folder:folder?.id}):
       await S.runCatalog({win:ctx.win,libraryID},{kind,value},[],control.signal);
-    message.text=data.text;
+    message.text=[data.text,...(data.skipped||[]).map(s=>s.title+"："+s.reason)].filter(Boolean).join("\n");
+    if(data.undo?.rows?.length)choice.undo=data.undo;
     if(data.results)message.results=data.results;
     if(data.updated)choice.updated=data.updated;
     choice.status="done";
@@ -181,7 +191,39 @@ async function run(ctx,session,plan,value,folder){
     S.store.touch();S.refreshStudySessions();
   }
 }
-S.choiceCards={open,form,shell,submit,
+async function undoSubmit(ctx,session,plan){
+  const undo=plan.undoRef,origin=plan.origin,libraryID=ctx.libraryID || ctx.parent.libraryID;
+  if(session.choicePlan!==plan || session.archived || session.status==="running" || active.has(plan) || [...active.values()].some(e=>e.owner===session.id))return;
+  if(!session.messages.includes(origin) || origin?.choice?.undo!==undo || undo.libraryID!==libraryID || !plan.selected.size)return;
+  const entry={owner:session.id,control:new ctx.win.AbortController()};
+  active.set(plan,entry);
+  try{
+    const data=await S.undoCatalog(libraryID,undo,[...plan.selected]);
+    const skipped=(data.skipped||[]).map(s=>s.title+"："+s.reason).join("；");
+    origin.text=[origin.text,data.text,skipped && "未撤销："+skipped].filter(Boolean).join("\n");
+    const updated=new Set(data.updated||[]),rows=undo.rows.filter(r=>!updated.has(r.key));
+    if(rows.length)undo.rows=rows;else delete origin.choice.undo;
+    if(session.choicePlan===plan)delete session.choicePlan;
+  }catch(e){
+    origin.text=[origin.text,"撤销失败："+e.message].filter(Boolean).join("\n");
+  }finally{
+    active.delete(plan);S.store.touch();S.refreshStudySessions();
+  }
+}
+function reviewUndo(ctx,session,message){
+  const undo=message?.choice?.undo;
+  if(!undo?.rows?.length || message.choice.status!=="done" || session.archived || !session.messages.includes(message))return;
+  const libraryID=ctx.libraryID || ctx.parent.libraryID;
+  if(undo.libraryID!==libraryID)return;
+  const name=message.choice.value || undo.value;
+  const plan={kind:"undo",title:(undo.kind==="tag"?"撤销标签":"撤销归类")+" · "+name,undoRef:undo,origin:message,libraryID,
+    targets:undo.rows.map(r=>({key:r.key,title:r.title})),selected:new Set(undo.rows.map(r=>r.key))};
+  ctx.study?.clearPlan?.();delete session.arxivPlan;session.choicePlan=plan;
+  S.refreshStudySessions();
+  const panel=ctx.root?.querySelector(".zs-choice-card");
+  panel?.scrollIntoView({block:"nearest"});panel?.querySelector("input,select")?.focus();
+}
+S.choiceCards={open,form,shell,submit,reviewUndo,
   count:(ctx,session)=>run(ctx,session,{kind:"count",libraryID:ctx.libraryID,title:labels.count},"文库"),
   active:id=>[...active.values()].some(entry=>entry.owner===id),
   stop:data=>active.get(data)?.control.abort(),

@@ -222,10 +222,12 @@
   };
   const events = {renderToolbar:toolbar, renderTextSelectionPopup:selection};
   S.start = () => {
+    S.columns.start();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.registerEventListener(name,fn,S.id);
     for (const win of Zotero.getMainWindows()) S.addWindow(win);
   };
   S.stop = () => {
+    S.columns.stop();
     S.stopStudy?.();
     S.abortAll();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.unregisterEventListener(name,fn);

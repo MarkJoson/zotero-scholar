@@ -113,26 +113,93 @@
   }
   S.locatePaper=(ctx,row)=>ctx.win.ZoteroPane.selectItem(resolve(ctx,row).id);
 
-  // Resolve the exact previewed keys inside the write transaction. Collection
-  // names can repeat under different parents, so only use the confirmed ID.
+  const folderGroup=(libraryID,folder,value)=>{
+    const group=Zotero.Collections.get(folder);
+    return group && !group.deleted && group.name===value && group.libraryID===libraryID ? group : null;
+  };
+  // Resolve and validate inside the transaction, after any queued writes.
+  // Let errors reach Zotero so that partial SQL changes are rolled back.
+  async function commitItem(libraryID,row,{kind,folder,value},remove=false){
+    const tag=kind==="tag";
+    let restore,result;
+    try{
+      await Zotero.DB.executeTransaction(async()=>{
+        const item=Zotero.Items.getByLibraryAndKey(libraryID,row.key);
+        const reason=!item || !item.isRegularItem() || item.deleted?"未找到":
+          item.libraryID!==libraryID?"文库不匹配":title(item)!==row.title?"标题已变化":
+          !item.isEditable()?"只读":!tag && !folderGroup(libraryID,folder,value)?"分类已变化":
+          remove && (!row.stamp || stampKey(row.stamp)!==stampKey(stampOf(item)))?"条目已改变":"";
+        if(reason){result={reason};return;}
+        const member=()=>tag?item.hasTag(value):item.inCollection(folder);
+        if(!!member()!==remove){
+          if(remove)result={reason:tag?"已无此标签":"已无此分类"};
+          return;
+        }
+        const add=()=>tag?item.addTag(value):item.addToCollection(folder);
+        const drop=()=>tag?item.removeTag(value):item.removeFromCollection(folder);
+        restore=()=>{if(!!member()!==remove)remove?add():drop();};
+        if(remove)drop();else add();
+        await item.save();
+        result={key:item.key,title:title(item)};
+        if(!remove)result.stamp=stampOf(item);
+      });
+      return result;
+    }catch(error){
+      try{restore?.();}catch{}
+      Zotero.logError?.(error);
+      return {reason:"保存失败"};
+    }
+  }
   S.applyCatalog=async(libraryID,{kind,targets,folder,value})=>{
     if(!["tag","folder"].includes(kind) || !targets.length)throw Error("请选择需要更新的文献。");
     const tag=kind==="tag";
     if(tag && !S.validCatalogValue(value))throw Error("请填写有效标签。");
-    const updated=[];
-    await Zotero.DB.executeTransaction(async()=>{
-      const group=!tag && Zotero.Collections.get(folder);
-      if(!tag && (!group || group.deleted || group.name!==value || group.libraryID!==libraryID))
-        throw Error("分类已变化，请重新选择。");
-      const pending=targets.map(row=>resolve({libraryID},row))
-        .filter(item=>tag?!item.hasTag(value):!item.inCollection(group.id));
-      if(pending.some(item=>!item.isEditable()))throw Error("有条目不可编辑，请重新选择。");
-      for(const item of pending){
-        if(tag)item.addTag(value);else item.addToCollection(group.id);
-        await item.save();
-        updated.push(item.key);
-      }
+    let undoFolder;
+    if(!tag){
+      const group=folderGroup(libraryID,folder,value);
+      if(!group)throw Error("分类已变化，请重新选择。");
+      undoFolder=group.id;
+    }
+    const updated=[],skipped=[],rows=[];
+    for(const row of targets){
+      const saved=await commitItem(libraryID,row,{kind,folder:undoFolder,value});
+      if(!saved)continue;
+      if(saved.reason){skipped.push({key:row.key,title:row.title,reason:saved.reason});continue;}
+      updated.push(saved.key);
+      rows.push(saved);
+    }
+    const undo={libraryID,kind,value,folder:tag?null:undoFolder,rows};
+    let text=updated.length?"已更新 "+updated.length+" 篇":skipped.length?"未更新任何文献":"已全部包含，无需修改";
+    if(skipped.length)text+="，跳过 "+skipped.length+" 篇";
+    return {updated,skipped,undo,text};
+  };
+  const stampOf=item=>({title:title(item),version:item.version,dateModified:item.dateModified,
+    tags:item.getTags(),collections:item.getCollections()});
+  function stampKey(s){
+    return JSON.stringify([s.title,s.version,s.dateModified,
+      (s.tags||[]).map(t=>t.tag+"\u0000"+(t.type||0)).sort(),
+      (s.collections||[]).slice().sort((a,b)=>a-b)]);
+  }
+  S.undoCatalog=async(libraryID,undo,selectedKeys)=>{
+    if(!undo || undo.libraryID!==libraryID || !["tag","folder"].includes(undo.kind) || !Array.isArray(undo.rows))
+      throw Error("撤销记录无效或不属于当前文库。");
+    const tag=undo.kind==="tag";
+    if(tag && !S.validCatalogValue(undo.value))throw Error("撤销记录无效。");
+    if(!tag && !folderGroup(libraryID,undo.folder,undo.value))
+      throw Error("分类已变化，无法撤销。");
+    const keys=new Set(Array.isArray(selectedKeys)?selectedKeys:[]),seen=new Set();
+    const selected=undo.rows.filter(r=>{
+      if(!r || !keys.has(r.key) || seen.has(r.key))return false;
+      seen.add(r.key);return true;
     });
-    return {updated,text:updated.length?"已更新 "+updated.length+" 篇":"已全部包含，无需修改"};
+    const updated=[],skipped=[];
+    for(const row of selected){
+      const saved=await commitItem(libraryID,row,undo,true);
+      if(saved.reason)skipped.push({key:row.key,title:row.title,reason:saved.reason});
+      else updated.push(saved.key);
+    }
+    let text=updated.length?"已撤销 "+updated.length+" 篇":"没有可撤销的条目";
+    if(skipped.length)text+="，跳过 "+skipped.length+" 篇";
+    return {updated,skipped,text};
   };
 })(Scholar);
