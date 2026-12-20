@@ -657,7 +657,11 @@
       S.startStudy=(...args)=>job=startStudy(...args);
       async function perform(kind,scope){
         job=null;
-        ui('[data-study="'+kind+'"]').click();
+        ui(".zs-create-task").click();
+        const label={full:"全文翻译",margin:"段落旁注",migration:"迁移批注与笔记"}[kind];
+        const option=[...ctx.root.querySelectorAll(".zs-menu-item")].find(el=>el.textContent===label && el.getClientRects().length);
+        assert(option,"task menu "+kind);
+        option.click();
         await wait(80);
         const picker=ui(".zs-plan select");
         if(scope)picker.value=scope;
@@ -666,7 +670,7 @@
         ui(".zs-plan .zs-work-primary").click();
         S.config=realConfig;
         assert(job?.running && ui(".zs-work-live .zs-activity") && ui(".zs-work-clock") &&
-          ui('[data-study="'+kind+'"]').textContent.includes(job.label),kind+" immediate progress");
+          ui(".zs-task-strip").textContent.includes(job.label),kind+" immediate progress");
         await check(()=>job,kind+" started");
         await job.done;
         if(kind==="full"){
@@ -725,6 +729,7 @@
       assert(ui(".zs-work-live").textContent.includes("写入批注 · 0 / ") &&
         !ui(".zs-work-primary"),"write feedback replaces submit");
       await shot("writing");
+      await check(()=>typeof resumeWrite==="function","pre-write validation reached");
       resumeWrite();await writing;
       job.validators.shift();
       assert(ui(".zs-work-receipt").textContent.includes("已写入"),"writing receipt");
@@ -743,6 +748,12 @@
       assert(translated.parentID===parent.id && translated.isPDFAttachment() && await translated.fileExists(),"translated PDF imported");
       await check(()=>S.columns.summary(parent).includes("翻译已完成"),"column reflects translation receipt");
       await shot("translated");
+      const strip=ui(".zs-task-strip"), composer=ui(".zs-composer"), chat=ui(".zs-chat");
+      assert(strip && !chat.contains(strip) && strip.getBoundingClientRect().bottom<=composer.getBoundingClientRect().top+1,"fixed plan above composer");
+      strip.querySelector("button[aria-expanded]").click();
+      await check(()=>strip.querySelectorAll(".zs-stage").length>=4,"expanded translation plan");
+      await shot("planexpanded");
+      strip.querySelector("button[aria-expanded]").click();
       await leave();
       const reused=startStudy(ctx,"full",{mode:"current"});await reused.done;
       assert(reused.result?.id===translated.id,"same source reuses Chinese PDF "+reused.error);
@@ -998,7 +1009,14 @@
       assert(migration.cards[seq-1].method==="手动定位" && !nextPDF.getAnnotations().length,"manual quote override "+thread.messages.at(-1).text);
       await v.act("send","/进度");
       assert(thread.messages.at(-1).text.includes("手动定位"),"latest report is the migration");
-      await v.act("send","确认迁移");
+      const transfer=S.plans.get(migration.thread,migration.message);
+      S.plans.edit(migration.thread,migration.message,transfer.version,{action:"add",after:"review",id:"before-write",
+        title:"核对目标",executor:"user",dependsOn:["review"]});
+      const commitMigration=v.act("send","确认迁移");
+      await check(()=>transfer.phases.find(p=>p.id==="before-write")?.state==="waiting","wait before migration");
+      assert(!nextPDF.getAnnotations().length && !revision.getNotes().length,"no write before manual review");
+      S.plans.edit(migration.thread,migration.message,transfer.version,{id:"before-write",action:"complete",reason:"已核对"});
+      await commitMigration;
       const newAnnotation=nextPDF.getAnnotations().find(a=>a.annotationType==="highlight");
       const newLine=nextPDF.getAnnotations().find(a=>a.annotationType==="underline");
       assert(newLine?.annotationText==="许多程序和桌面环境" && newLine.annotationComment==="重点段落","semantic underline saved "+migration.error);
@@ -1067,6 +1085,33 @@
       await shot("steer");
       await guiding;
       assert(guideMsg.guide.state==="tool" && guideSession.messages.some(m=>m.text==="收到工具引导"),"guide delivered "+guideMsg.guide.state);
+      await v.act("create","opencode");
+      const planSession=v.state().session;
+      S.templateUI.open(ctx,planSession);
+      const sheet=ui(".zs-template-sheet");
+      assert(sheet && !ui(".zs-chat").contains(sheet),"template editor");
+      sheet.remove();
+      const tmpl=S.templates.save({title:"读取题录",phases:[
+        {id:"meta",executor:"tool",tool:"read",title:"题录"},
+        {id:"check",executor:"user",title:"确认题录",dependsOn:["meta"]}]});
+      const args={template:tmpl.id,requestId:"smoke-custom"};
+      const receipt=await S.plans.create(ctx,planSession,args);
+      const custom=await receipt.done;
+      assert(!custom.error && custom.message.study.status==="待确认","custom plan preview "+custom.error);
+      const planScope={ctx,session:planSession};
+      const same=await S.agents.delegate("task_create",planScope,args);
+      assert(same.job===receipt.job && same.reused && !same.done,"same plan via tool and UI");
+      const currentPlan=await S.agents.delegate("plan",planScope,{action:"get",job:receipt.job});
+      const logPage=await S.agents.delegate("plan",planScope,{action:"events",job:receipt.job});
+      const trace=logPage.events.find(e=>e.type==="tool.started");
+      assert(trace && logPage.events.some(e=>e.type==="tool.finished" && e.ref===trace.ref),"tool events visible to both callers");
+      assert(currentPlan.phases[0].state==="done" && currentPlan.phases[1].state==="waiting","real template result");
+      S.plans.edit(planSession,custom.message,currentPlan.version,{id:currentPlan.phases[1].id,action:"complete",reason:"已核对"});
+      await S.plans.control(ctx,planSession,custom.message,"resume").done;
+      assert(custom.message.study.status==="已完成","template completed");
+      await S.store.flush();
+      const state=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
+      assert(state.plans.find(p=>p.id===receipt.job)?.runs.length===2,"independent task persisted");
       await Zotero.Items.trashTx(revision.id);
       await Zotero.Items.trashTx([translated.id,originals[0].id]);
       if(replayPaper){
@@ -1091,6 +1136,14 @@
         assert(real.result?.parentID===paper.id && paper.getAttachments().length===1,"only Chinese PDF attached");
         assert(real.report.labels===210 && real.report.citations===110 && real.report.captions===43 &&
           real.report.images===458 && !real.report.overfull && !real.report.unresolved,"2401.16889v2 layout verified");
+        if(await IOUtils.exists(PathUtils.join(dir,"check-omissions"))){
+          const versions=real.message.study.revisions;
+          assert(versions.at(-1).untranslated===0 && !S.untranslatedIds(real.report).length &&
+            !real.message.study.untranslated,"no untranslated spans after repair");
+          assert(versions[0].untranslated>0 && versions.at(-1).result===real.result.key,
+            "repair retained incomplete draft and delivered corrected edition");
+          await IOUtils.writeUTF8(PathUtils.join(dir,"coverage"),JSON.stringify(versions.map(r=>[r.number,r.untranslated])));
+        }
         await IOUtils.copy(await real.result.getFilePathAsync(),PathUtils.join(dir,"verified.pdf"));
         const savedRepair=S.repairWithTools;
         S.repairWithTools=async()=>{throw Error("OpenCode 工具调用失败 · HTTP 400");};

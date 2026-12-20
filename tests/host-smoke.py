@@ -19,11 +19,20 @@ from zipfile import ZipFile
 paper = os.environ.get("SCHOLAR_TEST_2401")
 translations = json.loads((Path(paper)/"zh.json").read_text()) if paper else {}
 
+# Optional reviewed answers for the mock repair model only. Never use them
+# for the first pass, which deliberately preserves defects in the old cache.
+corrections = os.environ.get("SCHOLAR_TEST_CORRECTIONS")
+reviewed = json.loads(Path(corrections).read_text()) if corrections else {}
+
 class PaperReplay:
     """Serve reviewed translations without depending on request ordering."""
     def __init__(self, root, work):
         prepared = json.loads(subprocess.check_output(
             [sys.executable, "-B", root/"plugin/latex.py", "prepare", work], timeout=60))
+        if reviewed:
+            assert any("Using versatile policies for walking" in row["text"] for row in prepared["segments"]), (
+                "2401 Remark prose was silently excluded by the extractor"
+            )
         # Encode the local reference pairs in the same notation the service sees.
         pairs = [[r["text"], translations[r["id"]]] for r in prepared["segments"]]
         encoded = subprocess.check_output(["node", "-e", """
@@ -52,10 +61,20 @@ console.log(JSON.stringify(pairs.map(([source,answer])=>{
             self.active -= 1
         return "\n\n\\par\n\n".join(self.by_text[p] for p in parts)
 
-    def verify(self):
+    def verify(self, work):
+        if reviewed:
+            verify_remarks(work/"verified.pdf")
         print(f"2401 replay: {self.calls} requests, peak {self.peak}", flush=True)
         if not (2 <= self.peak <= 16 and self.calls < 150 and self.seen == self.by_text.keys()):
             raise AssertionError("Expected bounded concurrency and complete LaTeX blocks")
+
+def verify_remarks(pdf):
+    # An empty list of fallbacks cannot detect prose missing before translation.
+    text = subprocess.check_output(["pdftotext", "-raw", pdf, "-"]).decode()
+    normalized = "".join(text.split())
+    assert "robotexhibitsthecapabilitytodevelopitsowncontactstrategy" not in normalized
+    assert "??" not in normalized
+
 
 candidate_text="这段人工构造的示例用于验证文本能否在双栏论文的栏宽内正常换行，并检查重新编译后是否还会出现内容超出栏宽的问题。"
 
@@ -235,7 +254,7 @@ class Model(BaseHTTPRequestHandler):
             repair="Scholar · 修复排版" in str(user)
             migration="Scholar · 迁移 Agent。" in str(user)
             margin="Scholar · 旁注 Agent。" in str(user)
-            assert tools == (["scholar_bash","scholar_project"] if source else ["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_bash","scholar_project","scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_bash","scholar_catalog","scholar_grep","scholar_host_command","scholar_ls","scholar_margin_start","scholar_migration_preview","scholar_project","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_task_continue","scholar_task_control","scholar_task_read","scholar_translation_draft","scholar_translation_read","scholar_translation_start"]), tools
+            assert tools == (["scholar_bash","scholar_project"] if source else ["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_bash","scholar_project","scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_bash","scholar_catalog","scholar_grep","scholar_host_command","scholar_ls","scholar_margin_start","scholar_migration_preview","scholar_plan","scholar_project","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_revision","scholar_task_continue","scholar_task_control","scholar_task_create","scholar_task_read","scholar_template","scholar_translation_draft","scholar_translation_read","scholar_translation_start"]), tools
             messages=body["messages"]
             last=max(i for i,m in enumerate(messages) if m["role"]=="user")
             incoming=str(messages[last]["content"])
@@ -282,13 +301,26 @@ class Model(BaseHTTPRequestHandler):
                     if len(results)==1:
                         return call("repair_read",{"id":target})
                     assert "balance" in results[1] and "disable" in results[1]
-                    if len(results)==2:
-                        return call("repair_apply",{"edits":[{"id":target,"action":"disable"}]})
-                    if len(results)==3:
+                    if len(results)%2:
                         trial=json.loads(results[-1])
-                        assert trial["candidate"] and not trial["accepted"]
+                        assert trial.get("candidate") and not trial["accepted"], str(trial)[:180]
+                        if reviewed:
+                            before=set(trial["before"]["fallbackIds"])
+                            after=set(trial["candidate"]["fallbackIds"])
+                            assert not after or after < before, (before,after)
                         return call("repair_decide",{"trial":trial["trial"],"adopt":True,"reason":"已核对试排"})
-                    assert json.loads(results[-1])["accepted"]
+                    if len(results)==2:
+                        state=json.loads(results[0])
+                        changes=[{"id":target,"action":"disable"}]
+                    else:
+                        last_trial=json.loads(results[-1])
+                        assert last_trial["accepted"]
+                        state=last_trial["report"]
+                        changes=[]
+                    if reviewed:
+                        changes.extend({"id":key,"text":reviewed[key]} for key in state["fallbackIds"][:9])
+                    if changes:
+                        return call("repair_apply",{"edits":changes})
                     return send_rows([{"text":"已核对双栏。"}])
                 assert "保留缩写" in incoming
                 if not results:
@@ -550,6 +582,8 @@ Synthetic test of the indicator $\mathbbm{1}$ and one citation \cite{demo}.
     (work/"live.json").write_text(json.dumps(dict(cases=cases,model=live.model,token=live.token,only=only)))
 if paper:
     shutil.copyfile(Path(paper)/"source.tar",work/"source.tar")
+    if reviewed:
+        (work/"check-omissions").touch()
 recovery=os.environ.get("SCHOLAR_TEST_RECOVER_2401")
 if recovery:
     for filename in ("source.tar","zh.json","quality.json"):
@@ -632,7 +666,7 @@ with (work/"log").open("w") as log:
         for _ in range(3000 if live else 1800 if paper or recovery else 600):
             if (work/"result").exists() or p.poll() is not None:
                 break
-            for shot in ("sourcefixed","threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
+            for shot in ("planexpanded","sourcefixed","threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
                 if not (work/("capture-"+shot)).exists() or (work/(shot+".png")).exists() or not shutil.which("import"):
                     continue
                 subprocess.run(["import","-window","root",str(work/(shot+".png"))],
@@ -643,7 +677,7 @@ with (work/"log").open("w") as log:
         if result != "OK":
             sys.exit(1)
         if replay:
-            replay.verify()
+            replay.verify(work)
     finally:
         if p.poll() is None:
             os.killpg(p.pid,signal.SIGTERM)
