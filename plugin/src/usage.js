@@ -20,7 +20,7 @@ function add(to,from){
 }
 // Chat completion details are included in the parent counts. OpenCode v2
 // reports disjoint buckets, including cache writes and reasoning.
-function record(owner,kind,raw){
+function record(owner,kind,raw,scope){
   if(!owner || !Object.hasOwn(labels,kind))return;
   const oc=kind==="opencode";
   const read=oc?raw?.cache?.read:raw?.prompt_tokens_details?.cached_tokens ?? raw?.prompt_cache_hit_tokens;
@@ -30,17 +30,19 @@ function record(owner,kind,raw){
   const output=oc?count(raw?.output)+count(reasoning):raw?.completion_tokens;
   const split=valid(input) && valid(output);
   const total=!oc && valid(raw?.total_tokens)?raw.total_tokens:split?input+output:0;
-  const row=((owner.usage ||= {})[kind] ||= clean());
+  const row=clean();
   if(!total || !valid(total))row.missing++;
   else if(!split || input+output!==total)add(row,{reported:1,total,unsplit:1});
   else add(row,{reported:1,total,input,output,write,
     read:read<=input?read:0,noCache:+(!valid(read) || read>input),
     reasoning:reasoning<=output?reasoning:0,noReasoning:+(!valid(reasoning) || reasoning>output)});
+  add((owner.usage ||= {})[kind] ||= clean(),row);
+  if(scope)add((scope.repairUsage ||= {})[kind] ||= clean(),row);
   S.store?.touch?.();
 }
 // A preview and the final GET may contain the same completed steps. Only
 // accept steps from the prompt already matched by readTurn.
-function turn(owner){
+function turn(owner,scope){
   const seen=new Set();
   return (messages,final)=>{
     for(const [index,m] of messages.entries()){
@@ -48,7 +50,7 @@ function turn(owner){
       if(m.type!=="assistant" || seen.has(id))continue;
       if(!final && (!m.finish || !m.tokens || !(m.tokens.input || m.tokens.output)))continue;
       seen.add(id);
-      record(owner,"opencode",m.tokens);
+      record(owner,"opencode",m.tokens,scope);
     }
   };
 }
@@ -78,5 +80,14 @@ function describe(usage){
   if(s.missing)lines.push(["未计入用量",exact(s.missing)+" 次未上报"]);
   return {badge:s.reported?compact.format(s.total):"—",lines};
 }
-S.usage={record,turn,normalize,describe};
+function repairSummary(info){
+  const breakdown=Object.entries(normalize(info.repairUsage)).map(([kind,row])=>{
+    const n=row.reported+row.missing;
+    return (kind==="full"?"定向补译":labels[kind])+" "+n+" 次"+
+      (row.reported?" · "+exact(row.total)+" tokens":"")+
+      (row.missing?" · "+row.missing+" 次用量未知":"");
+  });
+  return [info.sourceRepairReason,...breakdown].filter(Boolean).join(" · ");
+}
+S.usage={record,turn,normalize,describe,repairSummary};
 })(Scholar);

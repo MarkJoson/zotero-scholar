@@ -341,7 +341,7 @@ S.studyDock=ctx=>{
         picker=select(box,"翻译方式",[...(arxiv?[["tex","arXiv "+arxiv+" · 保留原稿版式"]]:[]),
           ...(initial?[]:[["current","当前 PDF · 仅文字重排"]]),...(arxiv?[["pdf","arXiv "+arxiv+" · 仅文字重排"]]:[])]);
         if(arxiv && cfg.managed){
-          const label=el("label","zs-work-check","允许修复 Agent 查阅整份原译文、委托补译并重新编译");
+          const label=el("label","zs-work-check","自动修复编译失败、正文漏译、引用和明显的排版问题");
           repair=el("input");repair.type="checkbox";repair.checked=true;
           label.prepend(repair);box.append(label);
           picker.onchange=()=>{label.hidden=picker.value!=="tex";};picker.onchange();
@@ -537,6 +537,8 @@ S.studyDock=ctx=>{
         history.ontoggle=()=>{
           if(!history.open || history.childElementCount>1)return;
           const timeline=el("div","zs-steps");
+          const repair=[run.repairDecision?.reason,S.usage?.repairSummary(run)].filter(Boolean).join(" · ");
+          if(repair)history.append(el("small","",repair));
           S.renderStudyTimeline(timeline,run);
           history.append(timeline);
           if(run.error)history.append(el("div","zs-stage-tip",run.error));

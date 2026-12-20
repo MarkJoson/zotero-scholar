@@ -896,6 +896,8 @@
       assert((await S.pdfParagraphs(ctx,tex.result)).some(p=>p.text.includes("共享文件类型数据库")),"TeX PDF has Chinese text");
       assert(S.translationContext(v.state().session).includes(data.id),"report attached to chat context");
       assert(tex.thread.messages.some(m=>m.agent==="translator" && m.from==="repair" && m.text.includes("候选译文")),"repair delegated to translator");
+      const actualUsage=tex.message.study.repairUsage;
+      assert(actualUsage?.opencode?.reported>0 && actualUsage.full?.missing===1,"repair usage accounts for unreported targeted draft "+JSON.stringify(actualUsage));
       const texts=tex.thread.messages;
       const child=texts.findIndex(m=>m.agent==="translator" && m.from==="repair");
       assert(texts[child-1]?.steps?.some(s=>s.tool==="translation_draft") &&

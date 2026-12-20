@@ -56,6 +56,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
   const line=el("div","zs-task-live"),live=el("span"),clock=el("span","zs-work-clock"),meter=el("progress");
   const note=el("div","zs-task-note"),steps=el("ol","zs-stage-list"),links=el("div","zs-task-links"),revisions=el("div","zs-revisions");
   const panel=el("div","zs-task-editor");
+  const repairUsage=el("small","zs-task-note");
   const log=el("details","zs-task-log"),logTitle=el("summary"),records=el("div");
   log.append(logTitle,records);
   function displayLog(plan){
@@ -116,7 +117,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
   select.onchange=()=>focus(select.value,true);
   title.append(sym("summarize"),single,select,count,tools,toggle);
   line.append(live,clock);
-  body.append(note,steps,links,revisions,log);
+  body.append(note,steps,repairUsage,links,revisions,log);
   strip.append(title,line,meter,body);
   composer.before(strip);
   chat.after(jump);
@@ -253,6 +254,9 @@ function mount(ctx,{el,sym,button,chat,reveal}){
 
       body.scrollTop=top;
     }
+    const summaryText=S.usage?.repairSummary(info) || "";
+    repairUsage.hidden=!summaryText;
+    if(repairUsage.textContent!==summaryText)repairUsage.textContent=summaryText;
     log.hidden=!plan.events?.length;
     logTitle.textContent="执行记录 · "+(plan.runs?.length || 0)+" 轮";
     displayLog(plan);
@@ -301,6 +305,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     const adopted=S.revisions?.adopted(info);
     const revision=candidate?latest:adopted || latest;
     const missing=revision?.untranslated ?? info.untranslated;
+    const attention=revision?.attention;
     const removed=info.result && S.tasks.resultKey && !S.tasks.resultKey(info);
     const expandedNow=expanded.has(message);
     const titleText=S.tasks.labels[info.kind] || plan.title || info.title;
@@ -321,11 +326,12 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       missing?(revision?"V"+revision.number+" · ":"")+missing+" 段未译"+(candidate?" · 待采用":info.result?" · 已入库":""):
       candidate?"V"+latest?.number+" 待采用"+(adopted?" · 已采用 V"+adopted.number:""):
       extra?"新增步骤 · "+extra.title:
-      info.result?"已入库":current?.title || status;
+      info.result?["已入库",attention].filter(Boolean).join(" · "):current?.title || status;
     line.className="zs-task-live"+(running?" zs-work-live":"");
     live.dataset.label=label || "待执行";
     live.className=running?"zs-activity":"";
-    line.hidden=!!(info.result && !missing && !removed && !running && !paused && !error && !current && !candidate && !decision && !extra);
+    live.title=label || "";
+    line.hidden=!!(info.result && !attention && !missing && !removed && !running && !paused && !error && !current && !candidate && !decision && !extra);
     if(line.hidden)count.textContent="已入库";
     clock.hidden=!running;
     tick();

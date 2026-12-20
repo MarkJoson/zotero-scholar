@@ -235,7 +235,7 @@ async function draftCommand({ctx,session,signal},arg){
   const edition=await loadEdition(info,ctx.win,signal);
   const row=edition.segments[Number(match[1])-1];
   if(!row)return "译段序号超出范围。";
-  const job={win:ctx.win,signal,config:S.config(),id:info.id};
+  const job={win:ctx.win,signal,config:S.config(),id:info.id,thread:session};
   try{await A.delegate("translation_draft",{session,job,edition,signal,from:"user"},
     {id:row.id,instruction:match[2] || ""});}
   catch(e){if(!session.messages.at(-1)?.failed)throw e;}
@@ -277,7 +277,7 @@ A.register({id:"translator",label:"全文翻译",task,once:{translation_start:tr
     const {ctx,session,signal}=scope;
     const info=selectedEdition(session,args);
     const edition=await loadEdition(info,ctx.win,signal);
-    return draft({job:{win:ctx.win,signal,config:S.config(),id:info.id},edition,signal,session,from:"reader"},args);
+    return draft({job:{win:ctx.win,signal,config:S.config(),id:info.id,thread:session},edition,signal,session,from:"reader"},args);
   }
 }});
 const repairTool={name:"repair_start",description:"用户明确要求修复当前会话已有 LaTeX 译稿时，委托修复 Agent 复用该版译稿试排。instruction 说明具体目标。仅查阅时用 translation_read。不重复启动。",

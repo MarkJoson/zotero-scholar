@@ -78,3 +78,17 @@ test("only explicit rejection of stream options enables compatibility mode and n
   }),/400/);
   assert.equal(attempts,1);
 });
+test("repair attribution excludes initial translation and never duplicates session usage",()=>{
+  const owner={},scope={};
+  usage.record(owner,"full",chat);
+  const watch=usage.turn(owner,scope);
+  const steps=[{id:"a",type:"assistant",finish:"tool-calls",tokens}];
+  watch(steps);watch(steps,true);
+  usage.record(owner,"full",undefined,scope);
+  assert.equal(scope.repairUsage.full.missing,1);
+  assert.equal(scope.repairUsage.full.reported,0);
+  assert.equal(owner.usage.full.total,130);
+  assert.equal(scope.repairUsage.opencode.total,104719);
+  assert.equal(usage.repairSummary(scope),"OpenCode 1 次 · 104,719 tokens · 定向补译 1 次 · 1 次用量未知");
+  assert.equal(owner.usage.opencode.total,104719);
+});
