@@ -161,8 +161,9 @@ OpenCode 仅由插件托管。首次使用自动下载并校验固定版本，�
 
 | 阅读顺序 | 用途 |
 |---|---|
-| [1.2 任务与计划设计](docs/task-plan/README.md) | 后续规划，含固定任务区、Agent 协作、多轮修订与旧任务迁移 |
-| [版本路线](docs/task-plan/roadmap.md) · [分阶段验收](docs/task-plan/acceptance.md) | 1.2.0 预发布阶段与正式版，1.3–1.5 模板扩展 |
+| [下一阶段路线 1.5.2–2.1](docs/roadmap/README.md) · [分版验收](docs/roadmap/acceptance.md) | 第一项工作是[收窄自动修复范围](docs/roadmap/repair.md)，随后推进专注阅读、研究记忆、跨论文分析、笔记、全局任务与持续研究 |
+| [任务与计划设计](docs/task-plan/README.md) | 固定任务区、Agent 协作、多轮修订与旧任务迁移 |
+| [1.2–1.5 原定路线](docs/task-plan/roadmap.md) · [原验收清单](docs/task-plan/acceptance.md) | 旧版本规划，实际交付与验证范围见 [1.5.0 记录](docs/1.5.0/README.md) |
 | [原始 PRD v1.0](Scholar-Zotero-PRD-520653fb3d604403b90699d1c1d9d601.md) | 原始需求、交互示例、发布标准 |
 | [交互设计与评审](docs/interaction.md) | A 版交互、完整交互走查、反馈记录和开工条件 |
 | [早期计划与产品决策](docs/plan.md) | 已确认的变更、首条完整流程、工作拆分、依赖和阶段出口 |
