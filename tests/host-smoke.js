@@ -526,6 +526,7 @@
     assert(first.status === "running" && first !== v.state().session, "background");
     await check(()=>first.status!=="running","request finished");
     assert(first.status === "idle" && first.messages[1].text.startsWith("例如"),"answer");
+    assert(first.usage?.chat.total===52350 && ui(".zs-usage").hidden,"usage stays with background conversation");
       const remoteStatus=id=>S.withManaged(win,S.config().managed,new win.AbortController().signal,async local=>
         (await win.fetch(local.ocURL+"/api/session/"+id,{headers:{Authorization:"Basic "+win.btoa("opencode:"+local.ocPassword)}})).status);
     if (testRuntime) {
@@ -544,11 +545,20 @@
       await check(()=>copy.textContent.includes("已复制"),"copy confirmation");
       await v.act("send","继续讨论");
       assert(oc.remoteId === id && oc.status==="idle" && oc.messages.at(-1)?.text==="agent","OpenCode resume");
+      assert(oc.usage?.opencode?.total===104700 && ui(".zs-usage-badge").textContent==="104.7K","two OpenCode turns counted once "+JSON.stringify(oc.usage));
+      ui(".zs-usage-badge").focus();
+      assert(ui(".zs-usage-detail").clientWidth && ui(".zs-usage-detail").textContent.includes("104,700"),"precise token detail on focus");
+      await shot("usage");
+      ui(".zs-usage-badge").dispatchEvent(new win.KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+      assert(!ui(".zs-usage-detail").clientWidth,"Escape dismisses token detail");
+      input.focus();
       const confirming=v.act("send","从文件查证");
       await check(()=>ui(".zs-msg:last-child .zs-step-text")?.textContent.includes("核对当前 PDF") &&
         ui(".zs-msg:last-child .zs-step-tool") && ui(".zs-progress-label")?.textContent.includes("思考"),"public progress before final answer");
       await shot("progress");
       await confirming;
+      assert(oc.usage.opencode.total===157050 && oc.usage.opencode.missing===1 &&
+        ui(".zs-usage-detail").textContent.includes("1 次未上报"),"tool step without usage stays unknown");
       log.push(oc.messages.at(-1));
       assert(oc.messages.at(-1).text.startsWith("读取成功") && oc.messages.at(-1).trace.length===1,"agent reads current PDF without discovery");
       const cite=oc.messages.at(-1).citations["["+item.key+":1]"];
@@ -745,6 +755,7 @@
       await perform("full","current");
       const translated=job.result,originalThread=job.thread;
       assert(originalThread!==single.thread && originalThread.messages.length===1,"new PDF translation gets its own conversation");
+      assert(originalThread.usage?.full?.total>=52350,"full translation reports usage to task owner");
       assert(translated.parentID===parent.id && translated.isPDFAttachment() && await translated.fileExists(),"translated PDF imported");
       await check(()=>S.columns.summary(parent).includes("翻译已完成"),"column reflects translation receipt");
       await shot("translated");

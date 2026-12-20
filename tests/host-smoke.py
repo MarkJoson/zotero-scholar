@@ -195,10 +195,17 @@ class Model(BaseHTTPRequestHandler):
         messages=body["messages"]
         user=next(m["content"] for m in reversed(messages) if m["role"]=="user")
         text_all=str(messages)
+        def send_usage():
+            usage=dict(prompt_tokens=52000,completion_tokens=350,total_tokens=52350,
+                       prompt_tokens_details=dict(cached_tokens=41000),completion_tokens_details=dict(reasoning_tokens=100))
+            self.wfile.write(("data: "+json.dumps(dict(id="chatcmpl-1",object="chat.completion.chunk",
+                created=1,model=body["model"],choices=[],usage=usage))+"\n\n").encode())
         def send_rows(rows):
             chunk={"id":"chatcmpl-research","object":"chat.completion.chunk","model":body["model"],"created":1,
                    "choices":[{"index":0,"delta":{"content":rows if isinstance(rows,str) else json.dumps(rows,ensure_ascii=False)},"finish_reason":"stop"}]}
-            self.wfile.write(("data: "+json.dumps(chunk)+"\n\ndata: [DONE]\n\n").encode())
+            self.wfile.write(("data: "+json.dumps(chunk)+"\n\n").encode())
+            send_usage()
+            self.wfile.write(b"data: [DONE]\n\n")
         if "scholar_model_test" in str(body.get("tools")):
             code=self.probe_code(body)
             if code:
@@ -527,6 +534,7 @@ class Model(BaseHTTPRequestHandler):
                 chunk={"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":name,
                        "choices":[{"index":0,"delta":{"content":text},"finish_reason":None if text else "stop"}]}
                 self.wfile.write(("data: "+json.dumps(chunk)+"\n\n").encode())
+            send_usage()
             self.wfile.write(b"data: [DONE]\n\n")
             return
         for text in ["例如，双击一份 PDF 时，桌面环境需要先判断文件类型。", "\n\nMIME 数据库记录了文件扩展名和内容特征等识别规则。系统识别出 application/pdf 后，就可以根据你的设置选择阅读器。"]:
@@ -534,6 +542,7 @@ class Model(BaseHTTPRequestHandler):
             self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
             self.wfile.flush()
             time.sleep(.1)
+        send_usage()
         self.wfile.write(b"data: [DONE]\n\n")
 
 
@@ -666,7 +675,7 @@ with (work/"log").open("w") as log:
         for _ in range(3000 if live else 1800 if paper or recovery else 600):
             if (work/"result").exists() or p.poll() is not None:
                 break
-            for shot in ("planexpanded","sourcefixed","threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
+            for shot in ("usage","planexpanded","sourcefixed","threads","threadlink","main","modelerror","stagepause","responses","supplement","foldercard","folderdone","notechoice","picker","agents","copyreport","progress","recovered","report","delete","inline401","query","querydone","writing","screen","library","selection","settings","managed","validation","results","popup","count","thinking","tools","changes","applied","margin","annotated","translated","migration","crosspaper","pickpdf","steer","zhpaper"):
                 if not (work/("capture-"+shot)).exists() or (work/(shot+".png")).exists() or not shutil.which("import"):
                     continue
                 subprocess.run(["import","-window","root",str(work/(shot+".png"))],

@@ -498,7 +498,15 @@
 .zs-status{font-size:11px;color:var(--zs-accent);margin:0 5px 4px}
 .zs-status.is-error,.zs-ui .zs-stop{color:var(--zs-danger)}
 .zs-composer .zs-input{appearance:none;display:block;box-shadow:none;outline:none!important;margin:0;padding:4px 5px;width:100%;min-height:58px;line-height:1.55;font:14px/1.6 var(--zs-sans);resize:none;border:none;color:var(--zs-ink);background:transparent}
-.zs-composer-row{gap:3px;margin-top:5px;flex-wrap:wrap}
+.zs-composer-row{gap:3px;margin-top:5px;flex-wrap:wrap;position:relative}
+.zs-usage{display:flex;font-variant-numeric:tabular-nums}
+.zs-ui .zs-usage button{font:600 11px var(--zs-sans);padding:6px 5px;cursor:help}
+.zs-usage-detail{display:none;position:absolute;z-index:25;right:0;bottom:100%;width:min(245px,100%);max-height:60vh;overflow:auto;padding:10px 13px;background:var(--zs-panel);border:1px solid var(--zs-line);border-radius:12px;box-shadow:var(--zs-shadow);color:var(--zs-ink);font-size:12px}
+.zs-usage:not(.is-dismissed):is(:hover,:focus-within) .zs-usage-detail{display:block}
+.zs-usage-detail>div{display:flex;justify-content:space-between;gap:6px;padding:2px 0}
+.zs-usage-detail>div:first-child{color:var(--zs-accent-ink);font-weight:650;margin-bottom:4px}
+.zs-usage-detail .zs-usage-sub{color:var(--zs-muted);padding-left:10px;font-size:11px}
+.zs-usage-detail .zs-usage-source{border-top:1px solid var(--zs-line);margin-top:6px;padding-top:7px}
 .zs-effort{color:var(--zs-muted);font-size:12px;gap:4px;padding-left:6px}
 .zs-mode{display:inline-flex;align-items:center;position:relative;color:var(--zs-accent-ink)}
 .zs-mode svg{position:absolute;right:6px;pointer-events:none}
@@ -561,6 +569,7 @@
 .zs-ui .zs-menu-item small{font-size:11px;margin-left:21px}
 .zs-ui .zs-filter.is-active{background:var(--zs-accent-soft);color:var(--zs-accent-ink)}
 @container (max-width:385px){
+ .zs-composer-row:has(.zs-usage:not([hidden])) .zs-page{font-size:0;gap:0}
  .zs-head{padding:10px 7px 7px 12px}.zs-head-actions{gap:0}
  .zs-ui .zs-icon{padding:5px}.zs-chat{padding:13px}
  .zs-ui .zs-shortcuts button{gap:5px;padding:10px 7px}
@@ -604,6 +613,7 @@
     let steering,steerTo,steerButton,steerTip,lanes=[];
     const recipients=new WeakMap();
     var composer, taskForm, statusEl, textarea, backendSel, effortSel, stopBtn, sendBtn;
+    let usageWrap,usageBadge,usageDetail,usageData=null;
     var attachBtn, pinnedEl, pinnedSig = null;
     var newMenu, newChatBtn, newAgentBtn;
     var historyEl, historySearch, historyList, filterBtns = {}, historyCloseBtn;
@@ -993,7 +1003,12 @@
         placeContextMenu(box.left,box.top,true);
         contextMenu.firstChild.focus();
       };
-      add(composerRow, createTask, mode, agentBtn,library?null:pageBtn, el('span', 'zs-spacer'), effortWrap, stopBtn, sendBtn);
+      usageBadge=btn("","zs-usage-badge");
+      usageDetail=el("div","zs-usage-detail");
+      usageDetail.setAttribute("role","tooltip");
+      usageWrap=add(el("div","zs-usage"),usageBadge,usageDetail);
+      usageWrap.onmouseenter=usageBadge.onfocus=()=>usageWrap.classList.remove("is-dismissed");
+      add(composerRow, createTask, mode, agentBtn,library?null:pageBtn, el('span', 'zs-spacer'),usageWrap, effortWrap, stopBtn, sendBtn);
       steerTo=el("select");
       steerTo.setAttribute("aria-label","引导对象");
       steerTo.onchange=()=>{
@@ -1618,7 +1633,22 @@
       const hint = el('div','zs-pinned-hint','更改范围后从新上下文提问');
       pinnedEl.append(head,list,hint);
     }
+    function updateUsage(usage) {
+      const key=JSON.stringify(usage);
+      if(key===usageData)return;
+      usageData=key;
+      const info=S.usage?.describe(usage);
+      show(usageWrap,!!info);
+      if(!info)return;
+      setText(usageBadge,info.badge);
+      usageBadge.setAttribute("aria-label",info.lines.map(row=>row.slice(0,2).join(" ")).join("，"));
+      clearNode(usageDetail);
+      for(const [name,value,style] of info.lines){
+        usageDetail.append(add(el("div",style && "zs-usage-"+style),el("span",null,name),el("span",null,value)));
+      }
+    }
     function updateComposer(session) {
+      updateUsage(session.usage);
       lanes=S.guidance?.choices(session) || [];
       const task=api.study?.taskId?.();
       if(task)lanes.sort((a,b)=>Number(b.jobId===task)-Number(a.jobId===task));
@@ -1910,6 +1940,7 @@
       closePopups();
     }
     function onDocKeyDown(e) {
+      if(e.key==="Escape" && usageWrap.matches(":hover,:focus-within"))usageWrap.classList.add("is-dismissed");
       if(e.key==="Escape" && !contextMenu.hidden){closePopups();return;}
       if((e.ctrlKey || e.metaKey) && e.key.toLowerCase()==="c" && !e.altKey &&
           !e.target.closest?.("input,textarea,select,[contenteditable=true]")){
