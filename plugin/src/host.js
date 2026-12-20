@@ -211,8 +211,10 @@
     }
     windows.set(win,nodes);
     S.batches?.start(win);
+    S.watch?.start(win);
   };
   S.removeWindow = win => {
+    S.watch?.stop(win);
     hideLibrary(win);
     for (const node of windows.get(win) || []) node.remove();
     for (const node of win.document?.querySelectorAll(".scholar-modal") || []) {

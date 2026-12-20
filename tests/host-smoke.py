@@ -261,7 +261,7 @@ class Model(BaseHTTPRequestHandler):
             repair="Scholar · 修复排版" in str(user)
             migration="Scholar · 迁移 Agent。" in str(user)
             margin="Scholar · 旁注 Agent。" in str(user)
-            assert tools == (["scholar_bash","scholar_project"] if source else ["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_bash","scholar_project","scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_bash","scholar_catalog","scholar_grep","scholar_host_command","scholar_ls","scholar_margin_start","scholar_migration_preview","scholar_plan","scholar_project","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_revision","scholar_task_continue","scholar_task_control","scholar_task_create","scholar_task_read","scholar_template","scholar_translation_draft","scholar_translation_read","scholar_translation_start"]), tools
+            assert tools == (["scholar_bash","scholar_project"] if source else ["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_bash","scholar_project","scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_bash","scholar_batches","scholar_catalog","scholar_evidence","scholar_focus","scholar_grep","scholar_host_command","scholar_ls","scholar_margin_start","scholar_memory","scholar_migration_preview","scholar_plan","scholar_project","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_research_notes","scholar_revision","scholar_task_continue","scholar_task_control","scholar_task_create","scholar_task_read","scholar_template","scholar_translation_draft","scholar_translation_read","scholar_translation_start","scholar_watch"]), tools
             messages=body["messages"]
             last=max(i for i,m in enumerate(messages) if m["role"]=="user")
             incoming=str(messages[last]["content"])
@@ -555,6 +555,9 @@ if os.environ.get("SCHOLAR_TEST_RESEARCH"):
     script = root/"tests"/"research-host.js"
 subprocess.run(["node","--check",script],check=True)
 work = Path(tempfile.mkdtemp(prefix="scholar-test-"))
+restart_research = os.environ.get("SCHOLAR_TEST_RESEARCH") == "restart"
+if restart_research:
+    (work/"restart-research").touch()
 print(work, flush=True)
 paper_tex = rb"""\documentclass{article}
 \begin{document}
@@ -693,3 +696,22 @@ with (work/"log").open("w") as log:
         if p.poll() is None:
             os.killpg(p.pid,signal.SIGTERM)
             p.wait(timeout=10)
+
+if restart_research:
+    for name in ("checks","result"):
+        (work/name).rename(work/(name+"-before"))
+    with (work/"log-reopen").open("w") as log:
+        p = launch(log)
+        try:
+            for _ in range(300):
+                if (work/"result").exists() or p.poll() is not None:
+                    break
+                time.sleep(.2)
+            result = (work/"result").read_text() if (work/"result").exists() else "TIMEOUT"
+            print("Restart", result, flush=True)
+            if result != "OK":
+                sys.exit(1)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid,signal.SIGTERM)
+                p.wait(timeout=10)
