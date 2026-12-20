@@ -50,7 +50,7 @@ test("truncated calls, unregistered tools and unadvertised calls cannot execute"
 test("same registered delegation across a turn runs only once and reports actual result on duplicate",async()=>{
   const S=load("agents","files","context","research");
   let calls=0;
-  S.agents.register({id:"example",tools:[{name:"example_start"}],actions:{
+  S.agents.register({id:"example",tools:[{name:"example_start"}],once:{example_start:true},actions:{
     async example_start(){calls++;return {job:"abc",background:true};}
   }});
   const events=[];

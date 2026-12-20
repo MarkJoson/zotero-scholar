@@ -10,6 +10,7 @@
   }
   const modelHint=model=>"当前通道不提供模型 "+model+"。请在 Scholar 设置里重新获取模型，再选择该用途的模型。";
   async function checked(win, url, headers, data, signal) {
+    S.access?.check(url);
     const res = await win.fetch(url, {method:"POST",headers,redirect:"error",credentials:"omit",body:JSON.stringify(data),signal});
     if(!res.ok){
       let unavailable=false,toolProtocol=false;
@@ -83,7 +84,7 @@
   }
   // OpenCode 2 queues prompts. Wait for completion and bind the response to
   // the exact returned user message, even if another client posts a message.
-  async function v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router,history,protocol}) {
+  async function v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router,history,protocol,onRequest}) {
     const rule = {action:"*", resource:"*", effect:"deny"};
     const rules=[rule,...(research?.tools || []).map(t=>({action:"scholar_"+t.name,resource:"*",effect:"allow"}))];
     function validate(room) {
@@ -110,7 +111,7 @@
         if(existing.time?.busy > (existing.time?.idle || 0))throw new Error("旧会话仍在运行，请稍后重试。");
         onPhase?.("接续旧版会话");
         return v2Prompt({get,post,session:{...session,remoteId:null},model,signal,onRemote,onPhase,onProgress,
-          text:history,system,research,router,protocol});
+          text:history,system,research,router,protocol,onRequest});
       }
       room = validate(existing);
       if (room.time?.busy > (room.time?.idle || 0)) throw new Error("此 OpenCode 会话仍在运行，请稍后重试。");
@@ -142,6 +143,7 @@
     try {
       // V2 accepts plain prompt text rather than a separate system field.
       const prompt = system ? system+"\n\n用户提问\n"+text : text;
+      onRequest?.(ref.id,system,text);
       const queued = (await (await post(path+"/prompt",{text:prompt})).json()).data;
       if (!queued?.id || queued.sessionID !== room.id || queued.type !== "user")
         throw new Error("OpenCode 未确认这条消息，请检查服务端记录。");
@@ -182,7 +184,7 @@
     } finally { accept(false);if(release)release();signal.removeEventListener("abort",interrupt); }
   }
 
-  async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research}) {
+  async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research,onRequest}) {
     const url = new win.URL(config.ocURL);
     if (!["localhost","127.0.0.1","[::1]"].includes(url.hostname) || !["http:","https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash)
       throw new Error("OpenCode 只接受回环地址。");
@@ -214,9 +216,14 @@
       if (!providerID || !name.join("/")) throw new Error("模型格式应为 provider/model");
       model={providerID,id:name.join("/")};
     }
-    return v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router:config.router,history,protocol:config.protocol});
+    return v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router:config.router,history,protocol:config.protocol,
+      onRequest:(id,system,input)=>onRequest?.(id,system,(system?"用户提问\n":"")+parts.at(-1)?.content,
+        input===history?parts.length-1:0)});
   }
-  S.generate=opts=>opts.steer && S.guidance?S.guidance.generate(opts,generate):generate(opts);
+  // Observe each real prompt after steering has amended it. Probes use the
+  // private generate() directly and never appear as conversation activity.
+  const send=opts=>opts.events?opts.events.run(opts,generate):generate(opts);
+  S.generate=opts=>opts.steer && S.guidance?S.guidance.generate(opts,send):send(opts);
   // The challenge is revealed only in the tool result. Echoing the prompt
   // or merely accepting a tools array cannot pass the round trip.
   S.testModel=async(win,{role,url,model,apiKey,protocol="chat",effort="default"},signal,phase=()=>{})=>{
@@ -304,6 +311,8 @@
     const frame=(text,phase)=>opts.onProgress?.({steps:steps.map(s=>({...s})),text,phase});
     for(;;){
       if(signal?.aborted)throw Error("已停止");
+      if(!steps.length)opts.onRequest?.(config.model,messages.find(m=>m.role==="system")?.content,
+        messages.at(-1)?.content,Math.max(0,messages.filter(m=>m.role!=="system").length-1));
       const res=await checked(win,config.baseURL.replace(/\/+$/,"")+"/chat/completions",headers,body,signal);
       const turn=await completion(res,win,opts,(piece,answer)=>{
         if(steps.length)frame(answer,"生成回答中");
@@ -323,20 +332,22 @@
         const step={tool:name,status:"running"};
         steps.push(step);
         frame("","执行工具中");
-        let result;
+        let result,parsed=false;
         try{
           const args=JSON.parse(call.function.arguments || "{}");
           if(!args || typeof args!=="object" || Array.isArray(args))throw Error("工具参数必须是对象。");
+          parsed=true;
           result=await opts.research.invoke(name,args,signal);
         }catch(e){
           if(signal.aborted)throw e;
-          result={error:e.message || "工具执行失败"};
+          result={error:parsed?e.message || "工具执行失败":"工具参数必须是有效 JSON 对象。"};
+          if(!parsed)opts.onInvalidTool?.(name,call.function.arguments,result.error);
         }
         if(signal.aborted)throw Error("已停止");
         const content=JSON.stringify(result);
         body.messages.push({role:"tool",tool_call_id:call.id,content});
         exchange.push([call.function,content]);
-        step.status=result?.error?"error":"completed";
+        step.status=S.events?.toolStatus(result) || (result?.error?"error":"completed");
         frame("","思考中");
       }
       const snapshot=JSON.stringify(exchange);

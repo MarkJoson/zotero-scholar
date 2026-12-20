@@ -2,17 +2,60 @@
 // commands and MCP can delegate to. Transports and credentials stay local.
 (function(S){
 "use strict";
-const registry=new Map(),commands=new Map(),tools=new Map(),active=new Map();
+const registry=new Map(),commands=new Map(),tasks=new Map(),active=new Map();
+// The relay advertises each wire schema once. A group selects a subset for
+// one caller. Implementation details and replay policies never go over MCP.
+const tools=new Map(),groups=new Map();
+const delegatingTools=new Set(["translation_start","repair_start","margin_start","migration_preview","task_continue","task_control"]);
+const adaptedTools=new WeakMap();
+function adaptDelegatingTool(tool){
+  if(!tool || !delegatingTools.has(String(tool.name).replace(/^scholar_/,"")))return tool;
+  if(adaptedTools.has(tool))return adaptedTools.get(tool);
+  let adapted=tool;
+  for(const key of ["inputSchema","parameters","schema"]){
+    const schema=tool[key];
+    if(!schema || typeof schema!=="object")continue;
+    const properties=schema.properties && typeof schema.properties==="object"?schema.properties:{};
+    if(Object.hasOwn(properties,"followUp"))continue;
+    adapted={...adapted,[key]:{...schema,properties:{...properties,followUp:{
+      type:"boolean",
+      description:"仅当多步目标需要子任务完成后依据结果继续推进时设为 true"
+    }}}};
+  }
+  adaptedTools.set(tool,adapted);
+  return adapted;
+}
+function registerTools(group,definitions,dispatch,once={}){
+  const members=new Map(groups.get(group));
+  for(const raw of definitions){
+    const tool=adaptDelegatingTool(raw);
+    const name=tool.name;
+    if(!name || members.has(name) || (tools.has(name) && tools.get(name)!==tool))
+      throw Error("工具重复或定义冲突 "+name);
+    const policy=Object.hasOwn(once,name)?once[name]:false;
+    members.set(name,{tool,dispatch,once:policy});
+  }
+  groups.set(group,members);
+  for(const raw of definitions){
+    const tool=adaptDelegatingTool(raw);
+    tools.set(tool.name,tool);
+  }
+}
+const schemas=group=>Array.from(groups.get(group)?.values() || [],entry=>entry.tool);
 function register(agent){
   if(registry.has(agent.id))throw Error("重复的 Agent "+agent.id);
+  const task=agent.task;
+  if(task && (!task.kind || tasks.has(task.kind) || typeof task.run!=="function"))
+    throw Error("任务重复或未绑定 "+task.kind);
+  for(const tool of agent.tools || []){
+    if(!Object.hasOwn(agent.actions || {},tool.name) || typeof agent.actions[tool.name]!=="function")
+      throw Error("工具重复或未绑定 "+tool.name);
+  }
+  if(agent.tools)registerTools("reader",agent.tools,(name,scope,args)=>invoke(agent.id,name,scope,args),agent.once);
   registry.set(agent.id,agent);
+  if(task)tasks.set(task.kind,{...task,agent:agent.id});
   for(const [name,command] of Object.entries(agent.commands || {}))
     commands.set(name,{...command,agent:agent.id,name});
-  for(const tool of agent.tools || []){
-    if(tools.has(tool.name) || typeof agent.actions?.[tool.name]!=="function")
-      throw Error("工具重复或未绑定 "+tool.name);
-    tools.set(tool.name,{agent:agent.id,tool});
-  }
 }
 function invoke(id,operation,scope,input){
   const agent=registry.get(id);
@@ -26,11 +69,37 @@ function publish(session,agent,text,extra={}){
   S.refreshStudySessions?.();
   return message;
 }
-function toolset(names){return names.map(name=>tools.get(name).tool);}
+function toolset(names){
+  return names.map(name=>{
+    if(!tools.has(name))throw Error("未注册的工具 "+name);
+    return tools.get(name);
+  });
+}
 function delegate(name,scope,input){
-  const target=tools.get(name);
-  if(!target)throw Error("未注册的工具");
-  return invoke(target.agent,name,scope,input);
+  const entry=groups.get("reader")?.get(name);
+  if(!entry?.dispatch)throw Error("未注册的工具 "+name);
+  return entry.dispatch(name,scope,input);
+}
+// One delivery cache per user turn. Repeating a read must see later edits.
+// Only operations explicitly declared by the owner can share a result.
+function bindTools(group,dispatch){
+  const members=groups.get(group),pending=new Map();
+  return {tools:schemas(group),async invoke(name,scope,args){
+    const entry=members?.get(name);
+    const execute=dispatch || entry?.dispatch;
+    if(!entry || !execute)throw Error("未注册的工具 "+name);
+    const once=typeof entry.once==="function"?entry.once(args):entry.once;
+    if(!once)return execute(name,scope,args);
+    const key=JSON.stringify([name,args],(_,v)=>v && typeof v==="object" && !Array.isArray(v)
+      ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+    if(pending.has(key)){
+      const result=await pending.get(key);
+      return {...result,reused:true,message:"同一轮已提交过该操作，未重复执行。"};
+    }
+    const operation=Promise.resolve(execute(name,scope,args));
+    pending.set(key,operation);
+    return operation;
+  }};
 }
 // Only pass public messages from this paper's task, never runtime objects,
 // unrelated library conversations or tool payloads.
@@ -53,6 +122,7 @@ function stream(job,agent,mirror){
   }
   open();
   return {
+    get current(){return parts.at(-1);},
     trace(text){parts.at(-1).trace.push(text);},
     handoff(child){
       mirror.messages.push(child);
@@ -61,11 +131,14 @@ function stream(job,agent,mirror){
     },
     update({steps,text}){
       let part=0,tools=0;
+      // A tool can emit several process events or no legacy trace at all.
+      // Boundaries follow the model's actual MCP invocations.
+      const counts=parts.map(m=>m.timeline?.filter(e=>e.type==="tool" && e.name).length ?? m.trace.length);
       for(const m of parts){m.steps=[];m.text="";}
       for(const step of steps){
         const m=parts[part];
         m.steps.push(step);
-        if(step.tool && ++tools===m.trace.length && part+1<parts.length){
+        if(step.tool && ++tools===counts[part] && part+1<parts.length){
           part++;tools=0;
         }
       }
@@ -75,7 +148,7 @@ function stream(job,agent,mirror){
       for(const m of parts){
         delete m.partial;
         for(const step of m.steps)if(step.status==="running")step.status="stopped";
-        if(m.text || m.steps.length || m.trace.length)continue;
+        if(m.text || m.steps.length || m.trace.length || m.timeline?.length)continue;
         for(const session of [job.thread,mirror]){
           const i=session.messages.indexOf(m);
           if(i>=0)session.messages.splice(i,1);
@@ -140,11 +213,23 @@ S.describeToolResult=(name,r={})=>{
   if(r.plugin)detail.push("Scholar "+r.plugin,"Zotero "+r.zotero,"最近 "+r.recentFailures.length+" 次工具失败");
   if(r.cache?.cooldownUntil)detail.push("arXiv 冷却至 "+r.cache.cooldownUntil);
   if(r.cache?.original!=null)detail.push("原文"+(r.cache.original?"已缓存":"未缓存")+"，源码"+(r.cache.source?"已缓存":"未缓存"));
+  if(r.download)detail.push(r.download.origin);
+  if(r.sourceReport)detail.push(r.sourceReport.main,r.sourceReport.unresolved?"原稿有未解析引用":r.sourceReport.citations!=null?"原稿 "+r.sourceReport.citations+" 条引文":"");
+  if(r.workspace?.total)detail.push(r.workspace.total+" 份日志");
+  if(r.workspace?.error)detail.push(r.workspace.error);
   if(r.pending)detail.push("待确认");
   if(name==="grep" && r.rows)detail.push("命中 "+r.rows.length+" 条，扫描 "+r.scanned+" 个文件");
   else if(name==="read" && r.start)detail.push("第 "+r.start+"–"+r.end+" 行，共 "+r.total+" 行");
   else if(name==="task_read" && !r.job && r.rows?.length)detail.push(r.rows[0].title,r.rows[0].status);
-  else if(Number.isInteger(r.total))detail.push("共 "+r.total+" 项");
+  else if(name==="bash")detail.push(r.sandbox,r.command,"退出码 "+r.exitCode);
+  else if(name==="project" && r.tools && r.sandbox)detail.push(r.sandbox,Object.values(r.tools).filter(t=>t.path).length+" 个可用程序");
+  else if(name==="project" && r.capabilities)detail.push(r.main,r.draft?"有草稿":"无待验证修改",r.total+" 个文件");
+  else if(name==="project" && r.artifact)detail.push("已生成 "+r.artifact);
+  else if(name==="project" && r.changes)detail.push(r.path,r.exitCode?"退出码 "+r.exitCode:r.total+" 个文件有变化");
+  else if(name==="project" && r.text!=null)detail.push(r.path,r.text.length+" 字符");
+  else if(name==="project" && r.compiler)detail.push(r.compiler.command,"退出码 "+r.compiler.exitCode);
+  else if(r.diagnostic?.compiler)detail.push(r.diagnostic.compiler.program,"退出码 "+r.diagnostic.compiler.exitCode);
+  else if(Number.isInteger(r.total) && (r.total || !r.job))detail.push("共 "+r.total+" 项");
   else if(Array.isArray(r.results))detail.push(r.results.length+" 条结果");
   if(name==="catalog" && r.text)detail.push(r.text);
   if(name==="arxiv_import")detail.unshift(r.created?"已导入":"已复用",r.title);
@@ -152,9 +237,10 @@ S.describeToolResult=(name,r={})=>{
   return detail.filter(Boolean).join(" · ").slice(0,420) || "已返回结果";
 };
 // The same registered actions are exposed to the reader over both transports.
-S.agents={register,perform,invoke,publish,delegate,toolset,route,stream,history,
-  tools:()=>[...tools.values()].map(entry=>entry.tool),
-  hasTool:name=>tools.has(name),
+S.agents={register,perform,invoke,publish,delegate,toolset,route,stream,history,registerTools,bindTools,
+  task:kind=>tasks.get(kind),tasks:()=>Array.from(tasks.values()),
+  tools:(group="reader")=>schemas(group),allTools:()=>Array.from(tools.values()),
+  hasTool:(name,group="reader")=>!!groups.get(group)?.has(name),
   progress:session=>active.get(session),
   stop:session=>active.get(session)?.controller.abort(),
   stopAll(){for(const task of active.values())task.controller.abort();},

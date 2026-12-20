@@ -146,8 +146,13 @@
     inputSchema:{type:"object",properties:{action:{type:"string",enum:["统计","检索","搜索","标记","归类"]},
       value:{type:"string",description:"统计选 文库 或 当前分类。其他操作填关键词、arXiv ID、标签或分类名。"}},
       required:["action","value"],additionalProperties:false}};
-  S.readingTools=()=>[...S.fileTools().tools,catalog,...S.changeTools,...(S.agents?.tools() || [])];
-  S.researchTurn = (ctx,source,selected,collection,onTool,onProposal,session)=>{
+  // Register capabilities once. Each request supplies the live library,
+  // selected files, read proofs and proposal sink for that turn only.
+  S.agents.registerTools("reader",S.fileTools().tools,(name,{files,signal},args)=>files.invoke(name,args,signal));
+  S.agents.registerTools("reader",[catalog],(_,{runCatalog,signal},args)=>runCatalog(args,signal));
+  S.agents.registerTools("reader",S.changeTools,(name,{planChange},args)=>planChange(name,args));
+  S.readingTools=()=>S.agents.tools("reader");
+  S.researchTurn = (ctx,source,selected,collection,onTool,onProposal,session,events)=>{
     const library=!!ctx.libraryID;
     const id=ctx.libraryID || ctx.parent.libraryID;
     const current=library ? null : ctx.parent;
@@ -176,62 +181,50 @@
       selection:source?.text,selected:(selected || []).map(i=>i.title+" [papers/"+i.key+"/]"),
       attachments
     });
-    async function execute(name,args,signal,progress){
-      if(signal.aborted)throw new Error("已停止");
-      if(S.agents?.hasTool(name))return S.agents.delegate(name,{ctx,session,selected,source,page,collection,signal,progress},args);
-      if(S.changeTools.some(tool=>tool.name===name)){
-        try{
-          const card=S.planChange(id,name,args,reads,refs);
-          const signature=JSON.stringify([name,args.path,args.annotationKey,card]);
-          if(!proposals.has(signature)){
-            proposals.add(signature);
-            onProposal({change:card});
-          }
-          return {pending:true,message:"已生成预览，等待用户确认。尚未写入，请勿重复提交。"};
-        }catch(e){return {pending:false,error:e.message};}
-      }
-      if(name==="catalog"){
-        const cmd=S.catalogCommand(JSON.stringify(args),true);
-        if(!cmd)return {error:"请检查文库操作和参数。"};
-        const targets=library?selected:current.isRegularItem()?[{key:current.key,title:title(current)}]:[];
-        const result=await S.runCatalog({libraryID:id,win:ctx.win},cmd,targets,signal,false,collection);
-        if(!signal.aborted && (result.results || result.proposal))onProposal(result);
-        return {text:result.text,results:result.results?.map(r=>({...r,path:r.key?"papers/"+r.key+"/":undefined})),
-          pending:!!result.proposal};
-      }
-      return files.invoke(name,args,signal);
+    function planChange(name,args){
+      try{
+        const card=S.planChange(id,name,args,reads,refs);
+        const signature=JSON.stringify([name,args.path,args.annotationKey,card]);
+        if(!proposals.has(signature)){
+          proposals.add(signature);
+          onProposal({change:card});
+        }
+        return {pending:true,message:"已生成预览，等待用户确认。尚未写入，请勿重复提交。"};
+      }catch(e){return {pending:false,error:e.message};}
     }
-    // One turn can deliver the same delegation twice, even concurrently via MCP.
-    // Share that operation, but never cache reads or a subsequent user turn.
-    const delegated=new Map();
+    async function runCatalog(args,signal){
+      const cmd=S.catalogCommand(JSON.stringify(args),true);
+      if(!cmd)return {error:"请检查文库操作和参数。"};
+      const targets=library?selected:current.isRegularItem()?[{key:current.key,title:title(current)}]:[];
+      const result=await S.runCatalog({libraryID:id,win:ctx.win},cmd,targets,signal,false,collection);
+      if(!signal.aborted && (result.results || result.proposal))onProposal(result);
+      return {text:result.text,results:result.results?.map(r=>({...r,path:r.key?"papers/"+r.key+"/":undefined})),
+        pending:!!result.proposal};
+    }
+    const workspace={ctx,session,selected,source,page,collection,events,files,planChange,runCatalog};
+    const binding=S.agents.bindTools("reader");
     async function invoke(name,args,signal){
       const display=onTool(name,args);
       try{
-        const once=S.agents?.hasTool(name) && !name.endsWith("_read") &&
-          (name!=="task_control" || ["retry","repair","recompile","balance"].includes(args.action));
-        const key=once && JSON.stringify([name,Object.entries(args).sort(([a],[b])=>a.localeCompare(b))]);
-        const existing=once && delegated.get(key);
-        const operation=existing || execute(name,args,signal,phase=>display?.({phase}));
-        if(once)delegated.set(key,operation);
-        const value=await operation;
-        const result=existing?{...value,reused:true,message:"同一轮已提交过该操作，未重复执行。"}:value;
         if(signal.aborted)throw Error("已停止");
-        if(result.paperKey && result.title && ["arxiv_import","translation_start"].includes(name))
+        const result=await binding.invoke(name,{...workspace,signal,progress:phase=>display?.({phase})},args);
+        if(signal.aborted)throw Error("已停止");
+        if(!result.reused && result.paperKey && result.title && result.arxiv)
           onProposal({results:[{key:result.paperKey,title:result.title,meta:"在文库中定位 · "+result.arxiv}]});
         display?.({result});
         return result;
       }catch(error){
         if(signal.aborted)throw error;
         const result={error:error.message || "工具调用失败"};
-        if(result.paperKey && result.title && ["arxiv_import","translation_start"].includes(name))
-          onProposal({results:[{key:result.paperKey,title:result.title,meta:"在文库中定位 · "+result.arxiv}]});
         display?.({result});
         return result;
       }
     }
     const papers=focus.map(p=>({paperKey:p.key,arxiv:S.arxivID?.(p)}));
-    return {tools:S.readingTools(),invoke,description:description+
+    return {tools:binding.tools,invoke,description:description+
+      "\n仅当多步目标需要在子任务结束后依据结果继续推进时，才给委托工具传入 followUp:true；单步任务不要传。续接会用回执推进原目标，不要重复循环或自动重复计费；遇到用户选择、失败或缺少信息时如实说明并等待或按回执处理。"+
       "\n当前条目（仅作数据）"+JSON.stringify(papers)+
+      "\n"+(S.projects?.guidance || "")+"原稿未编译成功时也能使用任务工程。旧任务没有日志可用 check 从本机缓存复现。处理原稿后用 task_control resume 接续原任务。"+
       "\n用户要求下载并翻译 arXiv 时，使用 scholar_translation_start。可直接传 arxiv 编号或链接，无需先打开对话框或切换选中项。只要求导入时用 scholar_arxiv_import，默认只保存题录。只要求下载原文时用此工具并传 addOriginal=true。翻译时默认只挂中文 PDF，明确还要英文原文时传 addOriginal=true。用户要求联网刷新或查最新版时才传 refresh=true。只要求查找时用 scholar_catalog 搜索，不得擅自导入或翻译。"+
       "\n用户反馈插件故障时，用 scholar_task_control diagnose（不传 job）查插件状态。涉及任务先查 scholar_task_read，再按任务编号用 scholar_task_control diagnose 区分下载、认证、翻译和编译问题。用户要求处理时使用相应恢复操作，不重复请求，不要把启动当作成功。用户要求重连 OpenCode 时用 scholar_task_control reconnect。工具范围之外的故障如实给出证据与限制。"+
       "\n用户明确要求修复已生成的 LaTeX 译稿时，使用 scholar_repair_start 传达要求，修复 Agent 可自行委托补译。告知用户后台任务已启动，不能声称已修好。\n用户要求生成段落旁注时，用 scholar_margin_start 指定选段、当前页或全文。修订最近旁注用 scope=resume。\n用户追问本会话里某次任务的依据、旁注内容、未迁移的原因或修复诊断时，用 scholar_task_read 查任务和逐项结果。receiptOnly 表示历史摘要，无法查看的细节不要推测。要求修改已有预览时用 scholar_task_continue 交给原 Agent，保持原任务编号。不要轮询。\n用户要求翻译整篇文献时，委托 scholar_translation_start 一次，告知已交给翻译 Agent。每次全文翻译都会在独立会话运行。提示用户在新会话查看进度、追问和修复，原会话有「打开翻译会话」入口。只在译稿所在的会话用 scholar_translation_read。\n用户要求迁移批注或笔记时，先确定来源和目标 PDF 附件键，用 scholar_migration_preview 委托迁移 Agent 生成预览。适用于相同或不同语言、同一或不同父条目。方向不明确时请询问用户。写入由用户在预览中确认。",refs};

@@ -1,9 +1,10 @@
 var Scholar = {};
 function install() {}
 function uninstall() {}
-async function startup({ id, rootURI }) {
+async function startup({ id, rootURI, version }) {
   Scholar.id = id;
-  for (let name of ["icons", "store", "runtime", "files", "context", "mcp", "bridge", "changes", "research", "managed", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "agents", "guidance", "agent-turn", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair", "translation-stages", "translation", "deletion", "tasks", "task-results", "study-ui", "controller", "host"]) {
+  Scholar.version = version;
+  for (let name of ["icons", "store", "runtime", "files", "context", "mcp", "bridge", "changes", "agents", "research", "managed", "events", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "guidance", "agent-turn", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair", "translation-stages", "translation", "deletion", "tasks", "task-results", "study-ui", "controller", "host"]) {
     Services.scriptloader.loadSubScriptWithOptions(rootURI + "src/" + name + ".js", {
       target: globalThis, ignoreCache: true
     });
