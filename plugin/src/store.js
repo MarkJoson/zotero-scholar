@@ -14,7 +14,7 @@
 
   let idCounter = 0;
   let projects = new Map();
-  let plans = new Map(), templates = [];
+  let plans = new Map(), templates = [], research = {};
   let statePath = null;
   let dirty = false;
   let debounceTimer = null;
@@ -304,6 +304,7 @@
       for (const message of session.messages) if (message.study?.id) refs.add(session.id + "/" + message.study.id);
     const records = Array.from(plans).filter(([key]) => refs.has(key)).map(([,value]) => value);
     return JSON.stringify({ version: VERSION, projects: projectsOut,
+      ...(Object.keys(research).length ? {research} : {}),
       ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) });
   }
 
@@ -362,6 +363,7 @@
     }
     const recovered = { count: 0 };
     projects = normalizeLoaded(raw, recovered);
+    research = isPlainObject(raw.research) ? raw.research : {};
     templates = Array.isArray(raw.templates) ? raw.templates.filter(t=>t && typeof t.id==="string") : [];
     plans = new Map();
     for (const plan of Array.isArray(raw.plans) ? raw.plans : []) {
@@ -599,6 +601,11 @@
 
   S.store = {
     init: init,
+    research(key) {
+      if (!isSafeKey(key) || Object.hasOwn(Object.prototype,key)) throw Error('研究数据键无效');
+      if (!isPlainObject(research[key])) research[key] = {};
+      return research[key];
+    },
     plans: () => plans, templates: () => templates,
     project: project,
     // The controller needs stable references during streaming.

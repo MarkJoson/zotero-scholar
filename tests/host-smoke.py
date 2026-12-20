@@ -551,6 +551,8 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 root = Path(__file__).resolve().parents[1]
 credentials = os.environ.get("SCHOLAR_TEST_CREDENTIALS") == "1"
 script = root/"tests"/("live-host.js" if live else "credentials-host.js" if credentials else "host-smoke.js")
+if os.environ.get("SCHOLAR_TEST_RESEARCH"):
+    script = root/"tests"/"research-host.js"
 subprocess.run(["node","--check",script],check=True)
 work = Path(tempfile.mkdtemp(prefix="scholar-test-"))
 print(work, flush=True)

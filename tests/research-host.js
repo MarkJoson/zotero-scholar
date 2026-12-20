@@ -1,0 +1,45 @@
+// Appended to the isolated test profile's XPI only.
+(async()=>{
+ const S=Scholar,dir=PathUtils.parent(Zotero.Profile.dir),checks=[];
+ const expect=(ok,label)=>{if(!ok)throw Error(label);checks.push(label);};
+ let result="OK";
+ try{
+   await Zotero.uiReadyPromise;
+   const win=Zotero.getMainWindow(),sleep=n=>new Promise(r=>win.setTimeout(r,n));
+   await sleep(1200);
+   expect(Zotero.DataDirectory.dir===PathUtils.join(dir,"data"),"isolated profile");
+   const paper=new Zotero.Item("journalArticle");
+   paper.setField("title","Metadata and file types");await paper.saveTx();
+   const pdf=await Zotero.Attachments.importFromFile({file:PathUtils.join(dir,"fixture.pdf"),parentItemID:paper.id});
+   const reader=await Zotero.Reader.open(pdf.id);
+   for(let i=0;i<100 && !reader._iframeWindow?.document?.querySelector(".scholar-action");i++)await sleep(100);
+   const ctx=S.panel(reader),root=ctx.root;
+   const session=ctx.view.state().session;
+   const invoke=(name,args)=>S.agents.bindTools("reader").invoke(name,{ctx,session,signal:new win.AbortController().signal},args);
+   root.querySelector(".zs-research").click();
+   expect(root.querySelector(".zs-lab-menu"),"open research tools");
+   root.querySelector('button[data-feature="focus"]').click();
+   const first=await invoke("focus",{action:"status"});
+   expect(first.count>5 && first.current,"focus loaded");
+   const next=await invoke("focus",{action:"next"});
+   expect(next.number===first.number+1,"next paragraph");
+   await invoke("focus",{action:"save",text:"依据是什么？"});
+   await invoke("focus",{action:"previous"});
+   const saved=await invoke("focus",{action:"resume"});
+   expect(saved.current.id===next.current.id && saved.question==="依据是什么？","resume paragraph and question");
+   expect(!session.usage && !pdf.getAnnotations().length,"no requests or annotations");
+   for(const width of [320,420,600]){
+     root.style.width=width+"px";await sleep(100);
+     const pane=root.querySelector(".zs-lab-body");
+     expect(pane.clientWidth>0 && pane.scrollWidth<=pane.clientWidth+2,"focus width "+width);
+     expect(root.querySelector(".zs-input").getBoundingClientRect().height>0,"composer visible "+width);
+   }
+   root.querySelector('.zs-lab [aria-label="关闭研究工具"]').click();
+   expect(root.querySelector(".zs-lab").hidden,"closed cleanly");
+   await S.store.flush();
+   const raw=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
+   expect(Object.values(raw.research.focus.marks)[0].question===saved.question,"position persisted");
+ }catch(e){result=String(e)+"\n"+e.stack;}
+ await IOUtils.writeUTF8(PathUtils.join(dir,"checks"),JSON.stringify(checks));
+ await IOUtils.writeUTF8(PathUtils.join(dir,"result"),result);
+})();

@@ -565,7 +565,12 @@
     const api = {state, act:(...args) => act(...args).catch(e => S.alert(win,e.message))};
     const view = S.mount(root,api);
     if(root && S.studyDock)api.study=ctx.study=S.studyDock(ctx);
+    const lab=S.lab?.mount(ctx,root,api);
+    if(lab){
+      const render=view.render;
+      view.render=()=>{render();lab.refresh();};
+    }
     views.add(view);
-    return { ...api, render:() => view.render(), destroy() { S.delegation?.detach(ctx); ctx.study?.destroy(); views.delete(view); view.destroy(); } };
+    return { ...api, render:() => view.render(), destroy() { S.delegation?.detach(ctx); ctx.study?.destroy(); views.delete(view); lab?.destroy(); view.destroy(); } };
   };
 })(Scholar);

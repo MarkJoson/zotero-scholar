@@ -156,12 +156,13 @@
     if (!ann?.text?.trim() || !Number.isInteger(pageIndex)) return;
     const row = S.el(doc,"div","","display:flex;align-items:center;flex-wrap:wrap;gap:2px;padding:0 4px;justify-content:center");
     row.className = "scholar-selection";
-    for (const [label,action] of [["追问",""],["翻译","translate"],["解释","explain"],["概括","summarize"],["旁注","margin"]]) {
+    for (const [label,action] of [["追问",""],["翻译","translate"],["解释","explain"],["概括","summarize"],["旁注","margin"],["专注","focus"]]) {
       const entry=button(doc,label,() => {
         const ctx = S.panel(reader);
         ctx.selection = { text:ann.text.trim(), pageIndex, attachmentID:ctx.item.id, attachmentKey:ctx.item.key };
         ctx.view.render();
-        if (action) ctx.view.act(action);
+        if(action==="focus")S.lab.open(ctx,"focus");
+        else if (action) ctx.view.act(action);
         else ctx.root.querySelector("textarea")?.focus();
       },action || "chat");
       entry.style.cssText+=";margin:0;gap:3px;padding:4px 5px;flex:1;justify-content:center";
