@@ -55,6 +55,32 @@
    expect(session.messages.at(-1).contextUsage?.input===90 && session.usage.chat.total===200,"last request separate from total");
    expect(root.querySelector(".zs-usage-detail")?.textContent.includes("上限未知") || root.textContent.includes("上限未知"),"context usage panel");
    S.config=config;S.generate=generate;
+   const abstract=new Zotero.Item("journalArticle");
+   abstract.setField("title","A second example");
+   abstract.setField("abstractNote","The alternative description uses a different collection of metadata.");
+   await abstract.saveTx();
+   const other=new Zotero.Item("book");
+   other.setField("title","No local file");await other.saveTx();
+   let analyses=0;
+   S.config=()=>({...config(),baseURL:"https://fixture.invalid/v1",model:"mock",chatMissingKey:false});
+   S.generate=async opts=>{
+     analyses++;
+     const {papers}=JSON.parse(opts.messages.at(-1).content);
+     return JSON.stringify({papers:papers.map(({key,chunks})=>{
+       const {id,page,text}=chunks.find(c=>c.text.length>14);
+       const valid={id,page,quote:text.slice(0,22).trim(),claim:"有题录信息",condition:"本地样本"};
+       return {key,findings:[valid,{...valid,page:555}]};
+     }),comparison:"样本范围有限"});
+   };
+   const table=await invoke("evidence",{action:"compare",question:"How is metadata stored?",items:[paper,abstract,other].map(i=>({key:i.key}))});
+   const [one,two,three]=table.rows;
+   expect(table.rows.length===3 && one.findings.length===1 && one.findings[0].page!==555,"reject invented location");
+   expect(two.findings[0].source==="abstract" && !three.findings.length,"abstract vs absent PDF");
+   await S.evidence.open(ctx,table,one,one.findings[0]);
+   const repeat=await S.evidence.run(ctx,session,{project:table.project});
+   expect(analyses===1 && repeat.rows.length===3,"reuse unchanged evidence");
+   expect(root.querySelector(".zs-lab").dataset.feature==="evidence","open evidence from tool");
+   S.config=config;S.generate=generate;
    await S.store.flush();
    const raw=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
    expect(Object.values(raw.research.focus.marks)[0].question===saved.question,"position persisted");
