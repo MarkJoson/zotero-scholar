@@ -254,6 +254,21 @@ DECLARED_THEOREM = re.compile(
     r"\\(?:newtheorem|declaretheorem|newtcbtheorem|renewtheorem)\*?\s*"
     r"(?:\[[^\]]*\]\s*)?\{\s*([\w:.-]+)\s*\}"
 )
+# A theorem counter is also used to typeset ordinary commentary. Respect
+# the displayed environment title, including aliases such as {rmk}{Remark}.
+PROSE_STATEMENTS = {"remark", "remarks", "example", "examples", "note", "notes", "discussion", "explanation"}
+STATEMENT_TITLE = re.compile(r"\s*(?:\[[^\]]*\]\s*)?\{\s*([\w .-]+)\s*\}")
+
+
+def declared_statements(text, legacy):
+    for declaration in DECLARED_THEOREM.finditer(text):
+        env = declaration[1].lower()
+        title = STATEMENT_TITLE.match(text, declaration.end())
+        label = title[1].strip().lower() if title else env
+        if legacy or label not in PROSE_STATEMENTS:
+            yield env
+
+
 CAPTIONS = {"caption", "captionof", "subcaption", "subcaptionbox", "captionbox", "subfloat", "subfigure", "subtable"}
 
 
@@ -569,7 +584,7 @@ def declared_root(root, entries, files):
     return None, None
 
 
-def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, selection=None, boxed_captions=True):
+def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, selection=None, boxed_captions=True, legacy_statements=False):
     files = {}
     candidates = []
     size = 0
@@ -609,7 +624,7 @@ def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, 
         statements = STATEMENTS.copy()
         for data in files.values():
             clean = re.sub(r"(?m)(?<!\\)%.*$", "", data.decode("utf-8-sig", errors="replace"))
-            statements.update(m[1].lower() for m in DECLARED_THEOREM.finditer(clean))
+            statements.update(declared_statements(clean, legacy_statements))
     pending = [(main, False)]
     seen = set()
     total = 0
@@ -1418,13 +1433,14 @@ def work(mode, workspace, selected_main=None, job=None, request=None):
                 if cached:
                     return dict(cached, **{**selection, "main": str(main.relative_to(root))},
                                 compiler=task.compiler(str(main.relative_to(root)), root.parent / "build"))
+        # Pre-1.5 excluded all declared theorem environments, including remarks.
         # Before 1.1.1 boxed captions were skipped. Before 0.15.3 table
         # cells were also translated. Only use exact saved maps.
         if blocks and translations is not None and set(translations) != {r[3] for r in segments}:
-            for prose_only in (True, False):
+            for prose_only, boxed in ((True, True), (True, False), (False, False)):
                 legacy_paths = []
                 _, legacy = project(root, legacy_paths, True, prose_only=prose_only,
-                                    selected_main=selected_main, boxed_captions=False)
+                                    selected_main=selected_main, boxed_captions=boxed, legacy_statements=True)
                 if task:
                     legacy = task.bind(stem, legacy)
                 if set(translations) == {r[3] for r in legacy}:

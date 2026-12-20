@@ -137,6 +137,26 @@ Last paragraph.
             "Nested caption", "Left plot", "Whole plot", "Last paragraph."
         ])
 
+    def test_commentary_using_theorem_counters_is_prose_and_old_maps_still_load(self):
+        self.source.write_bytes(archive([("main.tex", r"""\documentclass{article}
+\newtheorem{formal}{Theorem}
+\newtheorem{rmk}[formal]{Remark}
+\newtheorem*{observationnote}{Note}
+\newtheorem{named}{Definition}
+\begin{document}
+Body text.
+\begin{formal}Not sent.\end{formal}
+\begin{named}Not sent.\end{named}
+\begin{rmk}Discuss the result $x$ and \cite{author}.\end{rmk}
+\begin{observationnote}An explanatory note.\end{observationnote}
+\end{document}""")]))
+        rows = self.run_worker("prepare")["segments"]
+        self.assertEqual([row["text"] for row in rows], [
+            "Body text.", r"Discuss the result $x$ and \cite{author}.", "An explanatory note."
+        ])
+        (self.root / "zh.json").write_text(json.dumps({rows[0]["id"]: "正文"}))
+        self.assertEqual(self.run_worker("saved")["segments"], rows[:1])
+
     def test_existing_block_editions_remain_readable(self):
         self.plan(r"Text.\begin{tabular}{l}Hidden cell\end{tabular}")
         src = self.root / "old"
