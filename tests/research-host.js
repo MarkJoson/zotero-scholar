@@ -104,6 +104,22 @@
    try{await ns.apply(ctx,fresh.changes[0]);}catch{blocked=true;}
    expect(blocked && note.getNote().includes("编辑器刚刚修改"),"preserve concurrent editing");
    checks.push(Zotero.BetterNotes?"Better Notes installed":"native note mode");
+   paper.setField("url","https://arxiv.org/abs/2401.16889v2");
+   await paper.saveTx();
+   const existing=await Zotero.Attachments.importFromFile({file:PathUtils.join(dir,"fixture.pdf"),parentItemID:paper.id});
+   existing.setField("title","中文译文 · arXiv 2401.16889v2 · LaTeX · 源稿版");
+   await existing.saveTx();
+   const estimate=await invoke("batches",{action:"estimate",keys:[paper.key,other.key]});
+   expect(estimate.rows[0]?.estimate.requests===0 && estimate.skipped.length===1,"no-cost preflight and skip non-arXiv");
+   S.lab.open(ctx,"batches");
+   const batch=await invoke("batches",{action:"submit",keys:[paper.key],note:true,repair:false,request:"test-run"});
+   const latest=()=>S.batches.snapshot(ctx).find(g=>g.batch===batch.batch).rows[0];
+   for(let i=0;i<100 && !latest().note && !latest().error;i++)await sleep(100);
+   expect(latest().status==="已入库" && latest().note,"adopted edition drives preview "+JSON.stringify(latest()).slice(0,220));
+   expect(ctx.view.state().session===session && paper.getAttachments().length===2,"no focus theft or duplicate PDF");
+   expect((await invoke("batches",{action:"list"})).tasks.some(t=>t.id===latest().job),"global queue links to task");
+   const repeated=await invoke("batches",{action:"submit",keys:[paper.key],request:"test-run"});
+   expect(repeated.batch===batch.batch,"batch idempotence");
    await S.store.flush();
    const raw=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
    expect(Object.values(raw.research.focus.marks)[0].question===saved.question,"position persisted");

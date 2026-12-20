@@ -76,7 +76,7 @@ async function ask(job,system,data,role,session,signal=job.signal,turn){
     events:S.events?.recorder({job,target:turn || job.message?.study,agent:full?"translator":job.kind,
       refresh:!turn && job.refresh?()=>job.refresh():undefined,
       batch:full && !turn,goal:turn?data.instruction:job.opts?.instruction || job.label}),
-    usageOwner:job.thread,usageScope:job.repair && full?job.message?.study:undefined,usageKind:full?"full":"chat",
+    usageOwner:job.thread,usageScope:S.usage?.attribution(job.message?.study,job.repair && full),usageKind:full?"full":"chat",
     latexBlock:full && typeof data==="string",
     messages:[{role:"system",content:system},{role:"user",content:typeof data==="string"?data:JSON.stringify(data)}],
     signal,onDelta(){},
@@ -128,6 +128,7 @@ S.changeMarks=async(job,undo)=>{
     // The preview can sit open while a manual or Agent step runs.
     for(const verify of undo?job.validators.slice(-1):job.validators)await verify();
     check(job);
+    if(!undo)S.batches?.validate(job.thread,job.message);
     const change=S.agents.task(job.kind)?.change;
     if(change)await change(job,selected,undo,check);
     else for(const c of selected){

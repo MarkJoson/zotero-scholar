@@ -1,4 +1,4 @@
-// Session totals only. A task owns its calls even when the repair transcript
+// Sessions own totals. A task owns its calls even when the repair transcript
 // is mirrored elsewhere. Forks inherit messages, never the parent's spend.
 (function(S){
 "use strict";
@@ -38,7 +38,15 @@ function record(owner,kind,raw,scope,onContextInput){
     read:read<=input?read:0,noCache:+(!valid(read) || read>input),
     reasoning:reasoning<=output?reasoning:0,noReasoning:+(!valid(reasoning) || reasoning>output)});
   add((owner.usage ||= {})[kind] ||= clean(),row);
-  if(scope)add((scope.repairUsage ||= {})[kind] ||= clean(),row);
+  const repair=scope?.task?scope.repair:scope;
+  if(repair)add((repair.repairUsage ||= {})[kind] ||= clean(),row);
+  if(scope?.task){
+    const {task,round,phase}=scope;
+    const costs=task.costs ||= [];
+    let bucket=costs.find(r=>r.round===round && r.phase===phase);
+    if(!bucket){bucket={round,phase,usage:{}};costs.push(bucket);}
+    add(bucket.usage[kind] ||= clean(),row);
+  }
   S.store?.touch?.();
 }
 // A preview and the final GET may contain the same completed steps. Only
@@ -90,5 +98,9 @@ function repairSummary(info){
   });
   return [info.sourceRepairReason,...breakdown].filter(Boolean).join(" · ");
 }
-S.usage={record,turn,normalize,describe,repairSummary};
+function attribution(task,repair=false,phase=task?.stage || task?.kind){
+  if(!task)return;
+  return {task,phase,round:task.round || 1,repair:repair?task:null};
+}
+S.usage={record,turn,normalize,describe,repairSummary,attribution};
 })(Scholar);

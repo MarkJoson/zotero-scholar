@@ -240,6 +240,9 @@ S.startStudy=(ctx,kind,opts,retry)=>{
     main:opts.main,mainChoices:prior?.mainChoices,projectId:opts.projectId || prior?.projectId,
     download:prior?.download,mainReason:opts.main===prior?.main?prior?.mainReason:undefined,
     fromProject:opts.fromProject,sourceHint:opts.sourceHint,translationHint:opts.translationHint};
+  message.study.round=(prior?.round || 0)+1;
+  if(prior?.costs)message.study.costs=prior.costs;
+  if(prior?.batchParent)Object.assign(message.study,{batchParent:prior.batchParent,batchVersion:prior.batchVersion});
   if(prior?.phaseResults)message.study.phaseResults={...prior.phaseResults};
   if(prior?.revisions)message.study.revisions=prior.revisions.map(r=>({...r}));
   if(prior?.requestId || ctx.planRequest)message.study.requestId=prior?.requestId || ctx.planRequest;
@@ -345,7 +348,7 @@ function control(job,action,instruction){
       job.planPause=new Promise(resolve=>{
         const release=()=>{
           job.signal.removeEventListener("abort",release);
-          delete job.planResume;delete job.planPause;
+          delete job.planResume;delete job.planPause;S.capacity?.wake();
           resolve();
         };
         job.planResume=release;

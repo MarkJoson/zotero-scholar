@@ -149,3 +149,11 @@ test("agent operations use the bound selection, revalidate sources and preserve 
   assert.equal(opens[0].id,r.id);
   await assert.rejects(invoke({action:"open",snapshot:snapshot.id,key:c.key,index:2}),/证据编号/);
 });
+test("saved subscription keeps its original research snapshot after a manual project change",async()=>{
+  const {run,a,b,c,logs}=setup();
+  const base=await run({items:[a]});
+  await run({items:[b],project:base.project,replace:true,question:"不同的问题"});
+  const update=await run({items:[c],project:base.project,baseSnapshot:base.id});
+  assert.deepEqual(update.rows.map(r=>r.key),[a.key,c.key]);
+  assert.deepEqual(logs.at(-1).retained.map(r=>r.key),[a.key]);
+});

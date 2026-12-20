@@ -184,3 +184,68 @@ test("partial output, a single supplement and a restart never resend cached pros
   assert.equal(a.translation.retries,0);
   await S.translateRows(task(1),input,null,cache,()=>assert.fail("cache miss"));
 });
+test("F01 five papers across providers share 16 slots and make round-robin progress",async()=>{
+  const jobs=Array.from({length:5},(_,i)=>{
+    const j=task(16);j.id="task"+i;j.config.fullURL+="/"+(i%2);return j;
+  });
+  let active=0,peak=0;
+  const log=[];
+  await Promise.all(jobs.map(job=>S.translateRows(job,rows(24*24),null,null,async(j,_,items)=>{
+    peak=Math.max(peak,++active);log.push(j.id);
+    await wait(3);active--;return translate(items);
+  })));
+  assert.equal(peak,16);
+  assert.equal(new Set(log.slice(0,24)).size,5);
+  assert.ok(jobs.every(j=>j.translation.requests===24));
+  assert.equal(S.capacity.status().active,0);
+});
+test("F01 a throttled provider leaves the global slot free",async()=>{
+  const one=task(1),two=task(1),log=[];
+  two.config.fullURL+="/other";
+  let start;
+  const blocked=new Promise(resolve=>{start=resolve;});
+  const slow=S.translateRows(one,rows(1),null,null,async(j,_,items)=>{
+    log.push("a");
+    if(log.length===1){start();throw Object.assign(Error("limit"),{status:429,retryAfter:75});}
+    return translate(items);
+  });
+  await blocked;
+  await S.translateRows(two,rows(1),null,null,async(j,_,items)=>{log.push("b");return translate(items);});
+  await slow;
+  assert.deepEqual(log,["a","b","a"]);
+});
+test("F02 priority, abort and pause while queued never reserve a slot",async()=>{
+  const create=id=>Object.assign(task(1),{id});
+  const [a,b,c,d,e]=["a","b","c","d","e"].map(create);
+  const log=[];
+  let release;
+  const blocked=new Promise(resolve=>{release=resolve;});
+  const go=job=>S.translateRows(job,rows(2),null,null,async(j,_,items)=>{
+    log.push(job.id);
+    if(j===a)await blocked;
+    return translate(items);
+  });
+  const first=go(a),second=go(b),cancelled=go(c),fourth=go(d),fifth=go(e);
+  await wait(5);
+  b.planPause=new Promise(()=>{});
+  c.controller.abort();
+  await assert.rejects(cancelled,/停止/);
+  S.capacity.prioritize("e");
+  release();await Promise.all([first,fourth,fifth]);
+  assert.deepEqual(log,["a","e","d"]);
+  delete b.planPause;S.capacity.wake();await second;
+  assert.deepEqual(log,["a","e","d","b"]);
+});
+test("F05 preflight uses the actual TeX block cache, duplicate headings and transport batching",async()=>{
+  const cache=disk(),segments=rows(32);
+  segments[31].text=segments[0].text;
+  S.translationEstimate=async()=>({cache,segments});
+  const before=await S.capacity.estimate();
+  assert.equal(before.requests,4);
+  const job=task();
+  await S.translateBlocks(job,segments,cache,async(_,system,text)=>text.replaceAll("Test","测试"));
+  const after=await S.capacity.estimate();
+  assert.equal(before.requests,job.translation.requests);
+  assert.equal(after.requests,0);
+  assert.equal(after.cached,32);
+});

@@ -1,0 +1,193 @@
+const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
+const code=fs.readFileSync("plugin/src/batches.js","utf8");
+const tick=()=>new Promise(r=>setImmediate(r));
+function fixture(data={},projects=new Map()){
+  let i=100;
+  const id=()=>"id"+(++i);
+  const project=k=>{if(!projects.has(k))projects.set(k,{active:"foreground",sessions:[]});return projects.get(k);};
+  const ctx={win:{},libraryID:1,key:"library:1"},origin={backend:"opencode",effort:"medium"};
+  const items=new Map(),jobs=[],controls=[],priorities=[],margins=[],live=new Map();
+  const selection=Array.from({length:10},(_,n)=>{
+    const p={id:n+1,key:"PAPER00"+n,libraryID:1,getField:()=>"Paper "+n,arxiv:"2301.0000"+n+"v1",isRegularItem:()=>true};
+    items.set(p.key,p);return {key:p.key};
+  });
+  const Zotero={Utilities:{randomString:id},Libraries:{get:()=>({filesEditable:true})},
+    Items:{getByLibraryAndKey:(lib,key)=>items.get(key)?.libraryID===lib && items.get(key)}};
+  const S={lab:{data:()=>data,register:d=>S.feature=d},config:()=>({managed:true}),
+    targets:()=>selection,arxivID:p=>p.arxiv,capacity:{estimate:async()=>({requests:5,cached:2,basis:"sample"}),
+      prioritize:key=>priorities.push(key)},
+    store:{touch(){},async flush(){},entries:()=>projects.entries(),liveProject:project,
+      createLive(key,backend,effort,activate){
+        const t={id:id(),backend,effort,messages:[]};
+        const p=project(key);p.sessions.push(t);if(activate)p.active=t.id;return t;
+      }},
+    studyJob:m=>live.get(m),studyBusy:m=>!!live.get(m)?.running,
+    tasks:{taskStatus:j=>j.running?"进行中":"已完成",control(job,action){
+      controls.push([job.id,action]);if(action==="stop")job.finish("cancelled");
+    }},
+    revisions:{adopted:info=>info.revisions?.find(r=>r.adopted),
+      attachment:(info,revision)=>items.get(revision.result),published:({message},pdf)=>{message.study.recovered=pdf.key;}},
+    pdfParagraphs:async()=>[{text:"一段摘要",pageIndex:0}],
+    startStudy(ctx,kind,opts){
+      const session=ctx.session;
+      if(kind==="full")assert.equal(session,ctx.translationSession);
+      const info={id:id(),kind,library:1,parent:ctx.parent.key,status:"进行中",stage:"translate",stages:[]};
+      const message={study:info};session.messages.push(message);
+      let done;
+      const job={id:info.id,message,session,ctx,running:true,done:new Promise(resolve=>done=resolve),
+        finish(error,approved=true){
+          this.running=false;
+          this.error=error;
+          if(error)info.status="等待处理";
+          else if(kind==="full"){
+            const pdf={id:id(),key:id(),parentID:ctx.parent.id,attachmentModificationTime:123};
+            info.result=pdf.key;info.status=approved?"已完成":"待采用";
+            info.revisions=[{result:pdf.key,edition:id(),adopted:approved}];
+            items.set(pdf.key,pdf);
+          }
+          done();
+        }};
+      live.set(message,job);
+      if(kind==="margin"){margins.push(job);job.finish();}else jobs.push(job);
+      return job;
+    }};
+  new Function("Scholar","Zotero",code)(S,Zotero);
+  return {S,b:S.batches,ctx,origin,items,selection,jobs,controls,priorities,margins,projects,data};
+}
+test("ten selected papers, bounded launches, pause, cancellation, priority and background ownership",async()=>{
+  const {b,S,ctx,origin,jobs,controls,priorities,selection,projects}=fixture();
+  const draft=await b.estimate(ctx);
+  assert.deepEqual(draft.rows[0].estimate,{requests:5,cached:2,basis:"sample"});
+  selection.splice(0);
+  const g=await b.submit(ctx,origin,draft,{request:"same"});
+  assert.equal(await b.submit(ctx,origin,draft,{request:"same"}),g);
+  assert.equal(g.rows.length,10);
+  assert.equal(jobs.length,5);
+  assert.equal(projects.get(ctx.key).active,"foreground");
+  assert.equal(S.feature.badge(ctx),10);
+  b.control(ctx,g,g.rows[9],"priority");
+  b.control(ctx,g,g.rows[6],"pause");
+  b.control(ctx,g,g.rows[7],"cancel");
+  b.control(ctx,g,g.rows[2],"pause");
+  assert.equal(jobs[5].ctx.parent.key,g.rows[9].key);
+  assert.deepEqual(priorities,[jobs[5].id]);
+  b.control(ctx,g,g.rows[2],"resume");
+  assert.deepEqual(controls,[[jobs[2].id,"pause"],[jobs[2].id,"resume"]]);
+  b.control(ctx,g,g.rows[6],"resume");
+  for(let n=0;n<jobs.length;n++){jobs[n].finish();await tick();}
+  assert.equal(jobs.length,9);
+  assert.equal(new Set(jobs.map(j=>j.session)).size,9);
+  assert.equal(S.feature.badge(ctx),0);
+  assert.equal(b.snapshot(ctx)[0].rows.filter(r=>r.status==="已入库").length,9);
+  assert.throws(()=>b.control({...ctx,libraryID:2},g,g.rows[0],"resume"));
+  assert.deepEqual(b.snapshot({...ctx,libraryID:2}),[]);
+});
+test("manual restart after interrupted requests, reconcile written attachments once",async()=>{
+  const one=fixture();
+  const {ctx,origin,selection}=one;
+  const g=await one.b.submit(ctx,origin,await one.b.estimate(ctx,selection.slice(0,2)));
+  const stale=one.jobs[0].message.study;
+  stale.status="已中断";
+  const published=one.jobs[1].message.study;
+  Object.assign(published,{publication:{sha256:"digest",edition:"E"},stage:"publish",edition:"E",status:"已中断"});
+  one.b.stop();
+  const copy=JSON.parse(JSON.stringify(one.data)),next=fixture(copy,one.projects);
+  let lookups=0;
+  next.S.findImported=async(p,prior,digest)=>{lookups++;assert.equal(digest,"digest");return {key:"ADOPTED"};};
+  await next.b.start();await next.b.start();
+  assert.equal(lookups,1);
+  assert.equal(published.result,"ADOPTED");
+  assert.equal(published.recovered,"ADOPTED");
+  assert.equal(next.jobs.length,0);
+  assert.equal(stale.status,"已中断");
+  const group=copy.groups[0];
+  let resumes=0;
+  next.S.retryStudy=(ctx,session,message,stage,options)=>{
+    resumes++;assert.equal(message.study,stale);assert.equal(stage,"translate");assert.equal(options.resume,true);
+    return {message,done:Promise.resolve(),error:"interrupted"};
+  };
+  next.b.control(ctx,group,group.rows[0],"resume");
+  assert.equal(resumes,1);
+  assert.equal(group.id,g.id);
+});
+test("dependent previews bind to adopted output, preserve old previews and exclude mirrored costs",async()=>{
+  const {ctx,b,origin,selection,jobs,margins}=fixture();
+  await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,2)),{margin:true,note:true});
+  jobs[0].finish();jobs[1].finish(null,false);
+  await tick();
+  assert.equal(margins.length,1);
+  const info=jobs[0].message.study;
+  assert.equal(margins[0].ctx.item.key,info.result);
+  const bill={phase:"translate",round:1,usage:{full:{reported:1,total:105,missing:1}}};
+  info.costs=[bill];
+  margins[0].message.study.costs=[{...bill,phase:"draft"}];
+  jobs[0].session.messages.push(margins[0].message,{study:{...info,job:"mirror",forkOwner:jobs[0].session.id}});
+  const report=b.snapshot(ctx)[0];
+  assert.equal(report.usage.total,210);
+  assert.equal(report.usage.missing,2);
+  assert.match(report.rows[0].note,/一段摘要/);
+  assert.equal(report.rows[1].note,undefined);
+  assert.equal(report.rows[0].needsUpdate,false);
+  const thread=jobs[0].session,margin=margins[0].message;
+  const note={batchNote:info.id,version:margin.study.batchVersion};
+  thread.messages.push(note);
+  b.validate(thread,note);
+  b.validate(thread,margin);
+  info.revisions[0].edition="NEW";
+  assert.throws(()=>b.validate(thread,note),/已换版，请更新预览/);
+  assert.throws(()=>b.validate(thread,margin),/已换版，请更新预览/);
+  assert.doesNotThrow(()=>b.validate(thread,{study:{kind:"margin"}}));
+  assert.equal(b.snapshot(ctx)[0].rows[0].needsUpdate,true);
+  assert.equal(b.snapshot(ctx)[0].rows[1].needsUpdate,false);
+});
+test("concurrent submissions reserve before flush and storage failure releases the paper",async()=>{
+  const {b,S,ctx,origin,selection,jobs}=fixture();
+  const draft=await b.estimate(ctx,selection.slice(0,1));
+  S.store.flush=async()=>{throw Error("disk");};
+  await assert.rejects(b.submit(ctx,origin,draft),/disk/);
+  assert.equal(b.snapshot(ctx).length,0);
+  let release;
+  S.store.flush=()=>new Promise(resolve=>release=resolve);
+  const first=b.submit(ctx,origin,draft);
+  await assert.rejects(b.submit(ctx,origin,draft),/已在队列/);
+  assert.equal(jobs.length,0);
+  release();const g=await first;
+  assert.equal(jobs.length,1);
+  b.control(ctx,g,g.rows[0],"pause");
+  b.control(ctx,g,g.rows[0],"cancel");
+  await tick();
+  assert.equal(b.snapshot(ctx)[0].rows[0].status,"已取消");
+  const next=b.submit(ctx,origin,draft);
+  assert.throws(()=>b.control(ctx,g,g.rows[0],"resume"),/已有任务/);
+  release();await next;
+  assert.equal(jobs.length,2);
+});
+test("replacement of the adopted edition during note extraction invalidates both dependent previews",async()=>{
+  const {b,S,ctx,origin,selection,jobs,margins}=fixture();
+  let release;
+  S.pdfParagraphs=(ctx,pdf,page)=>{
+    assert.equal(page,0);
+    assert.equal(pdf.key,jobs[0].message.study.result);
+    return new Promise(resolve=>release=resolve);
+  };
+  await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,1)),{note:true,margin:true});
+  jobs[0].finish();
+  await tick();
+  jobs[0].message.study.revisions[0].edition="CHANGED";
+  release([{text:"old note",pageIndex:0}]);
+  await tick();
+  const row=b.snapshot(ctx)[0].rows[0];
+  assert.equal(row.needsUpdate,true);
+  assert.equal(row.note,undefined);
+  assert.equal(margins.length,0);
+});
+test("a cross-paper batch launched from a reader binds each child to its own project",async()=>{
+  const {b,items,origin,selection,projects}=fixture();
+  const ctx={parent:items.get(selection[0].key),win:{},key:"1:"+selection[0].key};
+  const group=await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(1,3)));
+  assert.equal(projects.has(ctx.key),false);
+  for(const row of group.rows){
+    assert.equal(row.project,"1:"+row.key);
+    assert.equal(projects.get(row.project).sessions[0].id,row.session);
+  }
+});

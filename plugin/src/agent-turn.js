@@ -125,7 +125,7 @@ S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,mirror
     const live=progress?.();
     job.update(name+" · 连接 OpenCode");
     const result=await S.agentRuntime.run({win,config,session,signal,timeoutLabel:name+" ",usageOwner:job.thread,
-      usageScope:agent==="repair"?message?.study:undefined,
+      usageScope:S.usage?.attribution(message?.study,agent==="repair"),
       steer:{session:job.thread,mirror,agent,label,jobId:job.id},
       events:S.events?.recorder({job,target:turn || (()=>job.stream?.current || message?.study),
         agent,goal:goal || request.goal || request.followUp || request.instruction || request.request || label || name,

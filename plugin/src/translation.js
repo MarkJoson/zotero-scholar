@@ -156,6 +156,7 @@ async function findImported(parent,publication,sha256){
   if(matches.length>1)throw Error("有多个相同的中文附件，请先核对入库结果。");
   return matches[0] || null;
 }
+S.findImported=findImported;
 const lookup=(parent,title)=>Zotero.Items.get(parent.getAttachments()).find(a=>!a.deleted &&
   a.isPDFAttachment() && a.getField("title")===title);
 async function reflow(job,dir,file,cacheDir,api){
@@ -482,6 +483,28 @@ async function typeset(job,dir,cacheDir,api){
 }
 S.translationDirectory=(parent,id,item)=>path(Zotero.Profile.dir,"scholar-translations",parent.libraryID+"-"+parent.key,
   id?S.parseArxiv(id).replace("/","_"):item.key);
+// Preflight must not resolve remote versions or fetch anything. Use the
+// same cache identity as the engine and do not assume an unversioned match.
+S.translationEstimate=async(ctx,parent,arxiv)=>{
+  const id=S.parseArxiv(arxiv);
+  const unknown=basis=>({requests:null,cached:null,basis});
+  if(!id || !/v[0-9]+$/.test(id))return unknown("待确认 arXiv 版本，未请求网络");
+  const pdf=lookup(parent,"中文译文 · arXiv "+id+" · LaTeX · 源稿版");
+  if(pdf && await pdf.fileExists())return {requests:0,cached:null,basis:"复用同版本中文附件"};
+  const previous=S.store.allSessions().flatMap(s=>s.messages.map(m=>m.study))
+    .filter(t=>t && t.mode==="tex" && t.library===parent.libraryID && t.parent===parent.key &&
+      t.arxiv===id && t.edition && t.inputHash && !t.forkOwner)
+    .sort((a,b)=>b.startedAt-a.startedAt)[0];
+  if(!previous)return unknown("没有同版译段清单，取得源码后才可计算");
+  const dir=S.translationDirectory(parent,id);
+  const file=path(dir,"source.tar");
+  if(!await IOUtils.exists(file) || await IOUtils.computeHexDigest(file,"sha256")!==previous.inputHash)
+    return unknown("未找到同一份源码");
+  const {segments}=await S.editions.load(previous);
+  const source=previous.main?[previous.inputHash,previous.main]:previous.inputHash;
+  const job={win:ctx.win,config:S.config(),opts:{}};
+  return {segments,cache:cache(job,path(dir,"cache"),source)};
+};
 S.translatePaper=async(job,api)=>{
   const {check,identify,ensure}=api;
   const {ctx,opts,flow}=job;

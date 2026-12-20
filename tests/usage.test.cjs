@@ -92,3 +92,18 @@ test("repair attribution excludes initial translation and never duplicates sessi
   assert.equal(usage.repairSummary(scope),"OpenCode 1 次 · 104,719 tokens · 定向补译 1 次 · 1 次用量未知");
   assert.equal(owner.usage.opencode.total,104719);
 });
+test("task phase snapshots retain call ownership across retries and OpenCode mirrors",()=>{
+  const session={},task={round:1,stage:"translate"};
+  usage.record(session,"full",chat,usage.attribution(task));
+  task.stage="repair";
+  const watch=usage.turn(session,usage.attribution(task,true));
+  const steps=[{type:"assistant",id:"done",tokens,finish:"stop"}];
+  watch(steps);watch(steps,true);
+  task.round=2;
+  usage.record(session,"full",undefined,usage.attribution(task,true));
+  assert.deepEqual(task.costs.map(r=>[r.round,r.phase]),[[1,"translate"],[1,"repair"],[2,"repair"]]);
+  assert.equal(task.costs[0].usage.full.total,130);
+  assert.equal(task.costs[1].usage.opencode.total,104719);
+  assert.equal(task.costs[2].usage.full.missing,1);
+  assert.equal(session.usage.opencode.total,104719);
+});

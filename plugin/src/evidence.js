@@ -11,7 +11,7 @@ const uid=()=>Zotero.Utilities.randomString(18);
 const guard=signal=>{if(signal?.aborted)throw Error("研究已停止。");};
 const busy=new Map();
 function selected(ctx,session,items){
-  if(items?.length)return items;
+  if(Array.isArray(items))return items;
   if(session?.papers?.length)return session.papers;
   if(ctx.libraryID)return S.targets(ctx);
   return [{key:ctx.parent.key,attachmentKey:ctx.item?.key}];
@@ -161,8 +161,8 @@ function verify(entry,output){
   if(rejected)row.status+=" · 已排除 "+rejected+" 条页码或摘录不符的结果";
   return row;
 }
-async function run(ctx,session,{question,project,items,signal,onProgress,terms,replace=false,force=false}={}){
-  const previous=project && list(ctx).find(s=>s.project===project);
+async function run(ctx,session,{question,project,baseSnapshot,items,signal,onProgress,terms,replace=false,force=false}={}){
+  const previous=project && list(ctx).find(s=>s.project===project && (!baseSnapshot || s.id===baseSnapshot));
   if(project && !previous)throw Error("找不到当前文库的研究项目。");
   question=tidy(question || previous?.question);
   terms=tidy(terms ?? previous?.terms);
@@ -254,7 +254,7 @@ async function invoke(ctx,session,args,workspace={}){
   const history=list(ctx);
   if(action==="list")return {snapshots:history.map(({id,project,created,scope,question})=>({id,project,created,scope,question}))};
   if(action==="compare"){
-    const items=args.items || (!project?workspace.selected ?? selected(ctx,session):undefined);
+    const items=args.items || (!project?selected(ctx,session,workspace.selected):undefined);
     const result=await run(ctx,session,{question:args.question,project,items,terms:args.terms,
       signal:workspace.signal,onProgress:phase=>workspace.progress?.(phase)});
     if(ctx.view?.state?.().session===session)S.lab.open(ctx,"evidence",{snapshot:result.id});
@@ -359,7 +359,7 @@ function mount({ctx,root,el,button,ask,session,options={}}){
     history.disabled=true;
     try{
       const snapshot=await run(ctx,session(),{question:question.value,terms:terms.value,
-        project:base?.project,items,replace:true,force,signal:controller.signal,onProgress:message});
+        project:base?.project,baseSnapshot:base?.id,items,replace:true,force,signal:controller.signal,onProgress:message});
       if(active!==controller || dead)return;
       show(snapshot);
       message(snapshot.rows.some(r=>r.findings.length)?"摘录已按原文核对。请结合条件判断是否支持结论。":"暂无可核对的摘录。请检查来源或调整检索词。");

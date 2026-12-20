@@ -243,7 +243,7 @@
     }
     // 0.5.0 eagerly created a blank conversation when opening the sidebar.
     const empty = sessions.find(s => s.id === active && !s.messages.length &&
-      !s.remoteId && !s.endpoint && s.title === DEFAULT_TITLE && s.status === "idle");
+      !s.usage && !s.remoteId && !s.endpoint && s.title === DEFAULT_TITLE && s.status === "idle");
     if (empty && !composer) {
       sessions.splice(sessions.indexOf(empty), 1);
       composer = {...empty, pending:true};

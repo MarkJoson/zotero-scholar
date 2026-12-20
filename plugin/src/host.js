@@ -210,6 +210,7 @@
       nodes.push(b,library);
     }
     windows.set(win,nodes);
+    S.batches?.start(win);
   };
   S.removeWindow = win => {
     hideLibrary(win);
@@ -229,6 +230,7 @@
   };
   S.stop = () => {
     S.columns.stop();
+    S.batches?.stop();
     S.stopStudy?.();
     S.abortAll();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.unregisterEventListener(name,fn);

@@ -492,7 +492,7 @@
       });
       const parallel=grid(modelColumns);
       const parallelLabel=el("span","","display:flex;align-items:center;gap:6px;font:13px system-ui");
-      parallelLabel.append(icon("effort",15),"翻译并发数");
+      parallelLabel.append(icon("effort",15),"全部论文共用的翻译并发数");
       const concurrency=control("select","translation-concurrency","全文翻译并发数");
       options(concurrency,concurrencyLevels.map(n=>[String(n),n+" 个请求"+(n===defaultConcurrency?"（默认）":n===1?"（串行）":"")]),String(state.translationConcurrency));
       parallel.append(parallelLabel,concurrency,hint("仅用于全文翻译。遇到限流可调低。"));

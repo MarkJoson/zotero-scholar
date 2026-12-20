@@ -99,43 +99,85 @@ function unpack(unit,value,tex){
   return result;
 }
 function check(signal){if(signal.aborted)throw Error("已停止");}
-function wait(ms,signal){
-  check(signal);
-  return new Promise((resolve,reject)=>{
-    const done=()=>{signal.removeEventListener("abort",cancel);resolve();};
-    const timer=setTimeout(done,ms);
-    const cancel=()=>{clearTimeout(timer);reject(Error("已停止"));};
-    signal.addEventListener("abort",cancel,{once:true});
-  });
+// One round-robin queue for every translation task. Provider backoff, pause
+// and cancellation never occupy slots needed by other papers.
+const providers=new Map(),queues=new Map(),ready=[];
+let active=0,ceiling=16,alarm=null,priority=null;
+function remove(job){
+  const queue=queues.get(job);
+  if(queue)queue.signal.removeEventListener("abort",queue.cancel);
+  queues.delete(job);
+  const i=ready.indexOf(job);
+  if(i!==-1)ready.splice(i,1);
 }
-
-// Share request slots across concurrent papers using the same translation URL.
-const providers=new Map();
-function pool(url,limit){
-  if(providers.has(url))return providers.get(url);
-  let running=0;
-  const queue=[];
-  const state={limit,until:0,users:0,async use(signal,call){
-    check(signal);
-    if(running>=state.limit)await new Promise((resolve,reject)=>{
-      const cancel=()=>{queue.splice(queue.indexOf(next),1);reject(Error("已停止"));};
-      const next=()=>{signal.removeEventListener("abort",cancel);resolve();};
-      queue.push(next);
-      signal.addEventListener("abort",cancel,{once:true});
-    });
-    else running++;
-    try{
-      check(signal);
-      while(state.until>Date.now())await wait(state.until-Date.now(),signal);
-      return await call();
-    }finally{
-      if(queue.length && running<=state.limit)queue.shift()();
-      else running--;
+function pump(){
+  clearTimeout(alarm);alarm=null;
+  while(active<ceiling && ready.length){
+    let index=-1,wake=Infinity;
+    for(let i=0;i<ready.length;i++){
+      const job=ready[i],{service}=queues.get(job);
+      if(service.active>=service.limit || job.planPause)continue;
+      if(service.until>Date.now()){wake=Math.min(wake,service.until);continue;}
+      if(index<0)index=i;
+      if(priority && job.id===priority){index=i;priority=null;break;}
     }
-  }};
-  providers.set(url,state);
-  return state;
+    if(index<0){
+      if(Number.isFinite(wake))alarm=setTimeout(pump,Math.max(1,wake-Date.now()));
+      return;
+    }
+    const [job]=ready.splice(index,1),queue=queues.get(job);
+    const {service}=queue;
+    const ticket=queue.tickets.shift();
+    if(queue.tickets.length)ready.push(job);else remove(job);
+    active++;service.active++;
+    // Start synchronously so that a pause cannot arrive after eligibility
+    // was checked but before the request is handed to the transport.
+    run(ticket,service);
+  }
 }
+async function run(ticket,service){
+  try{check(ticket.signal);ticket.resolve(await ticket.call());}
+  catch(e){ticket.reject(e);}
+  finally{active--;service.active--;pump();}
+}
+function pool(url,limit){
+  ceiling=limit;
+  if(providers.has(url))return providers.get(url);
+  const service={limit,active:0,until:0,users:0,use(job,signal,call){
+    check(signal);
+    return new Promise((resolve,reject)=>{
+      if(!queues.has(job)){
+        const queue={service,tickets:[],signal,cancel(){
+          remove(job);
+          for(const ticket of queue.tickets)ticket.reject(Error("已停止"));
+          pump();
+        }};
+        queues.set(job,queue);
+        signal.addEventListener("abort",queue.cancel,{once:true});
+        ready.push(job);
+      }
+      queues.get(job).tickets.push({resolve,reject,signal,call});
+      pump();
+    });
+  }};
+  providers.set(url,service);
+  return service;
+}
+S.capacity={
+  prioritize(id){priority=id;pump();},
+  wake:pump,
+  status:()=>({limit:ceiling,active,waiting:ready.length}),
+  async estimate(ctx,parent,arxiv){
+    const cached=await S.translationEstimate(ctx,parent,arxiv);
+    if(!cached.segments)return cached;
+    const {segments,cache}=cached;
+    const plans=blockPlans(segments),output=new Map();
+    await restoreBlocks(cache,plans,output,{aborted:false});
+    const misses=plans.filter(p=>p.ids.some(id=>!output.has(id)));
+    return {requests:blockBatches(misses).length,cached:output.size,
+      basis:"本机同版原稿 "+segments.length+" 段 · 当前模型缓存，未含补译与修复"};
+  }
+};
 
 // Old cache keys were hashes of exact groups of 12 source spans. Read them
 // without rewriting them. New entries can also contain just the validated rows.
@@ -341,8 +383,7 @@ async function dispatch(job,rows,units,cache,ask,blocks){
       check(signal);
       try{
         if(job.planPause)await S.plans.checkpoint(job);
-        return await service.use(signal,async()=>{
-          if(job.planPause)await S.plans.checkpoint(job);
+        return await service.use(job,signal,async()=>{
           check(signal);
           const finalSystem=guidance?.prompt(system) || system;
           reserve(finalSystem,payload);

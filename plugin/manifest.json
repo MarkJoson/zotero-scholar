@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Scholar",
   "description": "文库检索与整理、论文阅读会话、全文翻译、段落旁注与跨版本批注与笔记迁移",
-  "version": "1.9.0",
+  "version": "2.0.0",
   "author": "Scholar, OpenAI Codex",
   "icons": {"48":"logo.svg","96":"logo.svg"},
   "applications": {
