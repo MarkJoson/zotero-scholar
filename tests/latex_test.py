@@ -187,6 +187,36 @@ Last paragraph.
         self.assertNotEqual(engine.translated_numbers(r"42\%"),engine.translated_numbers("42"))
         self.assertEqual(engine.translated_numbers(r"42\%"),engine.translated_numbers("42％"))
 
+    def test_translated_emphasis_survives_pdf_rebuild(self):
+        self.plan(r"\paragraph{Relabeling.} We relabel \textit{multi-step} goals with $g$." +
+                  "\n\n" + r"We follow \textbf{these} goals.")
+        title, body, other = [s["id"] for s in self.run_worker("prepare")["segments"]]
+        report = self.translate({title:"事后指令重标记。",body:"我们对 *多步* 目标 $g$ 进行重标记。",other:"我们遵循这些目标。"})
+        self.assertTrue(report["pdfReady"])
+        self.assertFalse([i for i in report["issues"] if i["kind"] == "inline_fallback"])
+        text = subprocess.check_output(["pdftotext",self.root/"chinese.pdf","-"]).decode()
+        self.assertNotIn("We relabel", text)
+        self.assertIn("多步", text)
+        self.assertNotIn("*", text)
+
+    def test_style_recovery_preserves_source_atoms(self):
+        original = r"We \emph{use} $a*b*c$ and \textbf{test} \cite{ref}."
+        self.assertEqual(engine.render_block(original, r"*使用* $a*b*c$ 并 **测试** \cite{ref}。"),
+                         r"\emph{使用} $a*b*c$ 并 \textbf{测试} \cite{ref}。")
+        self.assertIsNone(engine.render_block(original, r"*使用* $a*b*c$ 并 **测试** \cite{other}。"))
+        self.assertIsNone(engine.render_block(original, r"*使用* 并 **测试** \cite{ref}。"))
+        self.assertIsNone(engine.render_block(original, r"*使用* $a*b*c$ 并 **测试** \cite{ref} $x$。"))
+        self.assertNotIn(r"\input", engine.render_block(r"\textit{Use} $x$.",r"*使用* $x$ \input{bad}。"))
+        self.assertEqual(engine.render_block(r"\textbf{Our model.}", "模型。"), r"\textbf{模型。}")
+
+    def test_floatbox_caption_and_previous_edition(self):
+        body = (r"Body." + "\n" + r"\begin{figure}\floatbox[{\capbeside}]{figure}[\FBwidth]"
+                r"{\caption{A maze with $g$.}\label{fig:x}}{Image content.}\end{figure}")
+        self.assertEqual(self.plan(body), ["Body.", "A maze with $g$."])
+        first = self.run_worker("prepare")["segments"][0]
+        (self.root / "zh.json").write_text(json.dumps({first["id"]: "正文。"}))
+        self.assertEqual(self.run_worker("saved")["segments"], [first])
+
     def test_fallback_local_and_repairable(self):
         self.plan("The robot tracks $x$.\n\nAnother sentence.\n\nA third sentence.")
         rows = self.run_worker("prepare")["segments"]

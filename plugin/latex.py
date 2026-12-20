@@ -270,7 +270,7 @@ def caption_args(s, end, name):
         yield pos+1, group(s, pos)-1
 
 
-def spans(s, main, blocks=False, includes=None, statements=None, captions_only=False):
+def spans(s, main, blocks=False, includes=None, statements=None, captions_only=False, boxed_captions=True):
     hidden = []
     start = 0
     active = not main
@@ -320,6 +320,12 @@ def spans(s, main, blocks=False, includes=None, statements=None, captions_only=F
             if not hidden or not any(k in statements for k in hidden):
                 includes.append((include, restricted))
         start = protected(s, m, blocks)
+        if (boxed_captions and restricted and statements is not None and m[0] == r"\floatbox"
+                and not any(k in statements for k in hidden)):
+            # floatrow hides the caption and the artwork inside one command.
+            # Visit the arguments in captions-only mode, never the setup text.
+            for a, b in spans(s[m.end():start], False, blocks, statements=statements, captions_only=True):
+                yield m.end()+a, m.end()+b
         if not active and m[0] in (
             r"\newcommand",
             r"\renewcommand",
@@ -462,22 +468,65 @@ def inline_parts(text):
     yield "text", text[pos:]
 
 
-def render_block(original, translated):
-    """Allow Chinese word order and empty joins. Only copy recognized source TeX."""
+EMPHASIS = {r"\textit{": "*", r"\emph{": "*", r"\textbf{": "**"}
+MARKDOWN_EMPHASIS = re.compile(r"(?<!\*)(\*{1,2})([^*\n]+?)\1(?!\*)")
+
+
+def restore_emphasis(source, parts):
+    """Recover lost typography without guessing a new location for a formula."""
+    styles = Counter(v for k, v in source if k == "style")
+    used = Counter(v for k, v in parts if k == "style")
+    missing = styles - used
+    if not missing or used - styles or not missing.keys() <= EMPHASIS.keys():
+        return parts
+    result = []
+    for kind, value in parts:
+        if kind != "text":
+            result.append((kind, value))
+            continue
+        pos = 0
+        for m in MARKDOWN_EMPHASIS.finditer(value):
+            style = next((v for v in missing if missing[v] and EMPHASIS[v] == m[1]), None)
+            if not style or not m[2].strip():
+                continue
+            result.extend([("text", value[pos:m.start()]), ("style", style),
+                           ("text", m[2]), ("close", "}")])
+            missing[style] -= 1
+            pos = m.end()
+        result.append(("text", value[pos:]))
+    # A whole-block title has unambiguous boundaries even without markers.
+    if (sum(styles.values()) == 1 and not used and sum(missing.values())
+            and source[0][0] == "style" and source[-2][0] == "close" and not source[-1][1]):
+        return [source[0], *result, ("close", "}")]
+    return result
+
+
+def render_block(original, translated, reasons=None):
+    """Preserve source atoms exactly. Loss of emphasis alone never loses prose."""
     def signature(parts):
-        return Counter((kind, value) for kind, value in parts
-                       if kind in ("atom", "style", "close"))
+        return Counter(value for kind, value in parts if kind in ("atom", "style"))
+
+    def reject(reason):
+        if reasons is not None:
+            reasons.append(reason)
+        return None
 
     if not translated.strip() or re.match(r'^\s*(?:\[\s*)?\{\s*"', translated):
-        return None
+        return reject("未收到有效译文")
     if not TOKEN.search(original):
         return " ".join(translated.split()).translate(ESCAPES)
     try:
-        parts = list(inline_parts(translated))
-        if signature(inline_parts(original)) != signature(parts):
-            return None
+        source = list(inline_parts(original))
+        parts = restore_emphasis(source, list(inline_parts(translated)))
+        expected, actual = signature(source), signature(parts)
+        missing, extra = expected - actual, actual - expected
+        for style in EMPHASIS:
+            missing.pop(style, None)
+        if missing or extra:
+            return reject("，".join(label + " " + "、".join(list(diff.elements())[:3])[:120]
+                                   for label, diff in [("缺少", missing), ("多出", extra)] if diff))
     except ValueError:
-        return None
+        return reject("译文的行内格式或公式未闭合")
     return "".join(re.sub(r"\s+", " ", value).translate(ESCAPES) if kind == "text" else value
                    for kind, value in parts)
 
@@ -520,7 +569,7 @@ def declared_root(root, entries, files):
     return None, None
 
 
-def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, selection=None):
+def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, selection=None, boxed_captions=True):
     files = {}
     candidates = []
     size = 0
@@ -580,7 +629,7 @@ def project(root, paths=None, blocks=True, prose_only=True, selected_main=None, 
         label = str(path.relative_to(root))
         includes = [] if blocks else None
         events = []
-        for a, b in spans(text, path == main, blocks, includes, statements, captions_only):
+        for a, b in spans(text, path == main, blocks, includes, statements, captions_only, boxed_captions):
             key = hashlib.sha256(f"{label}\0{a}\0{text[a:b]}".encode()).hexdigest()[:16]
             if blocks:
                 key = "b-" + key
@@ -689,11 +738,12 @@ def rebuild(main, segments, translations, fallbacks=None):
             )
             if text != original:
                 if key.startswith("b-"):
-                    inserted = render_block(original, text)
+                    reasons = []
+                    inserted = render_block(original, text, reasons)
                     if inserted is None:
                         inserted = s[a:b]
                         if fallbacks is not None:
-                            fallbacks.append(key)
+                            fallbacks[key] = reasons[0]
                 else:
                     inserted, b = place_reference(original, inserted, s, b)
                 # Give a plain CJK title a natural break at the subtitle.
@@ -1206,12 +1256,11 @@ def baseline_stem(selected_main):
 
 
 def compiled_report(root, main, paths, segments, translations, workspace, mode, selected_main=None, task=None):
-    fallbacks = []
+    fallbacks = {}
     origins = rebuild(main, segments, translations, fallbacks)
     notices = [
-        issue("inline_fallback", ("行内公式、引用或格式已改变" if translations[k] else "未收到有效译文")
-              + "，本段暂用原文，请修正译文。", id=k)
-        for k in fallbacks
+        issue("inline_fallback", f"{p.name} · 第 {n} 段暂用原文。{fallbacks[k]}。", id=k)
+        for n, (p, _, _, k, _) in enumerate(segments, 1) if k in fallbacks
     ]
     layout_file = workspace / "layout.json"
     layout = (
@@ -1369,13 +1418,18 @@ def work(mode, workspace, selected_main=None, job=None, request=None):
                 if cached:
                     return dict(cached, **{**selection, "main": str(main.relative_to(root))},
                                 compiler=task.compiler(str(main.relative_to(root)), root.parent / "build"))
-        # Pre-0.15.3 editions also contain table cells. Only re-open that
-        # exact layout for old saved maps, never for a fresh API request.
+        # Before 1.1.1 boxed captions were skipped. Before 0.15.3 table
+        # cells were also translated. Only use exact saved maps.
         if blocks and translations is not None and set(translations) != {r[3] for r in segments}:
-            legacy_paths = []
-            _, legacy = project(root, legacy_paths, True, prose_only=False, selected_main=selected_main)
-            if set(translations) == {r[3] for r in legacy}:
-                paths, segments = legacy_paths, legacy
+            for prose_only in (True, False):
+                legacy_paths = []
+                _, legacy = project(root, legacy_paths, True, prose_only=prose_only,
+                                    selected_main=selected_main, boxed_captions=False)
+                if task:
+                    legacy = task.bind(stem, legacy)
+                if set(translations) == {r[3] for r in legacy}:
+                    paths, segments = legacy_paths, legacy
+                    break
         if mode in ("prepare", "saved"):
             return {
                 **selection, "main": str(main.relative_to(root)),

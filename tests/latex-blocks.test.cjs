@@ -164,3 +164,19 @@ test("math stays local across reordered equations and repeated symbols",async()=
   });
   assert.deepEqual([...result.values()],[String.raw`给定 \(f(x)\) 和 $x+42$，使用 $x+42$ 并付费。`,"取 $x+99$。"]);
 });
+
+test("reference keys stay local across repeated and reordered citations, including directed drafts",async()=>{
+  const raw="See \\citep[Fig. 3]{real2022, next} and \\ref{fig:demo}, again \\ref{fig:demo} and $x$.";
+  const masked="See \\citep[Fig. 3]{R1} and \\ref{R2}, again \\ref{R2} and $M1$.";
+  const target="图 \\ref{fig:demo}，另见 \\citep[Fig. 3]{real2022, next}、\\ref{fig:demo} 和 $x$。";
+  const plan=S.mathPlan(raw),reply=plan.mask(target);
+  assert.equal(plan.text,masked);
+  assert.equal(plan.restore(reply),target);
+  const job=task();
+  const out=await S.translateBlocks(job,rows([raw]),null,async(j,p,text)=>{
+    assert.equal(text,masked);
+    return reply;
+  });
+  assert.equal(out.get("b-0"),target);
+  assert.equal(job.translation.requests,1);
+});
