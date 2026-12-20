@@ -20,14 +20,30 @@ function fixture(){
       attachments.push(pdf);return pdf;
     }}};
   const chrome={importESModule:()=>({Subprocess:{async call({arguments:args,workdir:dir}){
-    const [mode,,main]=args.slice(4);
+    const [mode,,main,id,raw]=args.slice(4);
     calls.push(mode);
     if(main)(state.mains ||= []).push([mode,main]);
     const report={issues:[{message:"越界",severity:"error"}],pdfReady:true,pages:2};
     let json=JSON.stringify(mode==="prepare"?{segments:[{id:"b-1",text:"Text"}]}:report);
+    if(mode==="workspace" && JSON.parse(raw).action==="fork"){
+      state.fork={from:JSON.parse(raw).from,id};
+      json=JSON.stringify({ok:true});
+    }
+    let process=[];
+    if(state.worker){
+      const data=await state.worker({mode,main,id,args:raw && JSON.parse(raw)});
+      if(data){
+        json=JSON.stringify(data);
+        if(data.compiler){
+          const event={event:"process",...data.compiler};
+          const frames=["start","exit"].map(phase=>JSON.stringify({...event,phase})).join("\n");
+          process=[frames.slice(0,15),frames.slice(15)];
+        }
+      }
+    }
     if(state.choices && !main)json=JSON.stringify({mainChoices:state.choices});
     if(mode==="compile")files.set(path.join(dir,"chinese.pdf"),"%PDF-base");
-    return {stdout:{readString(){const out=json;json="";return out;}},stderr:{readString(){return "";}},wait:()=>({exitCode:0})};
+    return {stdout:{readString(){const out=json;json="";return out;}},stderr:{readString(){return process.shift() || "";}},wait:()=>({exitCode:0})};
   }}})};
   const S={
     config:()=>({managed:{url:"https://test",model:state.model},fullURL:"https://test",fullModel:state.full===false?"":"translate"}),
@@ -45,7 +61,7 @@ function fixture(){
       }
       if(state.model==="invalid")throw Error("模型不可用");
     }};
-  for(const mod of ["store","agents","translation-agent","translation-stages","tasks","translation","study"])
+  for(const mod of ["store","events","agents","agent-turn","project","translation-agent","translation-stages","tasks","translation","study"])
     new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
   const session=ctx.session=S.store.createLive(ctx.key,"chat","medium");
   return {S,ctx,opts,state,calls,files,session,attachments};
@@ -79,6 +95,9 @@ test("multiple TeX roots wait without billing, resume on disk, keep the selected
   await local.done;
   assert.equal(local.opts.main,main);
   assert.equal(local.error,undefined);
+  assert.deepEqual(state.fork,{from:initial.id,id:local.id});
+  assert.notEqual(local.id,initial.id);
+  assert.equal(local.message.study.projectId,local.id);
   await S.retryStudy(ctx,session,msg,"source",{main:alt}).done;
   assert.equal(msg.study.main,alt);
   assert.ok(attachments.at(-1).getField("title").includes(alt));
@@ -228,4 +247,263 @@ test("two slash translations keep separate requests and reports even with identi
   assert.equal(b.messages.length,2);
   assert.notEqual(a.title,b.title);
   assert.notEqual(a.messages[1].study.id,b.messages[1].study.id);
+});
+
+const failedBuild={error:"unexpected failure",ok:false,compiler:{program:"compiler",args:["--test"],exitCode:7,stderr:"bad option",logs:["logs/build.stderr"]}};
+test("a failed source build reaches OpenCode before translation, real process frames survive arbitrary chunks",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  let job;
+  state.worker=({mode,id,args})=>{
+    assert.equal(id,job.id);
+    if(mode==="baseline")return failedBuild;
+    if(mode==="workspace"){
+      if(args.action==="bash")return {exitCode:0,changes:[{path:"src/main.tex"}]};
+      assert.equal(args.action,"check");
+      return {ok:true,compiler:{...failedBuild.compiler,exitCode:0,stderr:""}};
+    }
+  };
+  S.generate=async({research,messages})=>{
+    const request=JSON.parse(messages[1].content);
+    assert.equal(request.diagnostic.compiler.stderr,"bad option");
+    assert.equal(request.job,job.id);
+    assert.ok(request.goal);
+    assert.equal(calls.includes("translate"),false);
+    assert.deepEqual(research.tools.map(t=>t.name),["project","bash"]);
+    await research.invoke("bash",{command:"fix"});
+    return "已改动";
+  };
+  job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.deepEqual(calls.slice(0,6),["source","baseline","workspace","workspace","prepare","translate"]);
+  assert.deepEqual(job.message.study.timeline.map(e=>e.status),["error","completed"]);
+  assert.equal(job.message.study.diagnostic,undefined);
+  assert.equal(job.message.study.activity[0].text,"已改动");
+});
+test("an unsupported model claim cannot advance the job or spend translation tokens",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.worker=()=>failedBuild;
+  S.generate=async()=>"我修好了。";
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.deepEqual(calls,["source","baseline"]);
+  assert.equal(job.message.study.stage,"source");
+  assert.equal(job.message.study.diagnostic.compiler.exitCode,7);
+  assert.equal(job.message.study.stages[0].state,"waiting");
+  assert.match(job.error,/unexpected failure/);
+});
+test("a reader follows an explicit task link after restart and cannot supply worker paths",async()=>{
+  const {S,ctx,opts,state,session}=fixture();
+  state.worker=()=>failedBuild;
+  const job=S.startStudy(ctx,"full",{...opts,repair:false});
+  await job.done;
+  S.forgetStudy(job.message);
+  const target=job.thread.id,signal=new AbortController().signal;
+  const scope={ctx,session,signal};
+  const args={job:job.id,action:"read",path:"logs/build.stderr",projectId:"unrelated"};
+  await assert.rejects(S.agents.delegate("project",scope,args),/工程/);
+  session.messages.push({toolEvents:[{translationSession:target}]});
+  state.worker=({id,args:request})=>{
+    assert.equal(id,job.id);
+    assert.deepEqual(request,{action:"read",path:"logs/build.stderr"});
+    return {text:"bad option"};
+  };
+  job.thread.messages.push({study:{...job.message.study,id:"different"}});
+  await assert.rejects(S.agents.delegate("project",scope,{...args,job:"different"}),/工程/);
+  const response=await S.agents.delegate("project",scope,args);
+  assert.equal(response.text,"bad option");
+  await assert.rejects(S.agents.delegate("project",scope,{...args,job:"../../../"}),/工程/);
+});
+
+test("a source retry keeps prior evidence and consumes the instruction at the right stage",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.worker=()=>failedBuild;
+  const job=S.startStudy(ctx,"full",{...opts,repair:false});
+  await job.done;
+  S.forgetStudy(job.message);
+  job.message.study=JSON.parse(JSON.stringify(job.message.study));
+  const hint="核对本地模板";
+  S.generate=async({messages,research})=>{
+    assert.equal(JSON.parse(messages[1].content).hint,hint);
+    await research.invoke("project",{action:"check"});
+    return "已验证";
+  };
+  state.worker=({mode})=>{
+    if(mode==="baseline")return failedBuild;
+    if(mode==="workspace")return {ok:true,compiler:{...failedBuild.compiler,exitCode:0}};
+    if(mode==="compile")return {pdfReady:true,pages:2,issues:[]};
+  };
+  const retry=S.retryStudy(ctx,job.thread,job.message,"source",{resume:true,hint,repair:true});
+  await retry.done;
+  const [previous]=job.message.study.previousRuns;
+  assert.equal(previous.timeline[0].result.stderr,"bad option");
+  assert.equal(previous.diagnostic.compiler.exitCode,7);
+  assert.equal(retry.error,undefined);
+  assert.equal(retry.hint,undefined);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+  assert.equal(calls.some(c=>c.startsWith("invalid:")),false);
+});
+
+test("a trial branches lazily and cannot change the adopted project's identity before acceptance",async()=>{
+  const {S,ctx,opts,state}=fixture();
+  const job=S.startStudy(ctx,"full",{...opts,repair:false});
+  await job.done;
+  const parent=job.message.study.projectId;
+  let revision;
+  state.worker=({mode,id,args})=>{
+    assert.equal(mode,"workspace");
+    if(args.action==="fork")return {ok:true};
+    if(args.action==="bash")revision=id;
+    return {ok:true};
+  };
+  const scope={job,trial:true,signal:job.signal};
+  await S.projects.invoke(scope,"bash",{command:"inspect"});
+  await S.projects.invoke(scope,"project",{action:"check"});
+  assert.deepEqual(state.fork,{from:parent,id:revision});
+  assert.notEqual(revision,parent);
+  assert.equal(job.trialProject,revision);
+  assert.equal(job.message.study.projectId,parent);
+});
+test("source agent edits via project without shell, and automatically verifies before translation",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.worker=({mode,args})=>{
+    if(mode==="baseline")return failedBuild;
+    if(mode==="workspace"){
+      if(args.action==="edit"){
+        assert.deepEqual(args,{action:"edit",path:"main.tex",oldText:"before",newText:"after"});
+        return {draft:true,changes:[{path:"src/main.tex"}]};
+      }
+      assert.equal(args.action,"check");
+      return {ok:true};
+    }
+  };
+  S.generate=async({research})=>{
+    const result=await research.invoke("project",{action:"edit",path:"main.tex",oldText:"before",newText:"after",from:"bad"});
+    assert.ok(result.draft);
+    return "已修改";
+  };
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.deepEqual(calls.slice(0,6),["source","baseline","workspace","workspace","prepare","translate"]);
+});
+test("project edits fork for a PDF trial, reads stay on original until first write",async()=>{
+  const {S,ctx,opts,state}=fixture();
+  const job=S.startStudy(ctx,"full",{...opts,repair:false});
+  await job.done;
+  const ids=[];
+  state.worker=({mode,id,args})=>{
+    if(mode==="workspace")ids.push([args.action,id]);
+    return {ok:true};
+  };
+  const scope={job,trial:true,signal:job.signal};
+  await S.projects.invoke(scope,"project",{action:"status"});
+  assert.equal(job.trialProject,undefined);
+  await S.projects.invoke(scope,"project",{action:"write",path:"helper.tex",content:"hi"});
+  await S.projects.invoke(scope,"project",{action:"edit",path:"helper.tex",oldText:"hi",newText:"hey"});
+  assert.equal(ids[0][1],job.message.study.projectId);
+  assert.deepEqual(ids.slice(1),["fork","write","edit"].map(k=>[k,job.trialProject]));
+  assert.notEqual(job.trialProject,job.message.study.projectId);
+});
+test("a declared root appears before repair and stays pinned across retry, including manual override",async()=>{
+  const {S,ctx,opts,state}=fixture(),main="article/main.tex",alt="other.tex";
+  state.model="correct";
+  state.worker=({mode,main:entry})=>{
+    if(mode==="baseline" && !entry)return {...failedBuild,main,mainReason:"00README.json 指定",alternatives:[main,alt]};
+    if(mode==="workspace")return {ok:true};
+  };
+  S.generate=async({messages,research})=>{
+    assert.equal(JSON.parse(messages[1].content).main,main);
+    await research.invoke("project",{action:"check"});
+    return "ok";
+  };
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.equal(job.error,undefined);
+  assert.equal(job.message.study.main,main);
+  assert.deepEqual(job.message.study.mainChoices,[main,alt]);
+  assert.deepEqual(state.mains.map(r=>r[1]),[main,main,main]);
+  const changed=S.retryStudy(ctx,job.thread,job.message,"source",{main:alt});
+  await changed.done;
+  assert.equal(changed.message.study.mainReason,undefined);
+  assert.equal(changed.message.study.main,alt);
+});
+for(const ok of [true,false])test("a provider disconnect after editing uses the local check, success="+ok,async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.model="correct";
+  state.worker=({mode,args})=>{
+    if(mode==="baseline")return failedBuild;
+    if(mode==="workspace")return args.action==="edit"?{changes:[{path:"src/main.tex"}]}:ok?{ok:true}:failedBuild;
+  };
+  S.generate=async({research})=>{
+    await research.invoke("project",{action:"edit",path:"main.tex",oldText:"x",newText:"y"});
+    throw Error("upstream disconnected");
+  };
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.equal(calls.includes("translate"),ok);
+  assert.equal(calls.filter(x=>x==="workspace").length,2);
+  assert.match(job.warning || job.error,/upstream disconnected/);
+});
+test("pause before a source tool does not write and next turn carries the same session and new instructions",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  let round=0,job;
+  state.model="correct";
+  state.worker=({mode,args})=>{
+    if(mode==="baseline")return failedBuild;
+    if(mode==="workspace"){assert.equal(args.action,"check");return {ok:true};}
+  };
+  S.generate=async({research,messages,onRemote,session})=>{
+    if(!round++){
+      onRemote("ses_current");
+      S.tasks.control(job,"pause");
+      assert.equal((await research.invoke("project",{action:"write"})).paused,true);
+      setImmediate(()=>S.tasks.control(job,"resume","保留所有作者姓名"));
+      return "暂停";
+    }
+    assert.equal(session.remoteId,"ses_current");
+    assert.equal(JSON.parse(messages[1].content).hint,"保留所有作者姓名");
+    await research.invoke("project",{action:"check"});
+    return "已核对";
+  };
+  job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.equal(job.error,undefined);
+  assert.equal(round,2);
+  assert.equal(calls.filter(r=>r==="workspace").length,1);
+  assert.equal(job.sourceRepair,undefined);
+});
+test("a successful build with unresolved references is shown to the enabled repair agent before translating",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.model="correct";
+  state.worker=({mode})=>{
+    if(mode==="baseline")return {ok:true,unresolved:true,citations:0};
+    if(mode==="workspace")return {ok:true,unresolved:false,citations:3};
+  };
+  S.generate=async({research,messages})=>{
+    assert.equal(JSON.parse(messages[1].content).findings.unresolved,true);
+    assert.ok(!calls.includes("translate"));
+    await research.invoke("project",{action:"check"});
+  };
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.equal(job.error,undefined);
+  assert.equal(job.message.study.sourceReport.citations,3);
+  assert.equal(job.message.study.sourceReport.unresolved,false);
+});
+test("source resume after lost live job binds only its own original repair session",async()=>{
+  const {S,ctx,opts,state}=fixture();
+  state.worker=({mode})=>mode==="baseline"?failedBuild:mode==="workspace"?{ok:true}:null;
+  state.model="correct";
+  S.generate=async({onRemote})=>{onRemote("ses_work");return "paused";};
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  assert.ok(job.error);
+  S.forgetStudy(job.message);
+  job.message.study=JSON.parse(JSON.stringify(job.message.study));
+  S.generate=async({session,research})=>{
+    assert.equal(session.remoteId,"ses_work");
+    await research.invoke("project",{action:"check"});
+  };
+  const resumed=S.retryStudy(ctx,job.thread,job.message,"source",{resume:true});
+  await resumed.done;
+  assert.equal(resumed.error,undefined);
 });

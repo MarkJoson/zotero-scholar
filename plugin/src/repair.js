@@ -1,5 +1,5 @@
-// Only the current edition's prose and engine-defined layout actions are editable.
-// The model is never given the archive path, file handles or a raw TeX writer.
+// Project edits target a source copy. Translated PDF trials remain separate
+// until the agent compares the candidate with the currently adopted edition.
 (function(S){
   "use strict";
   const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
@@ -11,12 +11,13 @@
     {name:"repair_read",description:"Inspect one reported ID before editing. Returns original and translation, or layout preview and supported actions.",
       inputSchema:object({id},["id"])},
     {name:"repair_apply",description:"Preview a batch of {id,text} translations or {id,action} layout options, then recompile and compare the PDF. Keep original inline formulas, citations and formatting intact in each complete block. Never add commands. Inspect remaining problems again before another batch.",
-      inputSchema:object({edits:{type:"array",items:edit,minItems:1,maxItems:12}},["edits"])},
+      inputSchema:object({edits:{type:"array",items:edit,maxItems:12}},["edits"])},
     {name:"repair_decide",description:"Adopt or discard the pending compiled trial based on evidence and user intent. Give a short public reason. An unadopted trial never replaces the accepted PDF.",
       inputSchema:object({trial:{type:"integer",minimum:1},adopt:{type:"boolean"},reason:{type:"string"}},["trial","adopt","reason"])},
-    ...S.agents.toolset(["translation_read","translation_draft"])
+    ...S.agents.toolset(["translation_read","translation_draft"]),...(S.projects?.tools || [])
   ];
   const instruction="Scholar · 修复排版。用 scholar_repair_report 读取诊断，按需用 scholar_repair_read 查看具体目标。"+
+    (S.projects?.guidance || "")+"如果故障源自模板或依赖，可在工程副本中修复，保持原文和译段标识稳定。用 project check 验证原稿后用 repair_apply 提交空 edits 试排中文版，再用 repair_decide 选择结果。"+
     "你是修复 Agent。表格内容、图内文字、公式、定义和定理陈述有意保留原文，不视作漏译，图题和表题需要翻译。不要为核对数值反复补译。报告只提供线索。用 scholar_translation_read 按关键词、编号或分页查阅全部原文和译文，包括未标记的段落。"+
     "需要改译时可用 scholar_translation_draft 把指定 id 和具体要求委托给翻译 Agent。它使用独立翻译接口并返回候选，切勿反复抽取候选。"+
     "审查后再用 scholar_repair_apply 提交。用户只询问时报告发现即可，不要修改。"+
@@ -71,28 +72,20 @@
 
   S.improvesLayout=improves;
   S.repairWithTools=async(job,session,{report,segments,zh,compile,gate,event,check,accept,initialLayout,progress})=>{
-    const {win,signal,config}=job;
     const originals=new Map(segments.map(s=>[s.id,s.text]));
     const drafts=new Map();
     const edition={segments,zh};
     let layout={...initialLayout},attempts=0,accepted=0,readReport=false,submitted=false,pending=null,working=null,fatal=null;
-    const abort=new win.AbortController();
-    let timeout;
-    const stop=()=>abort.abort();
-    const touch=()=>{
-      clearTimeout(timeout);
-      timeout=setTimeout(stop,(config.managed?.options?.timeout || 180)*1000);
-    };
-    const guard=()=>{
+    const guard=signal=>{
       check(job);
-      if(signal.aborted || abort.signal.aborted)throw Error("排版修复已停止或超时。");
+      if(job.signal.aborted || signal?.aborted)throw Error("排版修复已停止。");
     };
     const layouts=()=>report.layoutTargets || [];
     const issues=()=>report.issues || [];
     const list=(offset=0,current=report)=>{
       const end=offset+20,problems=current.issues || [],targets=current.layoutTargets || [];
       return {paper:job.ctx?.title,arxiv:job.opts?.arxiv,main:job.opts?.main,segments:segments.length,translationRequests:job.translation?.requests,
-        pages:current.pages,originalPages:current.originalPages,overfull:current.overfull,
+        pages:current.pages,originalPages:current.originalPages,overfull:current.overfull,compiler:current.compiler,
         unresolved:current.unresolved,missingGlyphs:current.missingGlyphs,error:current.error,total:problems.length,
         issues:problems.slice(offset,end).map(({id,kind,message,page,severity,overflowPt})=>
           ({id,kind,page,severity,overflowPt,message:String(message||"").slice(0,300)})),
@@ -107,12 +100,12 @@
       if(!originals.has(id) || !Object.hasOwn(zh,id))return null;
       return {id,source:originals.get(id),text:zh[id],...(issues().some(i=>i.id===id && i.kind==="inline_fallback")?{fallback:true,rendered:originals.get(id)}:{})};
     };
-    async function apply(edits){
+    async function apply(edits,signal){
       submitted=true;
       if(pending)return fail("请先用 repair_decide 决定试排 "+pending.trial+" 是否采用。");
-      if(!Array.isArray(edits) || !edits.length || edits.length>12)return fail("每次应提交 1 到 12 个修改。");
+      if(!Array.isArray(edits) || edits.length>12)return fail("请提交至多 12 个修改，仅复编时可提交空数组。");
       const updated={...zh},nextLayout={...layout};
-      const seen=new Set(),diff=[],changes=[];
+      const seen=new Set(),changes=[];
       for(const item of edits){
         if(!fields(item,["id","text","action"]) || seen.has(item.id))
           return fail("修改参数无效或同一批内重复编号。");
@@ -124,74 +117,78 @@
           if(text!==undefined || !current.actions.includes(action) || action===layout[id])
             return fail("仅可选用目标列出的新排版动作。");
           nextLayout[id]=action;
-          diff.push(id+" · "+action);
+          changes.push({id,action,previous:layout[id]});
         }else{
           if(action!==undefined || !validText(zh[id],text,current.source))
             return fail("请提交修改后的完整译段，保留原文行内命令。");
           changes.push({id,source:current.source,before:zh[id],after:text,numbersChanged:numbers(zh[id])!==numbers(text)});
           updated[id]=text;
-          diff.push(zh[id]+"\n→ "+text);
         }
       }
-      guard();
+      guard(signal);
       const trial=++attempts;
       job.update("试排第 "+trial+" 版 · 编译中");
       let candidate;
-      try{candidate=await compile(updated,nextLayout);}
-      catch{guard();return fail("试排编译失败，保留原版。");}
-      guard();
+      try{candidate=await compile(updated,nextLayout,"trial",signal);}
+      catch(e){guard(signal);return {...fail(e.message),compiler:e.report?.compiler};}
+      guard(signal);
       if(!candidate?.pdfReady || candidate.error){
-        event("assistant","试排没有生成可用 PDF，保留原版。");
         return {accepted:false,error:"试排未生成可用 PDF。",candidate:candidate && list(0,candidate)};
       }
       pending={trial,candidate,updated,nextLayout};
-      event("assistant","试排第 "+trial+" 版 · 等待 Agent 选择\n"+diff.join("\n"));
       return {trial,accepted:false,before:list(),candidate:list(0,candidate),changes,
         improved:improves(report,candidate),next:"repair_decide"};
     }
-    async function decide({trial,adopt,reason}){
+    async function decide({trial,adopt,reason},signal){
       if(!pending || pending.trial!==trial || typeof adopt!=="boolean" || typeof reason!=="string")
         return fail("请指定当前试排编号、是否采用和理由。");
-      guard();
+      guard(signal);
       const {candidate,updated,nextLayout}=pending;
       if(adopt){
-        if(accept)await accept(candidate,updated,nextLayout);
-        guard();
+        if(accept)await accept(candidate,updated,nextLayout,signal);
+        guard(signal);
         report=candidate;
         Object.assign(zh,updated);
         layout=nextLayout;
         accepted++;job.reviewOnly=false;job.declined=false;
-      }else if(!accepted)job.declined=true;
+      }else{
+        delete job.trialProject;
+        if(!accepted)job.declined=true;
+      }
       pending=null;
-      event("assistant",(adopt?"已复验本次修改":"保留上一版")+" · "+reason);
       return {accepted:adopt,trial,report:list()};
     }
-    async function invoke(name,args={}){
-      guard();
-      touch();
+    async function invoke(name,args,signal){
+      guard(signal);
       if(fatal || working)return fail("当前无法修改，请等待编译结束。");
       if(job.pauseRequested)return fail("用户请求暂停。请先结束本轮对话，等待补充指令。");
+      if(name==="project" || name==="bash"){
+        if(pending && S.projects.modifies(name,args.action))
+          return fail("请先确认或丢弃当前试排，再修改工程。");
+        working=S.projects.invoke({job,signal,trial:true},name,args);
+        try{const result=await working;guard(signal);return result;}
+        catch(e){guard(signal);return fail(e.message);}
+        finally{working=null;}
+      }
       if(name==="translation_read"){
         const data=await S.agents.delegate(name,{edition:{...edition,fallbacks:issues().filter(i=>i.kind==="inline_fallback").map(i=>i.id)}},args);
         readReport=true;
-        event("assistant","查阅原译文 · "+data.rows.length+" 段 / 共 "+data.total+" 段");
         return data;
       }
       if(name==="translation_draft"){
         if(!originals.has(args.id) || !args.instruction?.trim())return fail("请指定有效译段和补译要求。");
         const key=JSON.stringify([args.id,zh[args.id],args.instruction]);
-        event("assistant","委托翻译 Agent · "+args.id+" · "+args.instruction);
         if(!drafts.has(key)){
           job.update("翻译 Agent · 定向补译");
-          const scope={edition,job,session:job.thread,from:"repair",signal:abort.signal};
+          const scope={edition,job,session:job.thread,from:"repair",signal};
           working=S.agents.delegate(name,scope,args);
           drafts.set(key,working);
         }
         try{
           const result=await drafts.get(key);
-          guard();
+          guard(signal);
           return result;
-        }catch(e){guard();return fail(e.message);}
+        }catch(e){guard(signal);return fail(e.message);}
         finally{working=null;}
       }
       if(name==="repair_report" && fields(args,["offset","trial"])){
@@ -200,54 +197,42 @@
         readReport=true;
         if(args.trial!==undefined && (!pending || pending.trial!==args.trial))return fail("找不到待选试排版本。");
         const data=list(offset,args.trial?pending.candidate:report);
-        event("assistant","读取排版报告 · "+data.total+" 项诊断");
         return data;
       }
       if(name==="repair_read" && fields(args,["id"]) && typeof args.id==="string"){
         const data=inspect(args.id);
         if(!data)return fail("请使用当前译稿的译段或布局目标。");
         readReport=true;
-        event("assistant","检查修复目标 · "+args.id);
         return data;
       }
-      if(name==="repair_decide")working=decide(args);
-      else if(name==="repair_apply" && fields(args,["edits"]))working=apply(args.edits);
+      if(name==="repair_decide")working=decide(args,signal);
+      else if(name==="repair_apply" && fields(args,["edits"]))working=apply(args.edits,signal);
       else return fail("工具名或参数错误。");
       try{return await working;}
       catch(e){fatal=e;return fail("编译异常，修复已终止。");}
       finally{working=null;}
     }
-    signal.addEventListener("abort",stop,{once:true});
-    try{
-      event("user",issues().slice(0,5).map(i=>i.message).join("\n") || "检查译文排版");
-      do{
-        await gate(job);
-        guard();
-        const hint=job.hint?.trim() || "";
-        if(hint)event("user",hint);
-        job.hint="";
-        job.update("OpenCode 正在检查排版");
-        touch();
-        try{
-          const live=progress?.();
-          const response=await S.generate({win,session,config,steer:{session:job.thread,mirror:session,agent:"repair",label:job.opts?.arxiv && "修复 · "+job.opts.arxiv},signal:abort.signal,research:{tools:S.repairTools,invoke},
-            messages:[{role:"system",content:instruction},{role:"user",content:JSON.stringify({hint,priorMessages:job.handoff})}],
-            onDelta(){},onProgress:frame=>{touch();live?.(frame);},
-            onPhase(phase){if(!working && !abort.signal.aborted)job.update("OpenCode · "+phase);},
-            onRemote(id){job.remoteId=session.remoteId=id;job.trackRemote?.(id);}});
-          job.reviewOnly=job.declined || (!submitted && typeof response==="string" && !!response.trim() && readReport);
-        }finally{clearTimeout(timeout);}
-        guard();
-        if(fatal)throw fatal;
-      }while(job.pauseRequested);
-      if(pending)throw Error("Agent 未确认最后一次试排，保留此前版本。");
-      if(!accepted && !job.reviewOnly)throw Error(attempts?"未采用本次试排，保留此前版本。":"OpenCode 未通过工具查阅或修改译稿。");
-      return report;
-    }finally{
-      stop();
-      signal.removeEventListener("abort",stop);
-      // A disconnected provider must not leave a late writer in the workspace.
-      if(working)await working.catch(()=>{});
-    }
+    event("user",issues().slice(0,5).map(i=>i.message).join("\n") || "检查译文排版");
+    do{
+      await gate(job);
+      guard();
+      const hint=job.hint?.trim() || "";
+      if(hint)event("user",hint);
+      job.hint="";
+      const response=await S.agentTurn(job,{
+        agent:"repair",mirror:session,progress,tools:S.agents.tools("repair"),prompt:instruction,
+        label:job.opts?.arxiv && "修复 · "+job.opts.arxiv,
+        goal:hint || "检查并修复译稿排版",
+        request:{hint,priorMessages:job.handoff},
+        workspace:()=>({invoke,busy:()=>!!working})
+      });
+      guard();
+      if(fatal)throw fatal;
+      job.reviewOnly=job.declined || (!submitted && typeof response==="string" && !!response.trim() && readReport);
+    }while(job.pauseRequested);
+    if(pending)throw Error("Agent 未确认最后一次试排，保留此前版本。");
+    if(!accepted && !job.reviewOnly)throw Error(attempts?"未采用本次试排，保留此前版本。":"OpenCode 未通过工具查阅或修改译稿。");
+    return report;
   };
+  S.agents?.registerTools?.("repair",S.repairTools);
 })(Scholar);

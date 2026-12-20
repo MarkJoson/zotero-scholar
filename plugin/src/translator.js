@@ -287,8 +287,30 @@ async function dispatch(job,rows,units,cache,ask,blocks){
   const total=blocks?pending.length:plans.length;
   const guidance=S.guidance?.batch(job,"translator");
   const stats=job.translation={total,done:total-pending.length,
-    blocks,cached:output.size,active:0,limit,requests:0,initial:0,retries:0,supplements:0,splits:0,
+    blocks,cached:output.size,active:0,limit,requests:0,inputChars:0,initial:0,retries:0,supplements:0,splits:0,
     causes:{},started:Date.now(),completed:0};
+  const positiveLimit=value=>Number.isSafeInteger(value)&&value>0?value:0;
+  const maxRequests=positiveLimit(job.config.maxTranslationRequests);
+  const maxChars=positiveLimit(job.config.maxTranslationChars);
+  function inputSize(system,payload){
+    const body=typeof payload==="string"?payload:(JSON.stringify(payload) || "");
+    return (system || "").length+body.length;
+  }
+  function budgetError(kind,limit,need){
+    const reason=kind==="requests"?"已用完 "+limit+" 次请求":"已用 "+stats.inputChars+" 字符，下一批需 "+need+" 字符，超过 "+limit+" 字符上限";
+    const message="本次翻译"+reason+"。可在「隐私与用量」调整上限，再从缓存继续。";
+    const error=Error(message);
+    error.code="TRANSLATION_BUDGET_EXCEEDED";
+    error.budget=true;
+    return error;
+  }
+  function reserve(finalSystem,payload){
+    const chars=inputSize(finalSystem,payload);
+    if(maxRequests && stats.requests>=maxRequests)throw budgetError("requests",maxRequests);
+    if(maxChars && stats.inputChars+chars>maxChars)throw budgetError("chars",maxChars,chars);
+    stats.requests++;
+    stats.inputChars+=chars;
+  }
   function count(reason){stats.causes[reason]=(stats.causes[reason] || 0)+1;}
   const url=job.config.fullURL;
   const service=pool(url,limit);
@@ -310,11 +332,13 @@ async function dispatch(job,rows,units,cache,ask,blocks){
       check(signal);
       try{
         return await service.use(signal,async()=>{
-          stats.active++;stats.requests++;
+          const finalSystem=guidance?.prompt(system) || system;
+          reserve(finalSystem,payload);
+          stats.active++;
           if(attempt)stats.retries++;
           else stats[kind]++;
           show();
-          try{return await ask(job,guidance?.prompt(system) || system,payload,"full",null,signal);}
+          try{return await ask(job,finalSystem,payload,"full",null,signal);}
           catch(e){
             if(e.status===429){
               count("HTTP 429");
@@ -443,13 +467,13 @@ async function dispatch(job,rows,units,cache,ask,blocks){
   const unresolved=[];
   let next=0,failure;
   async function worker(){
-    while(!signal.aborted && next<pending.length){
+    while(!signal.aborted && !failure && next<pending.length){
       const plan=pending[next++];
       try{if(blocks)await runBlockBatch(plan);else await run(plan);}
       catch(e){
         if(!failure && !job.signal.aborted){
           failure=e;
-          stop();
+          if(!e.budget)stop();
         }
       }
     }

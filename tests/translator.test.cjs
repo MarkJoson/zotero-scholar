@@ -14,6 +14,52 @@ function disk(){
   return {key:(items,v)=>v+JSON.stringify(items),read:k=>data.get(k),write:(k,v)=>data.set(k,v)};
 }
 const translate=items=>JSON.stringify(items.map(({id,text})=>({id,text:text.replace("Test","测试")})));
+test("request budget stops after successful batches, keeps cached work, and resumes",async()=>{
+  const input=rows(150),cache=disk(),first=task(16);
+  first.config.maxTranslationRequests=2;
+  const firstCalls=[];
+  const ask=async(j,_,items)=>{
+    firstCalls.push(items);
+    return translate(items);
+  };
+  await assert.rejects(S.translateRows(first,input,null,cache,ask),e=>e.code==="TRANSLATION_BUDGET_EXCEEDED");
+  assert.equal(first.translation.requests,2);
+  assert.equal(firstCalls.length,2);
+  const cachedIds=new Set(firstCalls.flatMap(items=>items.map(item=>item.text)));
+  const resumed=task(16),resumeCalls=[];
+  const result=await S.translateRows(resumed,input,null,cache,async(j,_,items)=>{
+    resumeCalls.push(items);
+    return translate(items);
+  });
+  assert.deepEqual([...result],input.map((r,i)=>[r.id,"测试 "+i]));
+  assert.equal(resumeCalls.length,5);
+  assert.equal(resumeCalls.some(items=>items.some(item=>cachedIds.has(item.text))),false);
+});
+test("character budget rejects before making any request",async()=>{
+  const job=task(16);
+  job.config.maxTranslationChars=1;
+  let called=false;
+  await assert.rejects(
+    S.translateRows(job,rows(4),null,null,async()=>{
+      called=true;
+      return "[]";
+    }),
+    e=>e.code==="TRANSLATION_BUDGET_EXCEEDED"
+  );
+  assert.equal(called,false);
+  assert.equal(job.translation.inputChars,0);
+});
+test("inputChars includes prompt and serialized payload",async()=>{
+  const input=rows(4),job=task(4);
+  let prompt,payload;
+  const result=await S.translateRows(job,input,null,null,async(j,system,items)=>{
+    prompt=system;
+    payload=items;
+    return translate(items);
+  });
+  assert.deepEqual([...result],input.map((r,i)=>[r.id,"测试 "+i]));
+  assert.equal(job.translation.inputChars,(prompt || "").length+JSON.stringify(payload).length);
+});
 test("simultaneous papers share bounded slots, progress and output order survive reverse completion",async()=>{
   const input=rows(150),a=task(3),b=task(3,"pdf");
   let running=0,peak=0;

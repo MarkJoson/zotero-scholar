@@ -2,7 +2,7 @@ const test=require("node:test");
 const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const S={};
-for(const file of ["mcp","agents","translation-agent","repair"])new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
+for(const file of ["mcp","agents","agent-turn","translation-agent","repair"])new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
 
 function fixture(){
   const events=[],called=[],abort=new AbortController();
@@ -225,7 +225,7 @@ test("a model ending a turn with an improved but undecided trial never auto-publ
 });
 test("a user instruction sent while compiling arrives with the trial and can reverse an improved layout",async()=>{
   const env={};
-  for(const name of ["agents","translation-agent","repair","guidance"])
+  for(const name of ["agents","agent-turn","translation-agent","repair","guidance"])
     new Function("Scholar",fs.readFileSync("plugin/src/"+name+".js","utf8"))(env);
   const thread={messages:[]},session={messages:[]},abort=new AbortController();
   const job={thread,opts:{arxiv:"test"},config:{managed:{}},win:{AbortController},signal:abort.signal,update(){}};
@@ -272,4 +272,21 @@ test("reader repair_start pins the current edition and never launches duplicate 
   assert.equal(started[0].opts.baseEdition,"prior");
   assert.equal(started[0].opts.hint,"核对引用");
   assert.ok(started[0].opts.saved);
+});
+test("rejecting a project-only trial drops the branch before compiling the next candidate",async()=>{
+  const {job,run,args}=fixture();
+  job.trialProject="branch";
+  const used=[];
+  args.compile=async()=>{
+    used.push(job.trialProject);
+    return {pdfReady:true,issues:[]};
+  };
+  await run(async invoke=>{
+    const trial=await invoke("repair_apply",{edits:[]});
+    assert.ok((await invoke("bash",{command:"edit"})).error);
+    await decide(invoke,trial,false);
+    assert.equal(job.trialProject,undefined);
+    await decide(invoke,await invoke("repair_apply",{edits:[{id:"s",text:"更短"}]}),true);
+  });
+  assert.deepEqual(used,["branch",undefined]);
 });
