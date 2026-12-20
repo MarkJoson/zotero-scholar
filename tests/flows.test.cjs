@@ -5,7 +5,7 @@ const vm = require('node:vm')
 function load(...modules) {
   const S = {}
   let file
-  const ctx = vm.createContext({ Scholar:S, URL, TextDecoder, console, setTimeout, clearTimeout,
+  const ctx = vm.createContext({ Scholar:S, URL, TextDecoder, console, setTimeout, clearTimeout,Services:{prefs:{getStringPref:()=>"{}"}},
     IOUtils:{
       exists: async () => !!file,
       readJSON: async () => JSON.parse(file),

@@ -54,6 +54,7 @@
     } catch(e){publish(e.message);}
   }
   async function download(win,p,file,signal){
+    S.access?.check(p.url);
     publish("正在连接 GitHub…",true);
     const response=await win.fetch(p.url,{signal,credentials:"omit",redirect:"follow",referrerPolicy:"no-referrer"});
     if(!response.ok || !response.body)throw new Error("运行包下载失败 · HTTP "+response.status);

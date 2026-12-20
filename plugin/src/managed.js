@@ -42,6 +42,7 @@
   }
 
   async function start(win,entry){
+    S.access?.check(entry.spec.url);
     const {Subprocess}=ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
     const command=await S.runtime.ensure(win);
     if(entry.closing || !entry.users)throw new Error("OpenCode 已停止");
@@ -84,6 +85,7 @@
   // A draft provider must never replace a running agent, change its saved
   // config, inherit a conversation, or expose Zotero tools to the probe.
   S.withModelTest=async(win,spec,signal,send,tools)=>{
+    S.access?.check(spec.url);
     if(signal.aborted)throw Error("测试已停止");
     const dir=PathUtils.join(Zotero.Profile.dir,"scholar-test-"+Zotero.Utilities.randomString(20));
     const entry={dir,spec,users:1};
@@ -144,6 +146,7 @@
     }
   };
   S.withManaged = async (win,spec,signal,send,tools)=>{
+    S.access?.check(spec.url);
     if(service && (service.closing || service.exited || service.retire || !same(service.spec,spec))){
       if(service.users && !service.closing)throw new Error("旧配置仍有 OpenCode 任务在运行，请等待完成或停止后重试。");
       await S.stopManaged();
@@ -178,8 +181,7 @@
         // One persistent relay advertises all built-ins; session permissions
         // and the local router independently restrict each individual turn.
         if(!entry.bridge){
-          const all=[...(S.readingTools?.() || []),...(S.repairTools || []),...(S.migrationTools || []),...(S.marginTools || []),...tools];
-          entry.bridge=S.startBridge(win,local,[...new Map(all.map(t=>[t.name,t])).values()],entry);
+          entry.bridge=S.startBridge(win,local,S.agents.allTools(),entry);
         }
         let router;
         try{router=await entry.bridge;}catch(e){entry.retire=true;throw e;}

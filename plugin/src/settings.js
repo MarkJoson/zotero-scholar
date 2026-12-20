@@ -54,6 +54,16 @@
   };
 
   const loopback = u => ["127.0.0.1", "[::1]", "localhost"].includes(u.hostname);
+  S.access = {
+    localOnly:()=>JSON.parse(Services.prefs.getStringPref(pref,"{}")).localOnly===true,
+    check(url,enabled=false){
+      if(!enabled && !S.access.localOnly())return;
+      let u;
+      try{u=new URL(url);}catch{}
+      if(!u || !loopback(u) || !["http:","https:"].includes(u.protocol) || u.username || u.password)
+        throw Error("已开启仅本机访问，请使用本机模型接入点或本地缓存。");
+    }
+  };
   S.endpoint = (value, local = false) => {
     const u = new URL(value);
     const loop = loopback(u);
@@ -126,10 +136,16 @@
     const oldDefault=cfg.translationConcurrencyDefault===undefined && cfg.translationConcurrency===4;
     const translationConcurrency=!oldDefault && concurrencyLevels.includes(cfg.translationConcurrency)
       ? cfg.translationConcurrency : defaultConcurrency;
-    return {version:3,endpoints,routes,openCode,translationConcurrency,translationConcurrencyDefault:defaultConcurrency};
+    const localOnly=cfg.localOnly===true;
+    const usageLimit=value=>Number.isInteger(value) && value>=0 && value<=1000000000 ? value : 0;
+    const maxTranslationRequests=usageLimit(cfg.maxTranslationRequests);
+    const maxTranslationChars=usageLimit(cfg.maxTranslationChars);
+    return {version:3,endpoints,routes,openCode,translationConcurrency,translationConcurrencyDefault:defaultConcurrency,
+      localOnly,maxTranslationRequests,maxTranslationChars};
   }
   S.config = () => {
-    const state=read(), cfg={openCode:state.openCode,translationConcurrency:state.translationConcurrency};
+    const state=read(), cfg={openCode:state.openCode,translationConcurrency:state.translationConcurrency,
+      localOnly:state.localOnly,maxTranslationRequests:state.maxTranslationRequests,maxTranslationChars:state.maxTranslationChars};
     const {values}=S.credentials.read(state.endpoints);
     for (const [role,,,url,model,key] of roles) {
       const route=state.routes[role];
@@ -150,6 +166,7 @@
   };
   S.indexModels = async (win,ep,secret,signal) => {
     const {baseURL:url}=S.ocProvider(ep.url,ep.ocProtocol);
+    S.access.check(url);
     const headers={Accept:"application/json"};
     if(ep.ocProtocol==="anthropic"){
       headers["anthropic-version"]="2023-06-01";
@@ -175,6 +192,7 @@
     let current=eps.find(ep=>ep.id===routes[role]?.endpoint) || eps[0], closed=false;
     const dialog = S.dialog(win,"Scholar 设置","保存设置",(body,el,error)=>{
       const oc=state.openCode;
+      let localOnly, maxRequestsInput, maxCharsInput;
       let invalid;
       function clearError(){
         invalid?.removeAttribute("aria-invalid");
@@ -188,8 +206,8 @@
       const tabs=el("div","","display:flex;gap:4px;border-bottom:1px solid #84999e59;margin-bottom:12px");
       tabs.setAttribute("role","tablist");
       tabs.setAttribute("aria-label","设置分类");
-      const models=el("div"), agent=el("div");
-      const pages=[["models","模型与接入点","endpoint",models],["oc","OpenCode","agent",agent]];
+      const models=el("div"), agent=el("div"), privacy=el("div");
+      const pages=[["models","模型与接入点","endpoint",models],["oc","OpenCode","agent",agent],["privacy","隐私与用量","settings",privacy]];
       function show(id,focus=false){
         for(const [key,,,panel,btn] of pages){
           const active=id===key;
@@ -217,13 +235,16 @@
         btn.onkeydown=e=>{
           if(!["ArrowLeft","ArrowRight","Home","End"].includes(e.key))return;
           e.preventDefault();
-          show(e.key==="Home"?"models":e.key==="End"?"oc":id==="oc"?"models":"oc",true);
+          const order=["models","oc","privacy"];
+          const next=e.key==="Home"?"models":e.key==="End"?"privacy":
+            order[(order.indexOf(id)+(e.key==="ArrowRight"?1:order.length-1))%order.length];
+          show(next,true);
         };
         page.push(btn);
         tabs.append(btn);
       }
-      body.append(tabs,models,agent);
-      show(initialTab==="oc"?"oc":"models");
+      body.append(tabs,models,agent,privacy);
+      show(["oc","privacy"].includes(initialTab)?initialTab:"models");
       const section=(parent,name,title)=>{
         const h=el("strong","","display:flex;gap:7px;align-items:center;font-size:14px;margin:12px 0");
         h.append(icon(name,17),title);
@@ -412,6 +433,8 @@
             S.endpoint(ep.url);
             if(role==="oc")S.openCodeFile({url:ep.url,model:route.model,protocol:protocol(ep)});
           }catch{report("请检查接入点地址和模型 ID。","error");return;}
+          try{S.access.check(ep.url,localOnly.checked);}
+          catch{report("当前隐私与用量设置不允许访问该地址。","error");return;}
           const attempt=pendingTest={id:testKey(ep,route.model),ctrl:new win.AbortController()};
           const start=Date.now();
           const busy=el("span","取消");
@@ -530,6 +553,41 @@
         install.style.display=state.ready?"none":"inline-flex";
       });
       S.runtime.inspect();
+      section(privacy,"settings","隐私与用量");
+      const privacyPanel=el("div","","display:grid;gap:12px;margin:9px 0");
+      const localLabel=el("label","","display:flex;align-items:flex-start;gap:8px;font-size:13px;line-height:1.55");
+      localOnly=el("input","","accent-color:#146c64;margin:3px 0 0");
+      localOnly.type="checkbox";
+      localOnly.dataset.field="local-only";
+      localOnly.checked=state.localOnly;
+      localOnly.setAttribute("aria-label","仅允许本机回环模型服务");
+      const localText=el("span");
+      localText.append(
+        el("strong","仅本机访问"),
+        el("div","仅连接本机模型（包括 OpenCode 提供商）。arXiv 和运行包只读本机缓存，禁用宿主命令。已发送的请求不会撤回。本机服务自身的联网行为由该服务控制。","font-size:12px;line-height:1.6;opacity:.76;margin-top:2px")
+      );
+      localLabel.append(localOnly,localText);
+      privacyPanel.append(localLabel);
+      const limits=grid("minmax(0,1fr) minmax(0,1fr)");
+      function limitField(id,label,value){
+        const wrap=el("label","","display:grid;gap:5px;min-width:0;font-size:13px");
+        const input=control("input",id,label);
+        input.type="number";
+        input.placeholder="0";
+        input.min="0";
+        input.max="1000000000";
+        input.step="1";
+        input.inputMode="numeric";
+        input.value=String(value);
+        wrap.append(label,input);
+        limits.append(wrap);
+        return input;
+      }
+      maxRequestsInput=limitField("max-translation-requests","每次完整翻译最多请求数",state.maxTranslationRequests);
+      maxCharsInput=limitField("max-translation-chars","每次完整翻译输入字符上限",state.maxTranslationChars);
+      privacyPanel.append(limits,hint("请求数与字符数按一次完整翻译尝试累计，重试也计入；字符数含提示词，0 表示不限。达到上限后停止后续翻译请求。仅约束 Scholar 翻译，不回溯正在运行的调用，OpenCode 不受限制。"));
+      privacyPanel.append(hint("关闭仅本机访问时，当前模型可按需接收题录、PDF 原文、笔记和工具输出。全文翻译向独立接入点发送正文。"));
+      privacy.append(privacyPanel);
       function waitingForKey(ep) {
         if (!ep.url || values.get(ep.id)) return false;
         try { return !loopback(new URL(ep.url)); } catch { return false; }
@@ -575,6 +633,12 @@
           job.started=true;statusLine();
           const timeout=win.setTimeout(()=>job.ctrl.abort(),12000);
           try {
+            try{S.access.check(ep.url,localOnly.checked);}
+            catch{
+              if(pending.get(ep.id)===job && !closed)
+                statuses.set(ep.id,"获取失败 · 当前隐私与用量设置不允许访问该地址");
+              return;
+            }
             const ids=await S.indexModels(win,ep,secret,job.ctrl.signal);
             if (pending.get(ep.id)!==job || closed) return;
             ep.models=ids;
@@ -644,6 +708,14 @@
         clearError();
         if(initialConfig!==Services.prefs.getStringPref(pref,"{}"))
           throw Error("设置已在其他窗口更改，请重新打开设置。");
+        const parseUsage=(input,label)=>{
+          const raw=input.value.trim();
+          if(!/^\d+$/.test(raw) || Number(raw)>1000000000)
+            {show("privacy");fail(input,label+"须为 0 到 1000000000 的整数，0 表示不限。");}
+          return Number(raw);
+        };
+        const maxTranslationRequests=parseUsage(maxRequestsInput,"每次完整翻译最多请求数");
+        const maxTranslationChars=parseUsage(maxCharsInput,"每次完整翻译输入字符上限");
         const endpoints=[];
         for(const ep of eps){
           const bindings=Object.entries(routes).filter(([,r])=>r.endpoint===ep.id);
@@ -676,7 +748,8 @@
         }
         const openCode={effort:effort.value,timeout:Number(timeout.value),auto:auto.checked,
           background:oc.background,instructions:instructions.value.trim()};
-        const json=JSON.stringify({...state,endpoints,openCode,translationConcurrency:Number(concurrency.value)});
+        const json=JSON.stringify({...state,endpoints,openCode,translationConcurrency:Number(concurrency.value),
+          localOnly:localOnly.checked,maxTranslationRequests,maxTranslationChars});
         body.inert=true;
         return credentials.save(endpoints,()=>Services.prefs.setStringPref(pref,json))
           .then(()=>S.reconfigureManaged?.(S.config().managed))
