@@ -81,6 +81,29 @@
    expect(analyses===1 && repeat.rows.length===3,"reuse unchanged evidence");
    expect(root.querySelector(".zs-lab").dataset.feature==="evidence","open evidence from tool");
    S.config=config;S.generate=generate;
+   const note=new Zotero.Item("note");
+   note.parentID=paper.id;
+   note.setNote('<h2>实验</h2><p>旧段</p><h2>实验</h2><p><em>保留猜想</em></p><h2>来源</h2><p><a href="https://example.org/">现有链接</a></p>');
+   await note.saveTx();
+   const params={snapshot:table.id,note:note.key,section:2};
+   const ns=S.researchNotes;
+   expect(ns.sections(ctx,note.key).length===4,"duplicate headings have distinct ordinals");
+   const plan=ns.preview(ctx,params);
+   expect(plan.changes.length===2 && plan.location.section===2,"preview precise section "+(plan.warning || ""));
+   await invoke("research_notes",{action:"preview",...params});
+   await ns.apply(ctx,plan.changes[0]);
+   const inserted=note.getNote();
+   expect(inserted.includes("zotero://open-pdf") && inserted.indexOf("保留猜想")<inserted.indexOf("有题录信息") &&
+     inserted.indexOf("有题录信息")<inserted.indexOf("来源") && inserted.includes("https://example.org/"),"insert with native link");
+   expect(ns.preview(ctx,params).unchanged.length===1,"idempotent note change");
+   await ns.undo(ctx,plan.changes[0]);
+   expect(!note.getNote().includes("有题录信息") && note.getNote().includes("保留猜想"),"undo only generated paragraph");
+   const fresh=ns.preview(ctx,params);
+   note.setNote(note.getNote().replace("保留猜想","编辑器刚刚修改"));await note.saveTx();
+   let blocked=false;
+   try{await ns.apply(ctx,fresh.changes[0]);}catch{blocked=true;}
+   expect(blocked && note.getNote().includes("编辑器刚刚修改"),"preserve concurrent editing");
+   checks.push(Zotero.BetterNotes?"Better Notes installed":"native note mode");
    await S.store.flush();
    const raw=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
    expect(Object.values(raw.research.focus.marks)[0].question===saved.question,"position persisted");
