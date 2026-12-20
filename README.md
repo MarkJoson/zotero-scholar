@@ -2,7 +2,7 @@
 
 作者　Scholar、OpenAI Codex
 
-**[构建并安装 Scholar 1.1.0](#build)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
+**[构建并安装 Scholar 1.1.1](#build)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
 
 <a id="build"></a>
 ## 构建与安装
@@ -13,7 +13,7 @@
 python3 -B packaging/build.py
 ```
 
-脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-1.1.0.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。安装包和整篇论文译稿保存在本地 `dist/` 目录。
+脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-1.1.1.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。安装包和整篇论文译稿保存在本地 `dist/` 目录。
 
 在 Linux 上运行自动化测试时，LaTeX 和 PDF 相关用例还需要下文列出的排版依赖。
 
@@ -23,6 +23,8 @@ node --test tests/*.test.cjs tests/*.test.mjs
 ```
 
 ## 版本记录
+
+**1.1.1 全文翻译漏译修复。** 编译时从译文恢复原稿的斜体和粗体，支持提取 floatbox 中的图题。旧版译稿可以直接复编。若公式或引文与原稿不符，侧栏显示未译段数、位置和差异。点「修复漏译」可让 OpenCode 使用已有译稿修正，保留旧附件。
 
 **1.1.0 从原稿修复继续翻译。** 打开自动修复后，英文对照稿编译失败、引用未解析或缺字时，OpenCode 可在翻译前查看日志并修复工作副本。它可以用 `scholar_project build` 分别调用 Metafont、Biber、BibTeX，再用 `check` 验证。会话里可查看命令、输出和文件改动。在原稿或译稿修复期间点「暂停修复」可以补充要求。原稿中断后，选择「继续准备」会在相同配置下尝试接回原会话。全文翻译仍用独立的翻译接口。
 
