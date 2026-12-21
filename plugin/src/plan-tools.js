@@ -6,7 +6,7 @@ const documentKeys={attachmentKey:string,paperKey:string,job:string,version:{typ
 const pages={pageFrom:{type:"integer",minimum:1},pageTo:{type:"integer",minimum:1}};
 const launch={name:"task_create",description:"按模板提交任务一次。paper.translate 可传 arxiv 或 paperKey，paper.migrate 指定 source 和 target 附件键，paper.margin 支持 all、range、page、selected，可传 job 和 version 或 attachmentKey，指定页用 pageFrom/pageTo，library.organize 以 kind=tag 或 folder 生成预览。自定义模板先查 plan templates。操作与 UI 共用，不重复调用专项工具。",
   inputSchema:object({template:string,instructions:string,requestId:string,version:{type:"integer"},
-    target:object({...documentKeys,...pages,arxiv:string,source:string,target:string,scope:string,taskId:string,kind:string,value:string})},["template"])};
+    target:object({...documentKeys,...pages,margin:{type:"boolean"},marginInstruction:string,arxiv:string,source:string,target:string,scope:string,taskId:string,kind:string,value:string})},["template"])};
 const planTool={name:"plan",description:"查模板 templates，或按 job 查任务 get、events。修改计划需用返回的 version。add 增加用户、工具或 Agent 步骤，complete 以 reason 提交判断依据。用户确认与工具回执由实际操作提供。自定义任务用 task_control resume 继续，内置任务已结束时用 task_control runExtra 执行新增步骤。",
   inputSchema:object({action:{type:"string",enum:["templates","get","events","add","move","update","skip","remove","complete","reopen"]},
     job:string,version:{type:"integer"},id:string,title:string,reason:string,instruction:string,after:string,parentId:string,
@@ -37,11 +37,12 @@ function bind(ctx,session,args,scope={}){
   if(template==="paper.margin" && raw.scope!=="resume" && S.documents){
     const target=request.target ||= {};
     if(target.pageFrom!=null || target.pageTo!=null){
+      if(target.scope==="selected" || target.scope==="page")
+        throw Error("选段或当前页不能与指定页码同时使用。");
       target.scope="range";
       target.pageTo ??= target.pageFrom;
     }else target.scope ||= "all";
     resolution=S.documents.resolve(ctx,session,target,reading);
-
   }
   const bound=S.core.bindRequest(template,{...reading,taskId,customTarget},request);
   // Keep display fields and mutable choice lists out of the operation fingerprint.
@@ -54,8 +55,12 @@ function bind(ctx,session,args,scope={}){
   }
   const saved=custom && S.templates.list().find(t=>t.id===template);
   const host={...ctx,memoryKeys:scope.onContextInput?.keys?.slice(),memoryCollection:scope.collection};
-  const origin=scope.origin ?? session.id;
-  return {host,session,scope,reading,saved,bound,requestId,origin,resolution,request};
+  const origin=scope.origin ?? scope.waiting?.origin ?? session.id;
+  const choice=resolution && requestId && session.documentPlan &&
+    S.documentWork.items(session).find(p=>p.action==="margin" && p.requestId===requestId &&
+      S.core.signature(p.origin ?? session.id)===S.core.signature(origin));
+  if(choice?.link)scope={...scope,link:choice.link};
+  return {host,session,scope,reading,saved,bound,requestId,origin,resolution,request,choice};
 }
 function organize(ctx,session,{target,params},reading){
   if(!["tag","folder"].includes(params.kind))throw Error("请选择添加标签或加入分类。");
@@ -138,8 +143,23 @@ function prompt(ctx,session,plan){
     upstream:resolution.job,requestId:plan.requestId};
 }
 async function submit(input,requestId=input.requestId || Zotero.Utilities.randomString(18)){
-  const {host:ctx,session,bound,origin}=input;
+  const {host:ctx,session,bound,origin,choice}=input;
   if(session.archived)throw Error("请先恢复会话。");
+  let operation,dismissed=false;
+  function finish(receipt){
+    const result=replay(ctx,session,receipt,operation);
+    // Older commits could persist the receipt before clearing the prompt.
+    if(choice && result.document && !dismissed && S.documentWork.items(session).includes(choice)){
+      S.documentWork.dismiss(session,choice);
+      S.store.touch({session});
+      dismissed=true;
+    }
+    if(dismissed){
+      if(choice.link)S.templates.continueChild(ctx,session,choice.link,result.job);
+      S.conversations?.publish(ctx.key);
+    }
+    return result;
+  }
   // Retry an accepted request against its original receipt, even when a
   // different edition is now adopted. A new request still resolves afresh.
   let intent;
@@ -149,41 +169,45 @@ async function submit(input,requestId=input.requestId || Zotero.Utilities.random
       selection:bound.target.selection,pageIndex:bound.target.pageIndex});
     intent=await S.studyAPI.fingerprint(ctx.win,signature);
     const prior=S.store.operation("operation/"+S.core.signature([origin,requestId]))?.value;
-    if(prior?.marginIntent){
-      if(prior.marginIntent!==intent)throw Error("请求编号已用于不同的旁注，请使用新编号。");
-      return replay(ctx,session,{...prior,reused:true});
-    }
+    if(prior?.marginIntent && prior.marginIntent===intent)return finish({...prior,reused:true});
+    // A different spelling of the same target can still match the durable
+    // operation fingerprint. Never turn a conflicting retry into a new prompt.
+    if(prior && input.resolution.kind!=="ready")throw Error("请求编号已用于不同的旁注，请使用新编号。");
   }
   if(input.resolution && input.resolution.kind!=="ready"){
     const {resolution,request}=input,{scope,pageFrom,pageTo}=request.target;
     return prompt(ctx,session,{action:"margin",requestId,resolution,scope,pageFrom,pageTo,
-      instructions:request.instructions,request:request.target,library:input.reading.libraryID});
+      instructions:request.instructions,request:request.target,library:input.reading.libraryID,origin,link:input.scope.link});
   }
-  let operation;
   const receipt=await pending.submit({origin,requestId,...bound},{
     store:S.store,digest:text=>S.studyAPI.fingerprint(ctx.win,text),
     async prepare(operationId){
       operation={value:{operationId,...(intent?{marginIntent:intent}:{})}};
       await stage(input,operation);
-      if(input.scope.waiting){
-        const apply=operation.apply;
+      if(bound.kind==="paper.translate" && bound.params.margin){
+        S.documentWork.afterTranslation(ctx,operation,bound.params.marginInstruction);
+      }
+      if(input.scope.link && operation.value.taskId){
+        S.templates.linkChild(session,input.scope.link,operation);
+      }
+      if(choice || input.scope.waiting){
+        const {apply,rollback}=operation;
         operation.apply=()=>{
-          if(!S.documentWork.active(session,input.scope.waiting))throw Error("已取消等待。");
+          if(!choice || !S.documentWork.items(session).includes(choice) ||
+             input.scope.waiting && !S.documentWork.active(session,input.scope.waiting))throw Error("已取消等待。");
           apply();
+          S.documentWork.dismiss(session,choice);
+          dismissed=true;
+        };
+        operation.rollback=()=>{
+          rollback();
+          if(dismissed)S.documentWork.present(ctx,session,choice);
         };
       }
       return operation;
     }
   });
-  const result=replay(ctx,session,receipt,operation);
-  const plan=result.document && session.documentPlan && S.documentWork.items(session).find(p=>p.action==="margin" &&
-    (p.requestId===requestId || p.resolution.kind==="choose" && p.resolution.candidates.some(c=>c.attachmentKey===result.document.attachmentKey)));
-  if(plan){
-    S.documentWork.dismiss(session,plan);
-    S.store.touch({session});
-    S.conversations?.publish(ctx.key);
-  }
-  return result;
+  return finish(receipt);
 }
 function create(ctx,session,args,scope={}){
   return submit(bind(ctx,session,args,scope));

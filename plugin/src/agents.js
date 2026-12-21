@@ -102,9 +102,15 @@ function bindTools(group,dispatch){
     if(submissions.has(name) && S.plans?.bindTool){
       const input=S.plans.bindTool(name,scope,args);
       if(input){
-        const key=S.core.signature([input.origin,input.bound]);
-        if(!pending.has(key))pending.set(key,Zotero.Utilities.randomString(18));
-        return S.plans.submitTool(input,pending.get(key));
+        // Within a turn the same PDF may be requested implicitly and then
+        // by key. Keep the first request's policy for later edition changes.
+        const {bound}=input;
+        const margin=input.resolution?.kind==="ready";
+        const target=margin?{...bound.target,followAdopted:undefined}:bound.target;
+        const key=S.core.signature([input.origin,{...bound,target}]);
+        if(!pending.has(key))pending.set(key,{id:Zotero.Utilities.randomString(18),first:margin?input:null});
+        const {id,first}=pending.get(key);
+        return S.plans.submitTool(first || input,id);
       }
     }
     const key=S.core.signature([name,args]);
@@ -233,6 +239,7 @@ S.describeToolResult=(name,r={})=>{
   const scope=r.scope==="range"?"第 "+r.pageFrom+"–"+r.pageTo+" 页":{all:"全文",page:"当前页",selected:"选段"}[r.scope];
   const detail=[r.document?.title,r.document?.label,scope,r.arxiv,r.paperKey,r.collection,r.originalAttached?"英文 PDF 已入库":"",
     r.background?"后台任务已提交":r.status,r.phase,r.job].filter(Boolean);
+  if(r.scheduled==="margin")detail.push("译稿入库后自动生成全文旁注");
   if(r.failure)detail.push(r.failure);
   if(r.plugin)detail.push("Scholar "+r.plugin,"Zotero "+r.zotero,"最近 "+r.recentFailures.length+" 次工具失败");
   if(r.cache?.cooldownUntil)detail.push("arXiv 冷却至 "+r.cache.cooldownUntil);

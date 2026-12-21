@@ -5,7 +5,7 @@ function setup({direct=false,count=3}={}){
   const Zotero={Items:{getByLibraryAndKey:()=>pdf},Utilities:{randomString:()=>"testjob"}};
   const data=Array.from({length:count},(_,i)=>({id:"p"+(i+1),pageIndex:0,text:"Paragraph "+(i+1)}));
   const S={config:()=>direct?{baseURL:"demo",model:"test"}:{managed:{id:"mock",url:"demo",model:"test"}},
-    pdfParagraphs:async()=>data,store:{liveProject:()=>({}),touch(){}},refreshStudySessions(){}};
+    pdfParagraphs:async()=>data,store:{liveProject:()=>({}),taskEntry(){},touch(){}},refreshStudySessions(){}};
   for(const name of ["agents","study","alignment","agent-turn","margin-agent","tasks"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,Zotero);
   function start(){return S.startStudy(ctx,"margin",{scope:"page",pageIndex:0,instruction:"只写重点"});}
@@ -189,8 +189,146 @@ async function planFixture(){
     prompts.push(messages[0].content);
     return JSON.stringify(JSON.parse(messages[1].content).map(({id})=>({id,text:"draft"})));
   };
-  return {S,ctx,session,submit,prompts,io,serialized:()=>JSON.parse(data)};
+  return {S,ctx,session,submit,prompts,io,Zotero,serialized:()=>JSON.parse(data)};
 }
+
+async function documentFixture(){
+  const fixture=await planFixture();
+  const {S,ctx:{item:pdf,parent,win,key},session,Zotero}=fixture;
+  const ctx={key,win,libraryID:1};
+  Object.assign(pdf,{isPDFAttachment:()=>true,parentItem:parent,getField:()=>""});
+  const other={...pdf,id:102,key:"NEW"};
+  Object.assign(parent,{getField:()=>"Title",isRegularItem:()=>true,getAttachments:()=>[pdf.id,other.id]});
+  const items=[parent,pdf,other];
+  Zotero.Items.get=ids=>ids.map(id=>items.find(i=>i.id===id));
+  Zotero.Items.getByLibraryAndKey=(id,k)=>items.find(i=>i.libraryID===id && i.key===k);
+  Zotero.getMainWindow=()=>win;
+  S.conversations={publish(){}};
+  S.targets=()=>[];
+  const source={role:"assistant",study:{kind:"full",id:"T",library:1,parent:parent.key,
+    result:pdf.key,revisions:[{number:1,edition:"first",result:pdf.key,adopted:true},
+      {number:2,edition:"second",result:other.key}]}};
+  session.messages.push(source);
+  S.store.registerTask(session,source,key);
+  for(const name of ["revisions","documents","document-work"])
+    new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,Zotero);
+  return {...fixture,ctx,source,turn:S.agents.bindTools("reader")};
+}
+test("same-turn margin aliases keep the first binding, while a new request follows a new edition",async()=>{
+  const {S,ctx,session,turn,source,prompts}=await documentFixture();
+  const scope={ctx,session};
+  const start=target=>turn.invoke("task_create",scope,{template:"paper.margin",instructions:"draft",target});
+  const first=await turn.invoke("margin_start",scope,{scope:"all",instruction:"draft"});
+  await S.studyJob(S.store.taskEntry(first.job).message).done;
+  for(const target of [{job:"T"},{attachmentKey:"PDF"},{job:"T",version:1}]){
+    const same=await start(target);
+    assert.equal(same.reused,true);
+    assert.equal(same.job,first.job);
+    assert.equal(same.document.followAdopted,true);
+  }
+  assert.equal(prompts.length,1);
+  const args={template:"paper.margin",target:{scope:"all"},requestId:"repeat"};
+  const prior=await S.plans.create(ctx,session,args);
+  await prior.done;
+  const alias=await S.plans.create(ctx,session,{...args,target:{scope:"all",job:"T"}});
+  assert.equal(alias.job,prior.job);
+  source.study.revisions[0].adopted=false;
+  source.study.revisions[1].adopted=true;
+  source.study.result="NEW";
+  assert.equal((await S.plans.create(ctx,session,args)).document.attachmentKey,"PDF");
+  await assert.rejects(S.plans.create(ctx,session,{...args,instructions:"different"}),/不同/);
+  const next=await S.plans.create(ctx,session,{...args,requestId:"fresh"});
+  assert.equal(next.document.attachmentKey,"NEW");
+  await next.done;
+  assert.equal(prompts.length,3);
+  await S.store.close();
+});
+test("selected and page cannot silently become a page range in a library conversation",async()=>{
+  const {S,ctx,session,turn,prompts}=await documentFixture();
+  for(const scope of ["selected","page"]){
+    await assert.rejects(turn.invoke("margin_start",{ctx,session},{scope,pageFrom:3}),/页码/);
+    await assert.rejects(turn.invoke("task_create",{ctx,session},
+      {template:"paper.margin",target:{scope,pageTo:4}}),/页码/);
+  }
+  assert.equal(session.messages.length,1);
+  assert.equal(prompts.length,0);
+  await S.store.close();
+});
+test("a replaced published PDF blocks generation and writing even if its modification time is unchanged",async()=>{
+  const {S,ctx,session,source,prompts}=await documentFixture();
+  source.study.revisions[0].publication={sha256:"published"};
+  let digest="replaced",writes=0;
+  S.attachmentDigest=async pdf=>{
+    assert.equal(pdf.key,"PDF");
+    return digest;
+  };
+  S.writeMark=async()=>{writes++;};
+  const first=await S.plans.create(ctx,session,{template:"paper.margin"});
+  await first.done;
+  const message=S.store.taskEntry(first.job).message;
+  assert.match(message.study.error,/入库时的译稿不符/);
+  assert.equal(prompts.length,0);
+  digest="published";
+  const retry=S.retryStudy(ctx,session,message);
+  await retry.done;
+  assert.equal(prompts.length,1);
+  digest="replaced";
+  await S.changeMarks(retry,false);
+  assert.match(retry.error,/入库时的译稿不符/);
+  assert.equal(writes,0);
+  await S.store.close();
+});
+test("only the matching choice is committed with its task, and a failed commit restores the choice",async()=>{
+  const {S,ctx,session,prompts,io,serialized}=await documentFixture();
+  const resolution={kind:"choose",candidates:S.documents.resolve(ctx,session).candidates};
+  const choice={action:"margin",scope:"range",requestId:"choice",origin:["template","parent"],resolution,pageFrom:3,pageTo:8};
+  S.documentWork.present(ctx,session,choice);
+  const other=await S.plans.create(ctx,session,{template:"paper.margin",requestId:"choice",target:{attachmentKey:"PDF"}});
+  await other.done;
+  assert.equal(session.documentPlan,choice);
+  const submit=()=>S.plans.create(ctx,session,{template:"paper.margin",requestId:"choice",
+    target:{attachmentKey:"PDF",scope:"range",pageFrom:3,pageTo:8}},{origin:["template","parent"]});
+  const write=io.writeUTF8;
+  io.writeUTF8=async()=>{throw Error("offline");};
+  await assert.rejects(submit(),/offline/);
+  io.writeUTF8=write;
+  assert.equal(session.documentPlan,choice);
+  assert.equal(prompts.length,1);
+  const result=await submit();
+  assert.equal(session.documentPlan,undefined);
+  assert.equal(serialized().projects[ctx.key].sessions[0].documentPlan,undefined);
+  await result.done;
+  assert.equal(prompts.length,2);
+  await S.store.close();
+});
+test("a waiting plan left beside a durable receipt clears on replay and resumes the linked parent once",async()=>{
+  const {S,ctx,session,prompts}=await documentFixture();
+  const target={scope:"all",job:"T"};
+  const args={template:"paper.margin",target,requestId:"after/T"};
+  const original=await S.plans.create(ctx,session,args);
+  await original.done;
+  const link={taskId:"template",phaseId:"phase"};
+  session.documentPlan={action:"margin",requestId:args.requestId,request:target,link,
+    resolution:{kind:"waiting",job:"T",candidates:[]}};
+  S.store.touch({session});
+  await S.store.flush();
+  await S.store.init("store");
+  const loaded=S.store.allSessions()[0],continued=[];
+  S.templates={active:()=>false,continueChild:(_,owner,parent,job)=>continued.push([owner.id,parent,job])};
+  const create=S.plans.create;
+  let submitted;
+  S.plans.create=(...args)=>submitted=create(...args);
+  S.documentWork.start();
+  const replay=await submitted;
+  assert.equal(replay.job,original.job);
+  assert.equal(replay.reused,true);
+  assert.equal(loaded.documentPlan,undefined);
+  await S.plans.create(ctx,loaded,args);
+  assert.deepEqual(continued,[[session.id,link,original.job]]);
+  assert.equal(prompts.length,1);
+  S.documentWork.stop();
+  await S.store.close();
+});
 test("O2 A starts once, B waits for A's preview, and replaying A after a normal save never sends again",async()=>{
   const {S,ctx,session,submit,prompts,serialized}=await planFixture();
   let release,started;
