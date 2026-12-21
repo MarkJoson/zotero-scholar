@@ -133,6 +133,7 @@ test("V12 migration disambiguates independent jobs and resolves earlier forks an
   const sessions=input.projects.p.sessions;
   const duplicate=copy(sessions[0]);
   duplicate.id="d";
+  duplicate.usage={full:{calls:{"call/old":{task:"t",total:73}}}};
   duplicate.messages.push({parentTask:"t",revisionRef:{id:"t",edition:"v2"}});
   sessions.unshift(sessions.pop());
   sessions[0].messages[0].study.forkOwner="d";
@@ -144,6 +145,7 @@ test("V12 migration disambiguates independent jobs and resolves earlier forks an
   assert.deepEqual(input,original);
   assert.deepEqual(state.tasks.map(t=>t.id),["t","t-2"]);
   assert.deepEqual(state.plans.map(p=>p.id),["t","t-2"]);
+  assert.deepEqual(state.projects.p.sessions[2].usage.full.calls["call/old"],{task:"t-2",total:73});
   assert.deepEqual(state.migration.aliases,[["d","t","t-2"]]);
   assert.equal(state.migration.quarantined[0].owner,"missing");
   assert.match(state.migration.issues[0],/missing/);
@@ -329,4 +331,16 @@ test("V13 prompts and memory tools read the same history before and after loadin
     return requests;
   }
   assert.deepEqual(await ask(true),await ask(false));
+});
+
+test("V12 schema 3 orphan rows are preserved for inspection, never silently dropped or claimed",async()=>{
+  const database=db();database.rows=schema3();
+  const sourceKey='["task","deleted","orphan"]',value=JSON.stringify({id:"orphan",result:"hidden"});
+  database.rows.set(sourceKey,value);
+  const first=(await new core.Records(database).open("digest")).state;
+  assert.deepEqual(first.tasks.map(t=>t.id),["t"]);
+  assert.deepEqual(first.migration.quarantined,[{sourceKey,value}]);
+  const retry=(await new core.Records(database).open("digest")).state;
+  assert.deepEqual(retry.migration,first.migration);
+  assert.match(retry.migration.issues[0],/orphan/);
 });

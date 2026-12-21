@@ -76,6 +76,14 @@ export function migrateTasks(input:Snapshot):Snapshot {
     }
     for(const field of ["batchNote","parentTask"])if(m[field])m[field]=lookup(s.id,m[field]) || m[field]
   }
+  for(const s of sessions){
+    if(!s?.usage)continue
+    for(const totals of Object.values(s.usage as Record<string,{calls?:Record<string,Fields>}>)){
+      for(const call of Object.values(totals?.calls || {})){
+        if(call?.task)call.task=lookup(s.id,call.task) || call.task
+      }
+    }
+  }
   for(const t of tasks)if(t.study.batchParent)t.study.batchParent=lookup(t.owner,t.study.batchParent) || t.study.batchParent
   const groups=(state.research?.batches as {groups?:{rows?:Fields[]}[]})?.groups
   for(const group of groups || [])for(const row of group.rows || [])if(row.job)row.job=lookup(row.session,row.job) || row.job
@@ -305,6 +313,28 @@ function decode(rows:Rows,offsets?:Map<string,number>):Snapshot {
   return {...m.fields,projects,...(tasks?{tasks}:{}),...(plans.length?{plans}:{}),...(m.research.length?{research}:{})}
 }
 
+// Account for every row before replacing the old table. Unlinked data
+// is kept verbatim for inspection, never attached to a guessed owner.
+class LegacyRows extends Map<string,string>{
+  readonly unseen=new Set(this.keys())
+  override get(k:string){
+    this.unseen.delete(k)
+    return super.get(k)
+  }
+}
+function fromSchema3(rows:Rows){
+  const source=new LegacyRows(rows)
+  const state=migrateTasks(decode(source))
+  if(source.unseen.size){
+    const migration:Migration=state.migration ||= {issues:[],aliases:[],quarantined:[]}
+    for(const sourceKey of source.unseen){
+      migration.issues.push("已保留未关联的旧记录 "+sourceKey)
+      migration.quarantined.push({sourceKey,value:rows.get(sourceKey)})
+    }
+  }
+  return state
+}
+
 interface Draft {project:string,id:string|null,text:string}
 interface Changes {
   sessions?:Session[]
@@ -332,7 +362,7 @@ export class Records {
       return {changed:false}
     }
     const m=metadata(rows)
-    const state=migrateTasks(decode(rows,page?.offsets))
+    const state=m.schema===3?fromSchema3(rows):decode(rows,page?.offsets)
     if(m.schema===3){
       const next=encode(state,m.legacy)
       if(this.db.upgrade)await this.db.upgrade(rows,next,state.migration?.aliases)
