@@ -10,7 +10,7 @@ const src = name => fs.readFileSync(path.join(__dirname, "..", "plugin", "src", 
 const code = src("settings.js");
 
 function load(prefs) {
-  const S = {};
+  const S = {core:require("./core.cjs")};
   const ctx = {
     URL,
     Zotero: { Prefs: { get: k => prefs.get(k) }, Scholar: S },

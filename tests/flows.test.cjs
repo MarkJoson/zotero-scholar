@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 function load(...modules) {
-  const S = {}
+  const S = {core:require("./core.cjs")}
   let file
   const ctx = vm.createContext({ Scholar:S, URL, TextDecoder, console, setTimeout, clearTimeout,Services:{prefs:{getStringPref:()=>"{}"}},
     IOUtils:{
@@ -316,7 +316,7 @@ test("OpenCode protocols map to bundled SDKs and use corresponding model index a
 })
 
 test("0.1.1 升级保留对话与快译，忽略外部服务和密钥字段",()=>{
-  const Scholar={}
+  const Scholar={core:require("./core.cjs")}
   const old={baseURL:"https://api.test/v1",model:"chat",translateURL:"https://t.test",translateModel:"t",ocURL:"http://localhost:4096",ocModel:"test/a"}
   vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify({...old,apiKey:"legacy"})}}})
   const current=Scholar.config()
@@ -330,7 +330,7 @@ test("0.1.1 升级保留对话与快译，忽略外部服务和密钥字段",()=
 
 
 test("0.2.x 接入点新增全文翻译用途，移除外部服务并保留快译绑定",()=>{
-  const Scholar={}
+  const Scholar={core:require("./core.cjs")}
   const prefs={version:2,endpoints:[
     {id:"a",oc:false,url:"https://example.test/v1"},
     {id:"b",oc:true,url:"http://127.0.0.1:4096"}
@@ -362,7 +362,7 @@ test("0.2.x 接入点新增全文翻译用途，移除外部服务并保留快�
 })
 
 test("全文翻译并发数按整数读取，缺省或超出 1 到 16 时恢复默认值",()=>{
-  const Scholar={}
+  const Scholar={core:require("./core.cjs")}
   const prefs={version:3,endpoints:[{id:"a",url:"https://example.test/v1"}],routes:{full:{endpoint:"a",model:"full"}}}
   vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
   prefs.translationConcurrency=4
@@ -431,7 +431,7 @@ test("OpenCode 偏好只影响新建会话和 OpenCode 请求，划词快译独�
 })
 
 test("接入点配置升级采用默认偏好，忽略无效值和未支持的 OpenCode 字段",()=>{
-  const Scholar={}
+  const Scholar={core:require("./core.cjs")}
   const prefs={version:3,endpoints:[{id:"a",name:"A",url:"https://example.test"}],routes:{oc:{endpoint:"a",model:"m"}}}
   vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
   const defaults=Scholar.config().managed.options

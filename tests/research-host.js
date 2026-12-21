@@ -137,6 +137,7 @@
        arxiv:"2401.16889v2",mode:"tex",edition:"editionOne",title:"Verified translation",status:"已完成"};
      const message={role:"assistant",text:"translation",study:info};
      source.messages.push(message);
+     S.store.registerTask(source,message);
      const delivered=await S.publishEdition({parent:paper,output:PathUtils.join(dir,"fixture.pdf"),
        title:existing.getField("title"),edition:info.edition,owner:info,ensure:expect,valid(){},session:source,message});
      info.result=delivered.key;
@@ -200,6 +201,7 @@
        retry.publication={library:paper.libraryID,parent:paper.key,known:[pdf.key,existing.key],
          title:existing.getField("title"),sha256:info.publication.sha256,edition:retry.edition,operation:"publish/restart"};
        source.messages.push({role:"assistant",text:"interrupted",study:retry});
+       S.store.registerTask(source,source.messages.at(-1));
        await S.store.intents.begin(S.publicationIntent(source,retry,retry.publication));
        S.watch.list(ctx)[0].next=Date.now()-4*86400000;
        const late=new Zotero.Item("book");late.setField("title","TopicXYZ missed during shutdown");await late.saveTx();

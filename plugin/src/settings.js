@@ -53,146 +53,54 @@
     return d;
   };
 
-  const loopback = u => ["127.0.0.1", "[::1]", "localhost"].includes(u.hostname);
-  S.access = {
-    localOnly:()=>JSON.parse(Services.prefs.getStringPref(pref,"{}")).localOnly===true,
-    check(url,enabled=false){
-      if(!enabled && !S.access.localOnly())return;
-      let u;
-      try{u=new URL(url);}catch{}
-      if(!u || !loopback(u) || !["http:","https:"].includes(u.protocol) || u.username || u.password)
-        throw Error("已开启仅本机访问，请使用本机模型接入点或本地缓存。");
-    }
-  };
-  S.endpoint = (value, local = false) => {
-    const u = new URL(value);
-    const loop = loopback(u);
-    if (u.username || u.password || u.search || u.hash ||
-        (local && !loop) || !(u.protocol === "https:" || (loop && u.protocol === "http:"))) {
-      throw new Error(local ? "OpenCode 仅允许本机回环地址" : "请使用 HTTPS 或本机 HTTP 地址，勿在地址中包含凭据或参数");
-    }
-    return u.href.replace(/\/+$/, "");
-  };
-
-  // Protocol belongs to this endpoint's managed OpenCode provider. Direct
-  // requests, including translation, retain their independent chat transport.
-  const protocols = new Map([
-    ["chat",{label:"OpenAI Chat Completions",npm:"@ai-sdk/openai-compatible",path:"/chat/completions"}],
-    ["responses",{label:"OpenAI Responses",npm:"@ai-sdk/openai",path:"/responses"}],
-    ["anthropic",{label:"Anthropic Messages",npm:"@ai-sdk/anthropic",path:"/messages"}]
-  ]);
-  S.ocProvider=(url,protocol="chat")=>{
-    const provider=protocols.get(protocol);
-    if(!provider)throw Error("请选择 OpenCode 接口协议。");
-    let baseURL=S.endpoint(url);
-    if(protocol==="anthropic" && new URL(baseURL).pathname==="/")baseURL+="/v1";
-    return {...provider,baseURL};
-  };
-  const roles = [
-    ["chat","对话","chat","baseURL","model","apiKey"],
-    ["translate","划词快译","translate","translateURL","translateModel","translateKey"],
-    ["full","全文翻译","page","fullURL","fullModel","fullKey"],
-    ["oc","OpenCode","agent"]
-  ];
-  const defaultConcurrency=16;
-  const concurrencyLevels=Array.from({length:defaultConcurrency},(_,i)=>i+1);
-  function read() {
-    const cfg = JSON.parse(Services.prefs.getStringPref(pref,"{}"));
-    // Retire service endpoints without turning a local service password into
-    // an API key, or rebinding any session to an unrelated provider.
-    const endpoints=[],routes={};
-    if (cfg.version===2 || cfg.version===3) {
-      for(const ep of cfg.endpoints) {
-        if(ep.oc)continue;
-        const {id,name,url,models,keyUsed}=ep;
-        endpoints.push({id,name,url,models:models || [],keyUsed,
-          ocProtocol:protocols.has(ep.ocProtocol)?ep.ocProtocol:"chat"});
-      }
-      for(const [role] of roles) {
-        const r=cfg.routes[role];
-        if(r && endpoints.some(ep=>ep.id===r.endpoint))
-          routes[role]={endpoint:r.endpoint,model:r.model || ""};
-      }
-    } else {
-      for(const [role,title,,url,model] of roles) {
-        if(!url || !cfg[url])continue;
-        endpoints.push({id:role,name:role==="chat"?"对话服务":title,url:cfg[url],models:[]});
-        routes[role]={endpoint:role,model:cfg[model] || ""};
-      }
-    }
-    if(!endpoints.length){
-      endpoints.push({id:"chat",name:"对话服务",url:"",models:[]});
-      routes.chat={endpoint:"chat",model:""};
-    }
-    for(const [role] of roles)routes[role]??={endpoint:"",model:""};
-    const oc=cfg.openCode || {};
-    const openCode={
-      effort:["low","medium","high"].includes(oc.effort)?oc.effort:"default",
-      timeout:[60,180,300,600,900].includes(oc.timeout)?oc.timeout:180,
-      auto:oc.auto!==false, background:oc.background!==false,
-      instructions:typeof oc.instructions==="string"?oc.instructions.slice(0,4000):""
-    };
-    // Old settings saved 4 even if the concurrency control was never touched.
-    const oldDefault=cfg.translationConcurrencyDefault===undefined && cfg.translationConcurrency===4;
-    const translationConcurrency=!oldDefault && concurrencyLevels.includes(cfg.translationConcurrency)
-      ? cfg.translationConcurrency : defaultConcurrency;
-    const localOnly=cfg.localOnly===true;
-    const usageLimit=value=>Number.isInteger(value) && value>=0 && value<=1000000000 ? value : 0;
-    const maxTranslationRequests=usageLimit(cfg.maxTranslationRequests);
-    const maxTranslationChars=usageLimit(cfg.maxTranslationChars);
-    return {version:3,endpoints,routes,openCode,translationConcurrency,translationConcurrencyDefault:defaultConcurrency,
-      localOnly,maxTranslationRequests,maxTranslationChars};
+  function core() {
+    if (!S.core) throw new Error("Scholar 核心尚未加载。");
+    return S.core;
   }
-  S.config = () => {
-    const state=read(), cfg={openCode:state.openCode,translationConcurrency:state.translationConcurrency,
-      localOnly:state.localOnly,maxTranslationRequests:state.maxTranslationRequests,maxTranslationChars:state.maxTranslationChars};
-    const {values}=S.credentials.read(state.endpoints);
-    for (const [role,,,url,model,key] of roles) {
-      const route=state.routes[role];
-      const ep=state.endpoints.find(e=>e.id===route.endpoint);
-      const secret=ep && values.get(ep.id) || "";
-      if (role==="oc") {
-        if(!ep || !ep.url || !route.model)continue;
-        cfg.managed={options:state.openCode,id:ep.id,url:ep.url,protocol:ep.ocProtocol || "chat",
-          model:route.model,apiKey:secret,missingKey:!!ep.keyUsed && !secret};
-        continue;
-      }
-      cfg[role+"EndpointId"]=ep?.id;
-      cfg[url]=ep?.url || "";
-      cfg[model]=ep ? route.model : "";
-      cfg[key]=secret;
-      if(ep?.keyUsed && !secret)cfg[role+"MissingKey"]=true;
+  // Adapters for existing callers. Protocol, preference, credential and
+  // network policy live in plugin/core/config.ts and are reached via S.core.
+  S.access = {
+    localOnly: () => core().readLocalOnly(Services.prefs.getStringPref(pref, "{}")),
+    check(url, enabled = false) {
+      const local = !enabled && S.access.localOnly();
+      return core().checkAccess(url, local, enabled);
     }
-    return cfg;
   };
-  S.indexModels = async (win,ep,secret,signal) => {
-    const {baseURL:url}=S.ocProvider(ep.url,ep.ocProtocol);
-    S.access.check(url);
-    const headers={Accept:"application/json"};
-    if(ep.ocProtocol==="anthropic"){
-      headers["anthropic-version"]="2023-06-01";
-      if(secret)headers["x-api-key"]=secret;
-    }else if (secret)headers.Authorization="Bearer "+secret;
-    const res=await win.fetch(url+"/models",{headers,signal,redirect:"error",credentials:"omit"});
-    if (!res.ok)throw new Error("HTTP "+res.status);
-    if (!res.headers.get("content-type")?.includes("json"))throw new Error("服务没有提供模型列表");
-    const data=await res.json();
-    let ids=(data.data || data).map(m=>typeof m==="string"?m:m.id);
-    ids=[...new Set(ids.filter(id=>typeof id==="string" && id.trim() && id.length<512))].sort();
-    if (!ids.length) throw new Error("列表为空");
-    return ids;
-  };
+  S.endpoint = (value, local = false) => core().endpoint(value, local);
+  S.ocProvider = (url, protocol = "chat") => core().ocProvider(url, protocol);
+  S.config = () => core().config(Services.prefs.getStringPref(pref, "{}"),
+    endpoints => S.credentials.read(endpoints));
+  S.indexModels = (win, ep, secret, signal) => core().indexModels({
+    network: win, endpoint: ep, apiKey: secret, signal,
+    localOnly: S.access.localOnly()
+  });
 
   S.settings = (win,initialTab="models",role) => {
     let commit;
     const initialConfig=Services.prefs.getStringPref(pref,"{}");
-    const state=read(), eps=state.endpoints, routes=state.routes;
+    const coreConfig=core();
+    const state=coreConfig.readPreferences(initialConfig), eps=state.endpoints, routes=state.routes;
+    const roles=coreConfig.roles, protocols=coreConfig.protocols;
+    const defaultConcurrency=coreConfig.DEFAULT_CONCURRENCY;
+    const concurrencyLevels=coreConfig.CONCURRENCY_LEVELS;
+    const usageLimitMax=coreConfig.USAGE_LIMIT_MAX;
     const credentials=S.credentials.edit(eps);
     const {values}=credentials;
     const saved=new Map(values), edited=new Set(), pending=new Map(), statuses=new Map();
     let current=eps.find(ep=>ep.id===routes[role]?.endpoint) || eps[0], closed=false;
     const dialog = S.dialog(win,"Scholar 设置","保存设置",(body,el,error)=>{
       if(S.store?.migrationNotice)body.append(el("p",S.store.migrationNotice,"color:var(--zs-danger)"));
+      const changes=S.store?.migrationChanges;
+      if(changes?.length){
+        const details=el("details"),labels={legacy:"仅旧版变更",current:"仅新版变更",conflict:"双方冲突",unknown:"来源不明"};
+        const report=changes.map(row=>[labels[row.change],row.kind,row.key].join(" · ")).join("\n");
+        const copy=el("button","复制差异清单");
+        copy.type="button";
+        copy.onclick=()=>{Zotero.Utilities.Internal.copyTextToClipboard(report);copy.textContent="已复制";};
+        details.append(el("summary","旧版与新版数据差异 · "+changes.length+" 项"),copy,
+          el("pre",report,"white-space:pre-wrap;overflow:auto;max-height:12em"));
+        body.append(details);
+      }
       const oc=state.openCode;
       let localOnly, maxRequestsInput, maxCharsInput;
       let invalid;
@@ -378,7 +286,7 @@
       function invalidate(ep){
         testRevision.set(ep.id,(testRevision.get(ep.id) || 0)+1);
       }
-      const rows=roles.map(([role,title,symbol])=>{
+      const rows=roles.map(({role,title,symbol})=>{
         const route=routes[role];
         const row=grid(modelColumns);
         const label=el("span","","display:flex;align-items:center;gap:6px;font:13px system-ui");
@@ -512,9 +420,12 @@
         return node;
       }
       const defaults=grid("minmax(0,1fr) minmax(0,1fr)");
-      const effort=selectSetting("oc-effort","新会话思考等级",[["default","自动"],["low","低"],["medium","中"],["high","高"]],oc.effort);
+      const effortLabels={default:"自动",low:"低",medium:"中",high:"高"};
+      const effort=selectSetting("oc-effort","新会话思考等级",
+        coreConfig.EFFORTS.map(value=>[value,effortLabels[value] || value]),oc.effort);
       effort.onchange=()=>refresh();
-      const timeout=selectSetting("oc-timeout","单次请求超时",[1,3,5,10,15].map(n=>[String(n*60),n+" 分钟"]),oc.timeout);
+      const timeout=selectSetting("oc-timeout","单次请求超时",
+        coreConfig.TIMEOUTS.map(seconds=>[String(seconds),(seconds/60)+" 分钟"]),oc.timeout);
       const compression=grid("1fr 1fr");
       function toggle(id,title,checked){
         const label=el("label","","display:flex;align-items:center;gap:7px;font-size:13px");
@@ -577,7 +488,7 @@
         input.type="number";
         input.placeholder="0";
         input.min="0";
-        input.max="1000000000";
+        input.max=String(usageLimitMax);
         input.step="1";
         input.inputMode="numeric";
         input.value=String(value);
@@ -592,7 +503,7 @@
       privacy.append(privacyPanel);
       function waitingForKey(ep) {
         if (!ep.url || values.get(ep.id)) return false;
-        try { return !loopback(new URL(ep.url)); } catch { return false; }
+        try { return !coreConfig.loopback(new URL(ep.url)); } catch { return false; }
       }
       let indexing=null;
       function statusLine() {
@@ -712,8 +623,8 @@
           throw Error("设置已在其他窗口更改，请重新打开设置。");
         const parseUsage=(input,label)=>{
           const raw=input.value.trim();
-          if(!/^\d+$/.test(raw) || Number(raw)>1000000000)
-            {show("privacy");fail(input,label+"须为 0 到 1000000000 的整数，0 表示不限。");}
+          if(!/^\d+$/.test(raw) || Number(raw)>usageLimitMax)
+            {show("privacy");fail(input,label+"须为 0 到 "+usageLimitMax+" 的整数，0 表示不限。");}
           return Number(raw);
         };
         const maxTranslationRequests=parseUsage(maxRequestsInput,"每次完整翻译最多请求数");
