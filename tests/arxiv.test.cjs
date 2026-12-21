@@ -25,8 +25,8 @@ function fixture(){
     return win.respond(url,opts);
   },respond:url=>new Response(url.includes("/pdf/")?"%PDF-test":url.includes("/src/")?"source-data":id)};
   function load(){
-    const S={};
-    for(const mod of ["library","arxiv","translation"])
+    const S={core:require("./core.cjs"),toolLabels:{},agents:{register(){},registerTools(){}}};
+    for(const mod of ["library","arxiv","project"])
       new Function("Scholar","Zotero","IOUtils","PathUtils","Date","setTimeout",
         fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,io,
         {join:path.join,parent:path.dirname,filename:path.basename},Clock,

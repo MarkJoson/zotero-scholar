@@ -2,13 +2,14 @@ const test=require("node:test"),assert=require("node:assert/strict"),fs=require(
 function runtime(){
   const disk=new Map(),store={touch(){},promote(_,session){session.pending=false;}};
   const parent={key:"ABCDEFGH",libraryID:1,getField:name=>name==="title"?"Example":"2401.16889v2"};
-  const S={store,refreshStudySessions(){},config:()=>({fullURL:"local",fullModel:"translator",managed:{}}),
-    translationDirectory:()=>"/paper",arxivID:()=>"2401.16889v2"};
+  const S={toolLabels:{},core:require("./core.cjs"),store,refreshStudySessions(){},config:()=>({fullURL:"local",fullModel:"translator",managed:{}}),
+    arxivID:()=>"2401.16889v2"};
   const IOUtils={writeUTF8:async(k,v)=>disk.set(k,v),readUTF8:async k=>disk.get(k),exists:async k=>disk.has(k)};
-  for(const name of ["agents","translator","translation-agent","repair"]){
+  for(const name of ["agents","project","translator","translation-agent","repair"]){
     new Function("Scholar","PathUtils","IOUtils","Zotero",fs.readFileSync("plugin/src/"+name+".js","utf8"))(
       S,require("node:path"),IOUtils,{Items:{getByLibraryAndKey:()=>parent}});
   }
+  S.translationDirectory=()=>"/paper";
   const session={messages:[],status:"idle"},ctx={win:{AbortController},parent,title:"Paper"};
   const segments=Array.from({length:43},(_,n)=>({id:"s"+n,text:"Source "+n}));
   const zh=Object.fromEntries(segments.map((r,n)=>[r.id,"译文 "+n]));

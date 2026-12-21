@@ -667,6 +667,7 @@ test('a busy session resists destructive changes, and a persisted request recove
   const io = makeMockIO();
   const {store,sandbox} = createSandbox(io);
   const S = sandbox.Scholar;
+  S.core=require("./core.cjs");
   await store.init(STORE_PATH);
   const gate = makeGate();
   Object.assign(S, {

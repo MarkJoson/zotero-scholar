@@ -60,10 +60,17 @@ function mount(ctx,{el,sym,button,chat,reveal}){
   const log=el("details","zs-task-log"),logTitle=el("summary"),records=el("div");
   log.append(logTitle,records);
   function displayLog(plan){
-    if(!log.open || log._seq===plan.seq)return;
-    log._seq=plan.seq;
-    const fragments=[];
-    for(const event of plan.events || []){
+    if(!log.open || !plan || log._seq===plan.seq)return;
+    let since=log._seq || 0;
+    const fragments=[],events=[];
+    while(since<plan.seq){
+      const page=S.core.readEvents(plan,since);
+      if(!page.next)break;
+      since=page.next;
+      events.push(...page.events);
+    }
+    log._seq=since;
+    for(const event of events){
       const time=new Date(event.at).toLocaleTimeString();
       const phase=plan.phases.find(p=>p.id===event.id || p.id===event.op?.id);
       let label;
@@ -80,7 +87,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       else label={"task.created":"创建任务","run.started":"开始执行","run.finished":event.status,"run.interrupted":"执行中断"}[event.type];
       if(label)fragments.push(el("div","zs-task-note",time+"  "+label));
     }
-    records.replaceChildren(...fragments.reverse());
+    records.prepend(...fragments.reverse());
   }
   log.ontoggle=()=>{if(slot && log.open)displayLog(S.plans.get(session,slot.message));};
   const jump=button("回到最新","arrow",()=>{chat.scrollTop=chat.scrollHeight;track();},"zs-task-jump");
@@ -263,7 +270,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     const revSig=JSON.stringify([info.edition,info.result,info.status,info.revisions?.map(r=>[r.result,r.adopted]),S.studyBusy(message),info.repairError]);
     if(lastRevisions!==revSig){
       lastRevisions=revSig;revisions.replaceChildren();
-      if(info.kind==="full")S.revisionUI?.(revisions,ctx,session,message);
+      if(info.kind==="full" && S.revisions)renderRevisionHistory(revisions,ctx,session,message);
     }
   }
   function tick(){
@@ -393,11 +400,28 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     if(expandedNow)renderBody(plan);
     track();
   }
+  let unsubscribe,queued;
+  function observe(found){
+    unsubscribe?.();
+    queued=null;
+    if(!found || found.message.study.forkOwner || !S.tasks.observe)return;
+    const plan=S.plans.get(session,found.message);
+    if(!plan)return;
+    unsubscribe=S.tasks.observe(plan.id,plan.seq,()=>{
+      if(queued)return;
+      const request=queued=Promise.resolve().then(()=>{
+        if(queued!==request)return;
+        queued=null;
+        if(slot===found)render();
+      }).catch(error=>Zotero.logError(error));
+    });
+  }
   function focus(id,explicit=false){
     const found=[...slots.values()].findLast(s=>s.message.study.id===id);
     if(!found)return;
     if(slot!==found){
       closeEditor();lastTools=lastPlan=lastRevisions=null;slot=found;log.open=false;log._seq=null;records.replaceChildren();
+      observe(found);
       chosen.set(session,id);
       body.scrollTop=0;
     }
@@ -409,7 +433,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     session=owner;slots=items;
     const rows=[...slots.values()].filter(s=>s.message.study.id).reverse();
     if(!rows.length){
-      strip.hidden=true;closeEditor();slot=null;
+      strip.hidden=true;closeEditor();slot=null;observe(null);
       if(interval){win.clearInterval(interval);interval=null;}
       return;
     }
@@ -427,8 +451,102 @@ function mount(ctx,{el,sym,button,chat,reveal}){
   }
   return {sync,focus,current:()=>slot?.message.study.id,destroy(){
     if(interval)win.clearInterval(interval);
+    observe(null);
     resize?.disconnect();chat.removeEventListener("scroll",track);jump.remove();strip.remove();
   }};
+}
+function renderRevisionHistory(container,ctx,session,message){
+  const {list,adopted,publication}=S.core.revisionHistory;
+  const {attachment,open,compare,publish}=S.revisions;
+  const info=message.study,versions=list(info);
+  if(!versions.length)return;
+  const el=(tag,text="")=>S.el(container.ownerDocument,tag,text);
+  const box=el("details");
+  box.open=info.status==="待采用";
+  box.className="zs-revisions";
+  const live=adopted(info);
+  box.append(el("summary","版本历史 · "+versions.length+" 版"+(live?" · 已采用 V"+live.number:"")));
+  const line=(holder,title,fn)=>{
+    const b=el("button",title);
+    b.type="button";
+    b.onclick=async()=>{
+      const error=el("small");
+      b.disabled=true;
+      b.textContent="处理中…";
+      try{await fn();}
+      catch(e){error.className="zs-work-error";error.textContent=e.message;holder.append(error);}
+      finally{b.disabled=false;b.textContent=title;}
+    };
+    holder.append(b);
+  };
+  const writable=!info.forkOwner && !session.archived && !S.studyBusy(message);
+  for(const r of [...versions].reverse()){
+    const row=el("div"),buttons=el("div"),detail=el("div");
+    const stored=attachment(info,r);
+    row.className="zs-revision";
+    row.append(el("small",["V"+r.number,r.pages && r.pages+" 页",r.adopted && "已采用",
+      stored?"已入库":r.result?"附件已移除":"本地",r.issues && r.issues+" 项提示"].filter(Boolean).join(" · ")));
+    buttons.style.cssText="display:flex;gap:4px;flex-wrap:wrap";
+    line(buttons,"打开",()=>open(info,r));
+    if(stored && S.pdfSource?.original(info)){
+      line(buttons,"双标签对照",()=>S.pdfSource.compare(ctx,{...info,pageMap:r.pageMap},stored,detail));
+    }
+    const previous=live && live!==r?live:versions.find(v=>v.number===r.base);
+    if(previous){
+      line(buttons,"对比 V"+previous.number,async()=>{
+        if(detail.childElementCount){detail.replaceChildren();return;}
+        const data=await compare(info,previous,r);
+        detail.append(el("div","V"+previous.number+" → V"+r.number+" · "+data.changed.length+" 项差异"),
+          el("small",data.summary.join("\n→ ")));
+        for(const change of data.changed){
+          const before=el("div","− "+(change.before??"")),after=el("div","+ "+(change.after??""));
+          before.className="zs-work-before";after.className="zs-work-after";
+          detail.append(el("strong",change.kind+" · "+change.id),before,after);
+        }
+      });
+    }
+    if(writable){
+      for(const key of publication(info,r)?.candidates || []){
+        line(buttons,"打开 "+key,()=>{
+          const pdf=attachment(info,{result:key});
+          if(!pdf)throw Error("候选附件已移除。");
+          return Zotero.Reader.open(pdf.id);
+        });
+        line(buttons,"确认 "+key,()=>publish(ctx,session,message,r,null,false,key));
+      }
+      const keep=r.adopted && info.status==="待采用";
+      if(!publication(info,r)?.candidates?.length){
+        if(stored && !r.adopted)line(buttons,"切换至此版",()=>publish(ctx,session,message,r,null,true));
+        if(keep)line(buttons,"保留此版",()=>publish(ctx,session,message,r,null,!!stored));
+        else if(r.result)line(buttons,"核对并重新入库",()=>publish(ctx,session,message,r));
+        else line(buttons,info.failed?"先入库":"采用并入库",()=>publish(ctx,session,message,r));
+      }
+    }
+    if(writable && info.mode==="tex"){
+      line(buttons,"从此版修订",()=>{
+        const form=el("div"),field=el("input");
+        field.placeholder="修订 V"+r.number+" 的要求";
+        field.className="zs-choice-input";
+        form.append(field);
+        line(form,"开始修订",()=>{
+          if(message.study!==info || !session.messages.includes(message))throw Error("任务已变化。");
+          if(!field.value.trim())throw Error("请输入修订要求。");
+          return S.recompile({...ctx,session},info,field.value.trim(),false,false,r);
+        });
+        detail.replaceChildren(form);field.focus();
+      });
+    }
+    if(writable && live && live!==r && stored && attachment(info,live) && r.result!==live.result){
+      line(buttons,"迁移至 V"+live.number,()=>{
+        const source=attachment(info,r),target=attachment(info,live);
+        if(!source || !target)throw Error("所选附件已移除。");
+        ctx.study.configure("migration",{migration:{source,target,choices:[source,target]}});
+      });
+    }
+    row.append(buttons,detail);
+    box.append(row);
+  }
+  container.append(box);
 }
 S.taskDock={mount,summary,extraStep,css};
 })(Scholar);

@@ -358,7 +358,7 @@ test("an unrelated namesake cannot suppress translation, and a renamed delivery 
   const unrelated={key:"NOTMINE1",id:100,parentID:ctx.parent.id,isPDFAttachment:()=>true,
     getField:()=>title,fileExists:()=>true,getFilePathAsync:()=>"/unrelated"};
   attachments.push(unrelated);
-  const estimate=()=>S.translationEstimate(ctx,ctx.parent,opts.arxiv);
+  const estimate=()=>S.editions.preflight(ctx,ctx.parent,opts.arxiv);
   assert.equal((await estimate()).requests,null);
   state.disconnect=false;
   const first=S.startStudy(ctx,"full",{...opts});
@@ -390,7 +390,7 @@ test("a missing adopted delivery blocks both preflight and automatic fallback to
   const before=calls.length;
   for(const contents of [undefined,"%PDF-manual-edit"]){
     files.set(file,contents);
-    const estimate=await S.translationEstimate(ctx,ctx.parent,opts.arxiv);
+    const estimate=await S.editions.preflight(ctx,ctx.parent,opts.arxiv);
     assert.equal(estimate.requests,null);
     assert.match(estimate.basis,/同步/);
     const again=S.startStudy(ctx,"full",{...opts});
@@ -416,9 +416,9 @@ test("a legacy delivery requires its private edition PDF to backfill a missing d
   const file=S.editions.file(S.translationDirectory(ctx.parent,opts.arxiv),r.edition).replace(/json$/,"pdf");
   const original=files.get(file);
   files.delete(file);
-  assert.equal((await S.translationEstimate(ctx,ctx.parent,opts.arxiv)).requests,null);
+  assert.equal((await S.editions.preflight(ctx,ctx.parent,opts.arxiv)).requests,null);
   files.set(file,original);
-  assert.equal((await S.translationEstimate(ctx,ctx.parent,opts.arxiv)).requests,0);
+  assert.equal((await S.editions.preflight(ctx,ctx.parent,opts.arxiv)).requests,0);
   assert.equal(r.publication.proof,"legacy");
 });
 test("a chosen recovery candidate is linked without another import or a private PDF",async()=>{
@@ -460,7 +460,7 @@ test("the first committed key blocks duplicate translation and is adopted automa
   assert.match(job.error,/同步/);
   assert.equal(info.publication.result,attachments[0].key);
   assert.equal(S.revisions.adopted(info),undefined);
-  const estimate=()=>S.translationEstimate(ctx,ctx.parent,opts.arxiv);
+  const estimate=()=>S.editions.preflight(ctx,ctx.parent,opts.arxiv);
   assert.match((await estimate()).basis,/同步/);
   assert.match((await run()).error,/同步/);
   files.set=set;

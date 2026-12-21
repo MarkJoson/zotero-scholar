@@ -1,3 +1,116 @@
+// Translation files are available even when no conversation is attached.
+(function(S){
+"use strict";
+const path=(...parts)=>PathUtils.join(...parts);
+const files=S.core.projectFiles({
+  join:path,
+  read:file=>IOUtils.readUTF8(file),
+  write:(file,text)=>IOUtils.writeUTF8(file,text,{tmpPath:file+".tmp"}),
+  copy:(from,to)=>IOUtils.copy(from,to,{noOverwrite:true}),
+  exists:file=>IOUtils.exists(file),
+  remove:file=>IOUtils.remove(file,{ignoreAbsent:true})
+});
+function cache(job,dir,source,main){
+  return files.cache(dir,{source,main,url:job.config.fullURL,model:job.config.fullModel,
+    instruction:job.opts.instruction,fresh:job.opts.fresh},text=>S.studyAPI.fingerprint(job.win,text));
+}
+function parentOf(info){
+  const parent=Zotero.Items.getByLibraryAndKey(info.library,info.parent);
+  if(!parent || parent.deleted)throw Error("原文献已移除。");
+  return parent;
+}
+// Only store a reference in the transcript. A later repair must not silently
+// change which translation an earlier conversation is talking about.
+async function saveEdition(job,dir,segments,zh,layout={},{id=job.id,report}={}){
+  if(!job.message)return;
+  const info=job.message.study;
+  const projectId=job.opts.projectId || job.id;
+  const fallbacks=(report ?? job.report)?.issues?.filter(i=>i.kind==="inline_fallback").map(i=>i.id) || [];
+  await files.save(dir,id,{main:job.opts.main,projectId,segments,zh,layout,report,fallbacks,unaligned:job.unaligned},!!report?.pdfReady);
+  info.projectId=projectId;
+  info.edition=id;
+  info.arxiv=job.opts.arxiv;
+  link(job);
+  S.store.touch();
+}
+function link(job){
+  if(job.repair){
+    const info=job.message.study;
+    const anchor=job.repair.messages.findLast(m=>!m.editionRef && !job.thread?.messages.includes(m)) || job.repair.messages[0];
+    if(anchor && !anchor.editionRef)anchor.editionRef={...reference(info),title:info.title,kind:"full"};
+  }
+}
+function reference(info){
+  const {id,projectId,library,parent,arxiv,item,mode,edition,main}=info;
+  return {id,projectId,library,parent,arxiv,item,mode,edition,main};
+}
+async function loadEdition(info,win,signal){
+  if(!info)throw Error("请先在当前对话发 /翻译。");
+  if(info.stages && !info.edition)throw Error("当前阶段还没有可用译稿，请先完成翻译。");
+  if(!info.edition && info.status==="进行中")throw Error("译稿尚未生成。");
+  const parent=parentOf(info);
+  if(!info.arxiv && !/^[A-Z0-9]{8}$/.test(info.item) && !/^local-[a-f0-9]{64}$/.test(info.item))throw Error("找不到译稿对应的附件。");
+  const dir=S.translationDirectory(parent,info.arxiv,{key:info.item});
+  if(info.edition)return files.read(dir,info.edition);
+  // 0.9.x only saved the last output for a paper/version.
+  if(info.mode!=="tex"){
+    const {paragraphs}=await files.readJSON(path(dir,"pages.json"));
+    return {segments:paragraphs,zh:Object.fromEntries(paragraphs.map(p=>[p.id,p.translation])),legacy:true};
+  }
+  if(!await IOUtils.exists(path(dir,"zh.json")))throw Error("译稿还未生成或缓存已清理。");
+  const {segments}=await S.studyEngine({win,signal,opts:{main:info.main}},dir,"saved");
+  return {segments,zh:await files.readJSON(path(dir,"zh.json")),legacy:true};
+}
+async function checkpoint(job,dir,{segments,zh,layout,report},publishable=true){
+  const id=Zotero.Utilities.randomString(18);
+  const ready=!!report?.pdfReady;
+  await saveEdition(job,dir,segments,zh,layout,{id,report});
+  job.pipeline.save(id,ready);
+  if(ready && publishable)S.revisions?.record(job,report);
+  job.refresh();
+}
+async function restore(job,dir){
+  const info=job.message.study,id=info.edition;
+  const missing="此阶段的译稿缓存已清理，请从翻译阶段重试。";
+  if(!id)throw Error(missing);
+  const data=await files.read(dir,id,missing);
+  const checkpoint=job.pipeline.restore(id,data.projectId,job.opts);
+  if(checkpoint.projectId)info.projectId=job.opts.projectId=checkpoint.projectId;
+  if(checkpoint.pdf){
+    const file=files.pdf(dir,id);
+    if(!await IOUtils.exists(file))throw Error("此阶段的 PDF 缓存已清理，请从编译阶段重试。");
+    data.pdf=file;
+  }
+  return data;
+}
+S.translationDirectory=(parent,id,item)=>path(Zotero.Profile.dir,"scholar-translations",parent.libraryID+"-"+parent.key,
+  id?S.parseArxiv(id).replace("/","_"):item.key);
+// Preflight must not resolve remote versions or fetch anything. Use the
+// same cache identity as the engine and do not assume an unversioned match.
+async function preflight(ctx,parent,arxiv){
+  const id=S.parseArxiv(arxiv);
+  const unknown=basis=>({requests:null,cached:null,basis});
+  if(!id || !/v[0-9]+$/.test(id))return unknown("待确认 arXiv 版本，未请求网络");
+  const match=await S.revisions.preferred(parent,{arxiv:id,mode:"tex",cache:ctx.deliveryDigests});
+  if(match?.kind==="verified")return {requests:0,cached:null,basis:"复用同版本中文附件"};
+  if(match)return unknown(match.reason);
+  const previous=Array.from(S.revisions.tasks(parent,id),entry=>entry.info)
+    .filter(t=>t && t.mode==="tex" && t.library===parent.libraryID && t.parent===parent.key &&
+      t.arxiv===id && t.edition && t.inputHash && !t.forkOwner)
+    .sort((a,b)=>b.startedAt-a.startedAt)[0];
+  if(!previous)return unknown("没有同版译段清单，取得源码后才可计算");
+  const dir=S.translationDirectory(parent,id);
+  const file=path(dir,"source.tar");
+  if(!await IOUtils.exists(file) || await IOUtils.computeHexDigest(file,"sha256")!==previous.inputHash)
+    return unknown("未找到同一份源码");
+  const {segments}=await S.editions.load(previous);
+  const job={win:ctx.win,config:S.config(),opts:{instruction:ctx.instruction}};
+  return {segments,cache:cache(job,path(dir,"cache"),previous.inputHash,previous.main)};
+}
+S.editions={preflight,checkpoint,restore,save:saveEdition,load:loadEdition,file:files.file,pdf:files.pdf,
+  read:files.read,parent:parentOf,cache,link};
+})(Scholar);
+
 // A task receipt binds a project. Only the worker knows its filesystem layout.
 // Reader, repair and task diagnostics all use the same API and the same files.
 (function(S){

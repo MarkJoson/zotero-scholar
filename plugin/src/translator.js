@@ -168,13 +168,11 @@ S.capacity={
   wake:pump,
   status:()=>({limit:ceiling,active,waiting:ready.length}),
   async estimate(ctx,parent,arxiv){
-    const cached=await S.translationEstimate(ctx,parent,arxiv);
+    const cached=await S.editions.preflight(ctx,parent,arxiv);
     if(!cached.segments)return cached;
     const {segments,cache}=cached;
-    const plans=blockPlans(segments),output=new Map();
-    await restoreBlocks(cache,plans,output,{aborted:false});
-    const misses=plans.filter(p=>p.ids.some(id=>!output.has(id)));
-    return {requests:blockBatches(misses).length,cached:output.size,
+    const work=await planTranslation(segments,null,cache,true,{aborted:false},true);
+    return {requests:work.batches().length,cached:work.output.size,
       basis:"本机同版原稿 "+segments.length+" 段 · 当前模型缓存，未含补译与修复"};
   }
 };
@@ -321,31 +319,41 @@ S.discardFallbacks=async(cache,rows,report)=>{
 };
 S.translateBlocks=(job,rows,cache,ask)=>dispatch(job,rows,null,cache,ask,true);
 S.translateRows=(job,rows,units,cache,ask)=>dispatch(job,rows,units,cache,ask,false);
-async function dispatch(job,rows,units,cache,ask,blocks){
-  if(!rows.length)throw Error("没有可提取的文字段落，扫描件请先 OCR。");
-  const tex=job.opts.mode==="tex",output=new Map();
-  const source=new Map(rows.map((row,i)=>[row.id,{...short(row),number:String(i+1)}]));
+// Preflight and execution consume the same restored rows and transport plan.
+// Billing uncertainty only applies when resuming a previous task.
+async function planTranslation(rows,units,cache,tex,signal,blocks){
+  const output=new Map();
   const plans=blocks?blockPlans(rows):batches(units || rows.map(plain)).map((group,i)=>({
     group,index:i+1,ids:group.flatMap(u=>u.parts)
   }));
+  if(blocks)await restoreBlocks(cache,plans,output,signal);
+  else await restore(cache,plans,rows,tex,output,signal);
+  check(signal);
+  const missing=new Set(rows.filter(r=>!output.has(r.id)).map(r=>r.id));
+  return {output,missing,total:plans.length,batches(held=()=>false){
+    const misses=plans.filter(p=>p.ids.some(id=>missing.has(id) && !held(id)));
+    return blocks?blockBatches(misses):misses;
+  }};
+}
+async function dispatch(job,rows,units,cache,ask,blocks){
+  if(!rows.length)throw Error("没有可提取的文字段落，扫描件请先 OCR。");
+  const tex=job.opts.mode==="tex";
+  const source=new Map(rows.map((row,i)=>[row.id,{...short(row),number:String(i+1)}]));
   const limit=Number.isInteger(job.config.translationConcurrency)?Math.max(1,Math.min(16,job.config.translationConcurrency)):16;
   job.update("检查可复用的译文");
-  if(blocks)await restoreBlocks(cache,plans,output,job.signal);
-  else await restore(cache,plans,rows,tex,output,job.signal);
-  check(job.signal);
+  const work=await planTranslation(rows,units,cache,tex,job.signal,blocks);
+  const {output,missing}=work;
   const task=job.message?.study;
   const ledger=task && job.thread && cache && S.store?.intents;
   const scope=ledger && await cache.key([job.config.fullEndpointId,job.opts.translationHint],blocks?"tex-run-1":"pdf-run-1");
-  const missing=new Set(rows.filter(r=>!output.has(r.id)).map(r=>r.id));
   const outstanding=async()=>ledger?S.core.translationCalls(await ledger.pending("model"),job.thread.id,task.id,scope,missing):new Map();
   const previous=missing.size?await outstanding():new Map();
   // The retry prompt concerns missing work. Uncertain billing stays in usage.
   if(task)delete task.unconfirmedTranslation;
   const held=id=>!job.opts.retryUnknown && previous.has(id);
   const deferred=[...missing].filter(held).length;
-  const misses=plans.filter(p=>p.ids.some(id=>missing.has(id) && !held(id)));
-  const pending=blocks?blockBatches(misses):misses;
-  const total=blocks?pending.length:plans.length;
+  const pending=work.batches(held);
+  const total=blocks?pending.length:work.total;
   const guidance=S.guidance?.batch(job,"translator");
   const stats=job.translation={total,done:total-pending.length,
     blocks,cached:output.size,active:0,limit,requests:0,inputChars:0,initial:0,retries:0,supplements:0,splits:0,
@@ -442,7 +450,7 @@ async function dispatch(job,rows,units,cache,ask,blocks){
             throw e;
           }finally{
             stats.active--;
-            if(job.planPause && !stats.active)S.batches?.paused?.(job);
+            if(job.planPause && !stats.active)S.paperQueue?.paused?.(job);
             show();
           }
         });

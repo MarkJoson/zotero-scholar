@@ -255,11 +255,11 @@ test("a user instruction sent while compiling arrives with the trial and can rev
 });
 test("reader repair_start pins the current edition and never launches duplicate work",()=>{
   const started=[],paper={key:"P"};
-  const env={studyJob:()=>started.at(-1),startStudy:(ctx,kind,opts)=>{
+  const env={core:require("./core.cjs"),toolLabels:{},studyJob:()=>started.at(-1),startStudy:(ctx,kind,opts)=>{
     const job={ctx,kind,opts,running:true,id:"job"};
     started.push(job);return job;
   }};
-  for(const name of ["agents","translation-agent"])
+  for(const name of ["agents","project","translation-agent"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+name+".js","utf8"))(env,{Items:{getByLibraryAndKey:()=>paper}});
   const session={messages:[]},scope={session,ctx:{parent:{key:"other"}}};
   const delegate=()=>env.agents.delegate("repair_start",scope,{instruction:"核对引用"});

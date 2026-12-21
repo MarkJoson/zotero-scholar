@@ -4,17 +4,7 @@
 "use strict";
 const writers=new WeakSet();
 const ensure=(value,error)=>{if(!value)throw Error(error);};
-function list(info){
-  if(info.revisions?.length)return info.revisions;
-  if(!info.edition || !(info.result || info.stages?.some(s=>s.edition===info.edition && s.pdf)))return [];
-  // Older tasks may have an attachment but no edition PDF. Do not infer
-  // older revisions from other messages or from the shared chinese.pdf.
-  return [{number:1,edition:info.edition,main:info.main,projectId:info.projectId || info.id,
-    result:info.result,adopted:!!info.result,publication:info.publication,summary:info.summary,
-    untranslated:info.untranslated,legacy:true}];
-}
-function latest(info){return list(info).at(-1);}
-function adopted(info){return list(info).find(r=>r.adopted);}
+const {list,latest,adopted,publication,version}=S.core.revisionHistory;
 function carry(prior,info){
   info.revisions=list(prior).map(r=>({...r}));
   if(prior.reusedFrom){
@@ -95,9 +85,6 @@ function reader(ctx,job){
     throw Error("此附件关联了不同译稿，请指定任务编号 job。");
   const hit=matches[0],r=hit.revision;
   return {...hit,pdf:attachment(hit.info,r),reading:{...hit.info,edition:r.edition,main:r.main,projectId:r.projectId || hit.info.id,result:r.result}};
-}
-function publication(info,r){
-  return r.publication || (info.publication?.edition===r.edition?info.publication:null);
 }
 const unavailable=reason=>({kind:"unavailable",reason:reason+"。请同步附件或打开本地版本。"});
 function target(parent,pdf){
@@ -214,7 +201,7 @@ async function pdfPath(info,r){
   const parent=parentOf(info);
   ensure(info.arxiv || /^[A-Z0-9]{8}$/.test(info.item) || /^local-[a-f0-9]{64}$/.test(info.item),"找不到来源附件。");
   const dir=S.translationDirectory(parent,info.arxiv,{key:info.item});
-  const path=S.editions.file(dir,r.edition).replace(/\.json$/,".pdf");
+  const path=S.editions.pdf(dir,r.edition);
   ensure(await IOUtils.exists(path),"此版 PDF 缓存已清理，请从编译阶段恢复。");
   ensure(String.fromCharCode(...await IOUtils.read(path,{maxBytes:5}))==="%PDF-","该版本 PDF 已损坏。");
   return path;
@@ -326,11 +313,6 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false,choic
   }
 }
 S.revisions={tasks,reindex,track,forget,inventory,resolveDelivery,attachment,list,latest,adopted,carry,record,reuse,reader,preferred,published,restoreAdopted,compare,open,publish,publishing:m=>writers.has(m)};
-function version(info,number){
-  const r=list(info).find(v=>v.number===number);
-  ensure(r,"请选择有效的译稿版本。");
-  return r;
-}
 async function invoke(scope,{job,action,number,from,offset=0,instruction}){
   const {ctx,signal}=scope;
   const match=m=>m.study?.kind==="full" && (!job || m.study.id===job);
@@ -373,96 +355,4 @@ S.agents.register({id:"revisions",label:"译稿版本",actions:{revision:invoke}
     offset:{type:"integer",minimum:0}}}}]});
 S.toolLabels ||= {};
 S.toolLabels.revision="译稿版本";
-S.revisionUI=(container,ctx,session,message)=>{
-  const info=message.study,versions=list(info);
-  if(!versions.length)return;
-  const el=(tag,text="")=>S.el(container.ownerDocument,tag,text);
-  const box=el("details");
-  box.open=info.status==="待采用";
-  box.className="zs-revisions";
-  const live=adopted(info);
-  box.append(el("summary","版本历史 · "+versions.length+" 版"+(live?" · 已采用 V"+live.number:"")));
-  const line=(holder,title,fn)=>{
-    const b=el("button",title);
-    b.type="button";
-    b.onclick=async()=>{
-      const error=el("small");
-      b.disabled=true;
-      b.textContent="处理中…";
-      try{await fn();}
-      catch(e){error.className="zs-work-error";error.textContent=e.message;holder.append(error);}
-      finally{b.disabled=false;b.textContent=title;}
-    };
-    holder.append(b);
-  };
-  for(const r of [...versions].reverse()){
-    const row=el("div"),buttons=el("div"),detail=el("div");
-    const stored=attachment(info,r);
-    row.className="zs-revision";
-    row.append(el("small",["V"+r.number,r.pages && r.pages+" 页",r.adopted && "已采用",
-      stored?"已入库":r.result?"附件已移除":"本地",r.issues && r.issues+" 项提示"].filter(Boolean).join(" · ")));
-    buttons.style.cssText="display:flex;gap:4px;flex-wrap:wrap";
-    line(buttons,"打开",()=>open(info,r));
-    if(stored && S.pdfSource?.original(info)){
-      line(buttons,"双标签对照",()=>S.pdfSource.compare(ctx,{...info,pageMap:r.pageMap},stored,detail));
-    }
-    const previous=live && live!==r?live:versions.find(v=>v.number===r.base);
-    if(previous){
-      line(buttons,"对比 V"+previous.number,async()=>{
-        if(detail.childElementCount){detail.replaceChildren();return;}
-        const data=await compare(info,previous,r);
-        detail.append(el("div","V"+previous.number+" → V"+r.number+" · "+data.changed.length+" 项差异"),
-          el("small",data.summary.join("\n→ ")));
-        for(const change of data.changed){
-          const before=el("div","− "+(change.before??"")),after=el("div","+ "+(change.after??""));
-          before.className="zs-work-before";after.className="zs-work-after";
-          detail.append(el("strong",change.kind+" · "+change.id),before,after);
-        }
-      });
-    }
-    if(!info.forkOwner && !session.archived && !S.studyBusy(message)){
-      for(const key of publication(info,r)?.candidates || []){
-        line(buttons,"打开 "+key,()=>{
-          const pdf=attachment(info,{result:key});
-          ensure(pdf,"候选附件已移除。");
-          return Zotero.Reader.open(pdf.id);
-        });
-        line(buttons,"确认 "+key,()=>publish(ctx,session,message,r,null,false,key));
-      }
-    }
-    if(!info.forkOwner && !session.archived && !S.studyBusy(message)){
-      const keep=r.adopted && info.status==="待采用";
-      if(!publication(info,r)?.candidates?.length){
-        if(stored && !r.adopted)line(buttons,"切换至此版",()=>publish(ctx,session,message,r,null,true));
-        if(keep)line(buttons,"保留此版",()=>publish(ctx,session,message,r,null,!!stored));
-        else if(r.result)line(buttons,"核对并重新入库",()=>publish(ctx,session,message,r));
-        else line(buttons,info.failed?"先入库":"采用并入库",()=>publish(ctx,session,message,r));
-      }
-    }
-    if(!info.forkOwner && !S.studyBusy(message) && info.mode==="tex" && !session.archived){
-      line(buttons,"从此版修订",()=>{
-        const form=el("div"),field=el("input");
-        field.placeholder="修订 V"+r.number+" 的要求";
-        field.className="zs-choice-input";
-        form.append(field);
-        line(form,"开始修订",()=>{
-          ensure(message.study===info && session.messages.includes(message),"任务已变化。");
-          ensure(field.value.trim(),"请输入修订要求。");
-          return S.recompile({...ctx,session},info,field.value.trim(),false,false,r);
-        });
-        detail.replaceChildren(form);field.focus();
-      });
-    }
-    if(!info.forkOwner && !session.archived && live && live!==r && stored && attachment(info,live) && r.result!==live.result){
-      line(buttons,"迁移至 V"+live.number,()=>{
-        const source=attachment(info,r),target=attachment(info,live);
-        ensure(source && target,"所选附件已移除。");
-        ctx.study.configure("migration",{migration:{source,target,choices:[source,target]}});
-      });
-    }
-    row.append(buttons,detail);
-    box.append(row);
-  }
-  container.append(box);
-};
 })(Scholar);

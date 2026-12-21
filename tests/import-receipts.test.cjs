@@ -35,7 +35,7 @@ function fixture(){
       return pdf;
     }}};
   f.boot=()=>{
-    const S={agents:{register(){}},arxiv:{file:async()=>{f.downloads++;return "cached.pdf";}},
+    const S={core:require("./core.cjs"),agents:{register(){}},arxiv:{file:async()=>{f.downloads++;return "cached.pdf";}},
       attachmentDigest:async pdf=>pdf.hash};
     require("./host-intents.cjs")(S,Zotero,f);
     for(const name of ["library","revisions"])

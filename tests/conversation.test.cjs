@@ -1,0 +1,23 @@
+const test=require("node:test"),assert=require("node:assert/strict");
+const {Conversations}=require("./core.cjs");
+test("closing a view leaves a running turn, scopes progress and ignores late completions",()=>{
+  const turns=new Conversations(), seen=[];
+  const a=turns.watch("p",()=>seen.push("a")),b=turns.watch("p",()=>seen.push("b"));
+  turns.watch("other",()=>seen.push("other"));
+  const first={session:{id:"s"},controller:new AbortController()};
+  turns.begin(first);
+  turns.publish("p");
+  a();
+  turns.publish("p");
+  assert.deepEqual(seen,["a","b","b"]);
+  assert.ok(turns.current(first));
+  b();
+  assert.ok(turns.finish(first));
+  const next={session:first.session,controller:new AbortController()};
+  turns.begin(next);
+  assert.equal(turns.finish(first),false);
+  assert.ok(turns.current(next));
+  turns.shutdown();
+  assert.ok(next.controller.signal.aborted);
+  assert.equal(turns.size,0);
+});

@@ -28,22 +28,6 @@ S.withTranslationParent=withParent;
 const path=(...parts)=>PathUtils.join(...parts);
 const mkdir=dir=>IOUtils.makeDirectory(dir,{permissions:0o700,ignoreExisting:true,createAncestors:true});
 const save=(file,value)=>IOUtils.writeUTF8(file,JSON.stringify(value),{tmpPath:file+".tmp"});
-async function digest(win,data){
-  const bytes=new win.TextEncoder().encode(JSON.stringify(data));
-  const hash=await win.crypto.subtle.digest("SHA-256",bytes);
-  return Array.from(new Uint8Array(hash),v=>v.toString(16).padStart(2,"0")).join("");
-}
-function cache(job,dir,source){
-  return {
-    key:(rows,version)=>digest(job.win,[version,source,job.config.fullURL,job.config.fullModel,rows,...(job.opts.instruction?[job.opts.instruction]:[])]),
-    async read(key){
-      if(job.opts.fresh)return null;
-      try{return JSON.parse(await IOUtils.readUTF8(path(dir,key+".json")));}catch{return null;}
-    },
-    async drop(key){await IOUtils.remove(path(dir,key+".json"),{ignoreAbsent:true});},
-    async write(key,result){await save(path(dir,key+".json"),result);}
-  };
-}
 async function engine(job,dir,mode,request){
   const {Subprocess}=ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
   const reflow=mode==="pdf" || mode==="extract";
@@ -207,7 +191,7 @@ async function repairGate(job){
     };
     job.signal.addEventListener("abort",resume,{once:true});
     job.resume=resume;
-    S.batches?.paused(job);
+    S.paperQueue?.paused(job);
     if(job.signal.aborted)resume();
     job.update("修复已暂停，可补充指令");
   });
@@ -221,7 +205,7 @@ async function compileDraft(work){
   const {job,dir,api,baseReport,zh,layout}=work;
   if(job.opts.newRevision && !job.opts.localOnly && baseReport?.pdfReady){
     const id=job.opts.baseEdition;
-    const file=S.editions.file(dir,id).replace(/\.json$/,".pdf");
+    const file=S.editions.pdf(dir,id);
     if(await IOUtils.exists(file)){
       await IOUtils.copy(file,path(dir,"chinese.pdf"),{noOverwrite:false});
       api.check(job);
@@ -484,12 +468,12 @@ async function translateDraft(work){
     }
     ensureFull(job);
     const hash=job.inputHash || await IOUtils.computeHexDigest(await work.file.getFilePathAsync(),"sha256");
-    zh=Object.fromEntries(await S.translateRows(job,segments,null,cache(job,cacheDir,hash),ask));
+    zh=Object.fromEntries(await S.translateRows(job,segments,null,S.editions.cache(job,cacheDir,hash),ask));
     segments=segments.map(({id,text,pageIndex,rects,type,precise})=>({id,text,pageIndex,rects,type,precise}));
   }else if(job.opts.saved){
     job.update("复用已有译文，不重新调用翻译服务");
     if(job.opts.baseEdition){
-      const base=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,job.opts.baseEdition)));
+      const base=await S.editions.read(dir,job.opts.baseEdition);
       ({zh,layout,segments}=base);
       baseReport=base.report;
       job.unaligned=base.unaligned;
@@ -502,7 +486,7 @@ async function translateDraft(work){
   }else{
     ensureFull(job);
     ({segments}=await engine(job,dir,"prepare"));
-    blockCache=cache(job,cacheDir,job.opts.main?[job.inputHash,job.opts.main]:job.inputHash);
+    blockCache=S.editions.cache(job,cacheDir,job.inputHash,job.opts.main);
     zh=Object.fromEntries(await S.translateBlocks(job,segments,blockCache,ask));
   }
   check(job);
@@ -510,31 +494,6 @@ async function translateDraft(work){
   await S.editions.checkpoint(job,dir,work);
   return {summary:job.opts.saved?"已复用译稿":segments.length+" 处译文"};
 }
-S.translationDirectory=(parent,id,item)=>path(Zotero.Profile.dir,"scholar-translations",parent.libraryID+"-"+parent.key,
-  id?S.parseArxiv(id).replace("/","_"):item.key);
-// Preflight must not resolve remote versions or fetch anything. Use the
-// same cache identity as the engine and do not assume an unversioned match.
-S.translationEstimate=async(ctx,parent,arxiv)=>{
-  const id=S.parseArxiv(arxiv);
-  const unknown=basis=>({requests:null,cached:null,basis});
-  if(!id || !/v[0-9]+$/.test(id))return unknown("待确认 arXiv 版本，未请求网络");
-  const match=await S.revisions.preferred(parent,{arxiv:id,mode:"tex",cache:ctx.deliveryDigests});
-  if(match?.kind==="verified")return {requests:0,cached:null,basis:"复用同版本中文附件"};
-  if(match)return unknown(match.reason);
-  const previous=Array.from(S.revisions.tasks(parent,id),entry=>entry.info)
-    .filter(t=>t && t.mode==="tex" && t.library===parent.libraryID && t.parent===parent.key &&
-      t.arxiv===id && t.edition && t.inputHash && !t.forkOwner)
-    .sort((a,b)=>b.startedAt-a.startedAt)[0];
-  if(!previous)return unknown("没有同版译段清单，取得源码后才可计算");
-  const dir=S.translationDirectory(parent,id);
-  const file=path(dir,"source.tar");
-  if(!await IOUtils.exists(file) || await IOUtils.computeHexDigest(file,"sha256")!==previous.inputHash)
-    return unknown("未找到同一份源码");
-  const {segments}=await S.editions.load(previous);
-  const source=previous.main?[previous.inputHash,previous.main]:previous.inputHash;
-  const job={win:ctx.win,config:S.config(),opts:{}};
-  return {segments,cache:cache(job,path(dir,"cache"),source)};
-};
 S.translatePaper=async(job,api)=>{
   const {check,identify,ensure}=api;
   const {ctx,opts,pipeline}=job;
@@ -545,8 +504,7 @@ S.translatePaper=async(job,api)=>{
   const valid=()=>ensure(!parent.deleted && parent.isEditable() && parent.getField("title")===originalTitle &&
     Zotero.Libraries.get(parent.libraryID)?.filesEditable,"文献已改变或文库不可写。");
   valid();
-  return withParent(parent,job.signal,()=>job.update("正在等待同一论文的写入完成"),async()=>{
-    valid();
+  {
     check(job);
     const info=job.message.study,work={job,api},start=pipeline.start;
     const tex=opts.mode==="tex",local=!id && tex;
@@ -665,6 +623,7 @@ S.translatePaper=async(job,api)=>{
         }
         if(info.goal==="inspect")return {state:"skipped",summary:"仅检查"};
       }
+      valid();check(job);
       for(const verify of job.validators)await verify();
       const revision=info.revisions?.find(v=>v.edition===info.edition);
       if(revision && !revision.result){
@@ -692,9 +651,10 @@ S.translatePaper=async(job,api)=>{
     await S.translationStages.execute(job,{
       acquire,source:perform(sourceDraft),translate:perform(translateDraft),
       compile:perform(tex?compileDraft:pdfCompile),review:perform(reviewDraft),
-      repair:perform(()=>info.goal==="inspect"?{state:"skipped",summary:"仅检查"}:repairDraft(work)),publish
+      repair:perform(()=>info.goal==="inspect"?{state:"skipped",summary:"仅检查"}:repairDraft(work)),
+      publish:()=>withParent(parent,job.signal,()=>job.update("等待同一论文的附件写入"),publish)
     });
-  });
+  }
 };
 // Both automatic delivery and "publish now" retain the first inventory and
 // request identity. The inventory is evidence, never part of the input digest.

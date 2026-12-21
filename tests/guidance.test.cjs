@@ -168,7 +168,7 @@ test("failed continuation has an uncertain delivery state and never silently rep
   assert.equal(g.choices(session).length,0);
 });
 test("repair keeps the trace before and the final response after the same guidance in both views",async()=>{
-  const S={store:{touch(){}},refreshStudySessions(){}};
+  const S={core:require("./core.cjs"),store:{touch(){}},refreshStudySessions(){}};
   for(const name of ["agents","guidance"])
     new Function("Scholar",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S);
   const thread={messages:[]},mirror={messages:[]},other={messages:[]};
@@ -198,7 +198,7 @@ test("repair keeps the trace before and the final response after the same guidan
 
 function conversation(backend){
   const session={backend,id:"active",title:"测试",messages:[],status:"idle"};
-  const S={store:{touch(){},liveProject:()=>({active:session.id,sessions:[session]})},
+  const S={core:require("./core.cjs"),store:{touch(){},liveProject:()=>({active:session.id,sessions:[session]})},
     mount:()=>({render(){},destroy(){}}),config:()=>({managed:{id:"model",url:"local"},baseURL:"direct",model:"local"}),
     endpoint:s=>s,researchTurn:()=>({description:"tools",invoke:async()=>({total:1})})};
   for(const name of ["guidance","agent-turn","controller"])

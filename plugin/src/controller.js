@@ -1,16 +1,10 @@
 (function (S) {
   "use strict";
-  const running = new Map();
-  const views = new Set();
+  const conversations = new S.core.Conversations();
   const catalogProgress={
     count:"统计文献中",search:"检索文库中",online:"准备 arXiv 检索",
     tag:"核对所选文献",folder:"核对所选文献"
   };
-  function redraw() {
-    for (const view of views) {
-      try { view.render(); } catch (e) { Zotero.logError(e); }
-    }
-  }
   function receiptText(receipts) {
     if (!Array.isArray(receipts) || !receipts.length) return "子任务回执 · 暂无结果";
     const cut = (value, limit = 120) => {
@@ -38,29 +32,19 @@
   function history(title, session, library, quick) {
     const messages = [{ role:"system", content:library ? S.catalogPrompt : system + "\n文献题名：" + title }];
     if(S.memory || quick)return messages;
-    for (const m of session.messages.filter(m=>!m.study).slice(-24)) {
-      if (!m.text || m.failed || m.partial || m.local && !(m.guide && m.to==="reader" && ["follow","tool"].includes(m.guide.state))) continue;
-      const quote = m.role === "user" && m.source ?
-        "\n\n以下为文献选段（第 " + (m.source.pageIndex + 1) + " 页）\n" + m.source.text : "";
-      messages.push({ role:m.role, content:m.text + quote });
-    }
+    messages.push(...S.core.conversationHistory(session.messages));
     return messages;
   }
   function persist(change) {
     S.store.touch(change);
-    redraw();
+    conversations.publish();
   }
-  S.refreshStudySessions=redraw;
+  S.refreshStudySessions=()=>conversations.publish();
   S.abortAll = () => {
     S.agents?.stopAll();
     S.arxivCard?.stopAll();
     S.choiceCards?.stopAll();
-    for (const task of running.values()) {
-      task.session.status = "stopped";
-      task.controller.abort();
-    }
-    if (running.size) S.store.touch();
-    running.clear();
+    if(conversations.shutdown())S.store.touch();
   };
   async function send(ctx, session, text, quick, keepDraft=false, retryIndex=null, opts={}) {
     if (session.status === "running" || !text.trim() || session.archived) return;
@@ -179,8 +163,8 @@
     }else session.messages.push(answer);
     if (!quick && !keepDraft && !opts.delegation) session.draft = "";
     if(!retry && !opts.delegation)ctx.selection = null;
-    session.status = "running";
-    running.set(session.id,task);
+    conversations.begin(task);
+    const refresh=()=>conversations.publish(ctx.key);
     const turn=()=>({session,messages:[q,answer]});
     if (!quick && !keepDraft && !opts.delegation) S.store.touchDraft?.(ctx.key,session);
     persist(turn());
@@ -198,7 +182,7 @@
         session.messages.push({role:"assistant",agent:"reader",local:true,delegation:true,text:summary,childTasks,
           contextUsage:{keys}});
         persist({session,messages:[session.messages.at(-1)]});
-        if(!allowed || auto!==true || session.archived || session.status!=="idle" || running.has(session.id))return;
+        if(!allowed || auto!==true || session.archived || session.status!=="idle" || conversations.get(session.id))return;
         try {
           const project=S.store.liveProject(ctx.key);
           if(!project?.sessions?.includes(session))return;
@@ -224,18 +208,18 @@
     const timeout=command && setTimeout(()=>controller.abort(),180000);
     function onInstall(state){
       task.install=state.busy?state.message:"";
-      redraw();
+      refresh();
     }
-    const active = () => running.get(session.id) === task && !controller.signal.aborted;
+    const active = () => conversations.current(task);
     function onPhase(phase){
       if(!active() || task.phase===phase)return;
       task.phase=phase;
-      redraw();
+      refresh();
     }
     let directText="",following=false;
     try {
       if(missing)throw Error("此接入点需要重新填写 API Key。");
-      const events=S.events?.recorder({target:()=>answer,agent:translation?"translator":"reader",goal:text,refresh:redraw,change:turn});
+      const events=S.events?.recorder({target:()=>answer,agent:translation?"translator":"reader",goal:text,refresh,change:turn});
       let onContextInput,context;
       const research = !quick && !command && S.researchTurn?.(ctx,source,targets,collection,(name,args)=>{
         if(!active())return;
@@ -262,7 +246,7 @@
           }
           events?.report(args,event.summary);
           answer.trace[index]=start+"\n"+event.summary;
-          redraw();
+          refresh();
         };
       },data=>{
         if(!active())return;
@@ -325,7 +309,7 @@
           answer.steps=steps;
           answer.text=text;
           task.phase=phase;
-          redraw();
+          refresh();
         },
         onRemote(id,keys=onContextInput?.keys) { if (active()) {
           session.remoteId = id;
@@ -341,7 +325,7 @@
           }
           answer.text=directText;
           task.phase="生成回答中";
-          if (!task.animation) task.animation = setTimeout(() => { task.animation = null; redraw(); }, 65);
+          if (!task.animation) task.animation = setTimeout(() => { task.animation = null; refresh(); }, 65);
         }
       };
       let result="";
@@ -409,8 +393,7 @@
       answer.durationMs=Math.max(0,Date.now()-task.startedAt);
       clearTimeout(timeout);
       clearTimeout(task.animation);
-      if (running.get(session.id) === task) {
-        running.delete(session.id);
+      if (conversations.finish(task)) {
         persist(turn());
       }
       group?.finish(succeeded);
@@ -436,9 +419,9 @@
       const project = store.liveProject(key);
       const session = project.sessions.find(s => s.id === project.active && !s.archived) ||
         project.taskView || project.composer || compose(ctx.libraryID?"opencode":"chat");
-      const task=running.get(session?.id) || S.agents?.progress(session) || S.repairProgress?.(session);
+      const task=conversations.get(session?.id) || S.agents?.progress(session) || S.repairProgress?.(session);
       return {progress:task?.install || task?.phase, startedAt:task?.startedAt,
-        title:ctx.title, library:!!ctx.libraryID, project, session, selection:ctx.selection, busyCount:running.size};
+        title:ctx.title, library:!!ctx.libraryID, project, session, hasTasks:store.hasTasks?.(key), selection:ctx.selection, busyCount:conversations.size};
     }
     async function act(action, value) {
       const session = state().session;
@@ -459,7 +442,7 @@
         case "earlier": {
           if(value!==session || !session.historyOffset)return;
           const result=await store.earlier(session,{prepend:true,current:()=>state().session===session});
-          if(result.length)redraw();
+          if(result.length)conversations.publish(ctx.key);
           return;
         }
         case "export":
@@ -605,7 +588,7 @@
           break;
         }
         case "clearSelection": ctx.selection = null; break;
-        case "stop": S.agents?.stop(session); running.get(session?.id)?.controller.abort(); S.delegation?.cancel(session); S.stopRepair?.(session); return;
+        case "stop": S.agents?.stop(session); conversations.stop(session?.id); S.delegation?.cancel(session); S.stopRepair?.(session); return;
         case "send": {
           if(session.archived || session.status==="running")return;
           if(ctx.libraryID && S.choiceCards && value.trim().startsWith("/")){
@@ -642,7 +625,9 @@
       const render=view.render;
       view.render=()=>{render();lab.refresh();};
     }
-    views.add(view);
-    return { ...api, render:() => view.render(), destroy() { S.delegation?.detach(ctx); ctx.study?.destroy(); views.delete(view); lab?.destroy(); view.destroy(); } };
+    const off=conversations.watch(key,()=>{
+      try{view.render();}catch(error){Zotero.logError(error);}
+    });
+    return { ...api, render:() => view.render(), destroy() { S.delegation?.detach(ctx); ctx.study?.destroy(); off(); lab?.destroy(); view.destroy(); } };
   };
 })(Scholar);

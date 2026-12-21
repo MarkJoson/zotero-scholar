@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const vm = require('node:vm')
 function load(...modules) {
-  const S = {core:require("./core.cjs")}
+  const S = {core:require("./core.cjs"),toolLabels:{}}
   let file
   const ctx = vm.createContext({ Scholar:S, URL, TextDecoder, console, setTimeout, clearTimeout,Services:{prefs:{getStringPref:()=>"{}"}},
     IOUtils:{
@@ -730,7 +730,7 @@ test("OpenCode 失败读取本轮工具协议错误，保留具体原因",async(
 })
 
 test("translation conversation uses the latest report, text-only recovery and explicit repair instructions",async()=>{
-  const s=load("store","settings","agents","translation-agent","controller","tasks","study-ui")
+  const s=load("store","settings","agents","project","translation-agent","controller","tasks","study-ui")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.alert=(_,m)=>{throw Error(m)}

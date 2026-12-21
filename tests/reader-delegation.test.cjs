@@ -29,7 +29,7 @@ function createHarness(followUp) {
 
   const job = {id:"abc", done:donePromise};
   let toolCallback;
-  const S = {
+  const S = {core:require("./core.cjs"),
     store:{liveProject:()=>project, touch:noop},
     studyJob:m=>m.study?.id==="abc"?job:null,
     config:()=>({baseURL:"https://api.example.test/v1",model:"test-model"}),

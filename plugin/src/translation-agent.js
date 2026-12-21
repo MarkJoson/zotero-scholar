@@ -1,6 +1,6 @@
 (function(S){
 "use strict";
-const A=S.agents, join=(...parts)=>PathUtils.join(...parts);
+const A=S.agents;
 // Only count proven omissions. A PDF page with English figure labels is not evidence.
 S.untranslatedIds=report=>(report?.issues || []).filter(i=>i.kind==="missing_source" || i.kind==="inline_fallback" ||
   i.kind==="untranslated_segment" && i.severity==="error").map(i=>i.id);
@@ -24,63 +24,6 @@ const receipt=session=>{
   const m=latest(session);
   return m?.study || m?.editionRef;
 };
-function parentOf(info){
-  const parent=Zotero.Items.getByLibraryAndKey(info.library,info.parent);
-  if(!parent || parent.deleted)throw Error("原文献已移除。");
-  return parent;
-}
-function editionFile(dir,id){
-  if(!/^[a-zA-Z0-9]{18}$/.test(id))throw Error("译稿版本编号无效");
-  return join(dir,"edition-"+id+".json");
-}
-// Only store a reference in the transcript. A later repair must not silently
-// change which translation an earlier conversation is talking about.
-async function saveEdition(job,dir,segments,zh,layout={},{id=job.id,report}={}){
-  if(!job.message)return;
-  const info=job.message.study;
-  const file=editionFile(dir,id);
-  const projectId=job.opts.projectId || job.id;
-  const fallbacks=(report ?? job.report)?.issues?.filter(i=>i.kind==="inline_fallback").map(i=>i.id) || [];
-  await IOUtils.writeUTF8(file,JSON.stringify({main:job.opts.main,projectId,segments,zh,layout,report,fallbacks,unaligned:job.unaligned}),{tmpPath:file+".tmp"});
-  info.projectId=projectId;
-  info.edition=id;
-  info.arxiv=job.opts.arxiv;
-  link(job);
-  S.store.touch();
-}
-function link(job){
-  if(job.repair){
-    const info=job.message.study;
-    const anchor=job.repair.messages.findLast(m=>!m.editionRef && !job.thread?.messages.includes(m)) || job.repair.messages[0];
-    if(anchor && !anchor.editionRef)anchor.editionRef={...reference(info),title:info.title,kind:"full"};
-  }
-}
-function reference(info){
-  const {id,projectId,library,parent,arxiv,item,mode,edition,main}=info;
-  return {id,projectId,library,parent,arxiv,item,mode,edition,main};
-}
-async function loadEdition(info,win,signal){
-  if(!info)throw Error("请先在当前对话发 /翻译。");
-  if(info.stages && !info.edition)throw Error("当前阶段还没有可用译稿，请先完成翻译。");
-  if(!info.edition && info.status==="进行中")throw Error("译稿尚未生成。");
-  const parent=parentOf(info);
-  if(!info.arxiv && !/^[A-Z0-9]{8}$/.test(info.item) && !/^local-[a-f0-9]{64}$/.test(info.item))throw Error("找不到译稿对应的附件。");
-  const dir=S.translationDirectory(parent,info.arxiv,{key:info.item});
-  const read=async path=>JSON.parse(await IOUtils.readUTF8(path));
-  if(info.edition){
-    const file=editionFile(dir,info.edition);
-    if(!await IOUtils.exists(file))throw Error("这版译稿的缓存已清理。");
-    return read(file);
-  }
-  // 0.9.x only saved the last output for a paper/version.
-  if(info.mode!=="tex"){
-    const {paragraphs}=await read(join(dir,"pages.json"));
-    return {segments:paragraphs,zh:Object.fromEntries(paragraphs.map(p=>[p.id,p.translation])),legacy:true};
-  }
-  if(!await IOUtils.exists(join(dir,"zh.json")))throw Error("译稿还未生成或缓存已清理。");
-  const {segments}=await S.studyEngine({win,signal,opts:{main:info.main}},dir,"saved");
-  return {segments,zh:await read(join(dir,"zh.json")),legacy:true};
-}
 function readPairs({segments,zh,legacy,report,fallbacks=[],unaligned=[]},{offset=0,limit=8,query="",id}={}){
   if(!Number.isSafeInteger(offset)||offset<0||!Number.isInteger(limit)||limit<1||limit>20||
     typeof query!=="string")throw Error("请使用有效的译段范围。");
@@ -218,7 +161,7 @@ function recompile(ctx,info,hint,localOnly=false,balance=false,source){
   const base=source || S.revisions?.adopted(info) || info;
   const memoryKeys=[...(ctx.memoryKeys || [])];
   const handoff=revisionOf && A.history(session,revisionOf,S.memory?.activeKeys(ctx),memoryKeys);
-  return S.startStudy({...ctx,session,handoff,memoryKeys,parent:parentOf(info),item:info.arxiv?ctx.item:{key:info.item},title:info.title},"full",
+  return S.startStudy({...ctx,session,handoff,memoryKeys,parent:S.editions.parent(info),item:info.arxiv?ctx.item:{key:info.item},title:info.title},"full",
     {arxiv:info.arxiv,mode:"tex",main:base.main,repair:true,saved:true,hint,localOnly,balance,goal:localOnly?"recompile":"revise",fromProject:base.projectId||info.id,
       baseEdition:base.edition,revisionOf,newRevision:!!revisionOf,instruction:info.instruction,translationHint:info.translationHint});
 }
@@ -227,7 +170,7 @@ S.repairOmissions=(ctx,info)=>recompile(ctx,info,
   "仅修复暂用原文和原样返回的段落。优先修正已有译文的公式、引用和格式，复编并报告剩余漏译。");
 async function readCommand({ctx,session,signal},arg){
   const info=selectedEdition(session,{},ctx);
-  const edition=await loadEdition(info,ctx.win,signal);
+  const edition=await S.editions.load(info,ctx.win,signal);
   const index=/^#?([1-9]\d*)$/.exec(arg);
   const data=await A.delegate("translation_read",{edition},index?{offset:Number(index[1])-1,limit:1}:{query:arg,limit:5});
   const notice=edition.legacy?"旧记录使用同版最新缓存。\n":"";
@@ -239,7 +182,7 @@ async function draftCommand({ctx,session,signal},arg){
   const match=/^#?([1-9]\d*)(?:\s+([\s\S]*))?$/.exec(arg);
   if(!match)return "用 /补译 12 保留术语 查看候选译文。";
   const info=receipt(session);
-  const edition=await loadEdition(info,ctx.win,signal);
+  const edition=await S.editions.load(info,ctx.win,signal);
   const row=edition.segments[Number(match[1])-1];
   if(!row)return "译段序号超出范围。";
   const job={win:ctx.win,signal,config:S.config(),id:info.id,thread:session};
@@ -284,7 +227,7 @@ A.register({id:"translator",label:"全文翻译",task,once:{translation_start:tr
     if(scope.edition)return draft(scope,args);
     const {ctx,session,signal}=scope;
     const info=selectedEdition(session,args,ctx);
-    const edition=await loadEdition(info,ctx.win,signal);
+    const edition=await S.editions.load(info,ctx.win,signal);
     return draft({job:{win:ctx.win,signal,config:S.config(),id:info.id,thread:session,onContextInput:scope.onContextInput},edition,signal,session,from:"reader"},args);
   }
 }});
@@ -319,36 +262,11 @@ A.register({id:"repair",once:{repair_start:true},label:"修复 Agent · OpenCode
   },
   review:({job,session},input)=>S.repairWithTools(job,session,input)
 }});
-const editionPDF=(dir,id)=>editionFile(dir,id).replace(/\.json$/,".pdf");
-async function checkpoint(job,dir,{segments,zh,layout,report},publishable=true){
-  const id=Zotero.Utilities.randomString(18);
-  const ready=!!report?.pdfReady;
-  if(ready)await IOUtils.copy(join(dir,"chinese.pdf"),editionPDF(dir,id),{noOverwrite:true});
-  await saveEdition(job,dir,segments,zh,layout,{id,report});
-  job.pipeline.save(id,ready);
-  if(ready && publishable)S.revisions?.record(job,report);
-  job.refresh();
-}
-async function restore(job,dir){
-  const info=job.message.study,id=info.edition;
-  if(!id || !await IOUtils.exists(editionFile(dir,id)))
-    throw Error("此阶段的译稿缓存已清理，请从翻译阶段重试。");
-  const data=JSON.parse(await IOUtils.readUTF8(editionFile(dir,id)));
-  const checkpoint=job.pipeline.restore(id,data.projectId,job.opts);
-  if(checkpoint.projectId)info.projectId=job.opts.projectId=checkpoint.projectId;
-  if(checkpoint.pdf){
-    const file=editionPDF(dir,id);
-    if(!await IOUtils.exists(file))throw Error("此阶段的 PDF 缓存已清理，请从编译阶段重试。");
-    data.pdf=file;
-  }
-  return data;
-}
-S.editions={checkpoint,restore,save:saveEdition,load:loadEdition,file:editionFile,receipt,link};
 S.readTranslation=async(session,ctx,args,signal)=>{
   try{
     const info=selectedEdition(session,args,ctx);
     if(!info)return {error:"当前会话没有译稿。"};
-    const edition=await loadEdition(info,ctx.win,signal);
+    const edition=await S.editions.load(info,ctx.win,signal);
     return await A.delegate("translation_read",{edition},args);
   }catch(e){return {error:e.message};}
 };

@@ -9,7 +9,7 @@ function load() {
   const dirs = [];
   const events = [];
   const Scholar = {
-    toolLabels: {},
+    core:require("./core.cjs"),toolLabels: {},
     agents: { register() {}, registerTools() {} },
     store: { liveProject() { return { sessions: [] }; } },
     translationDirectory() { return "/translation"; },
