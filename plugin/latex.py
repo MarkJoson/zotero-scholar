@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 import tarfile
+import zipfile
+import stat
 import tempfile
 import unicodedata
 
@@ -29,7 +31,7 @@ MAX_TEX = 6 * MiB
 
 
 def unpack(path, root):
-    """Accept tar, tar.gz or a single raw/gzipped TeX file, never archive links."""
+    """Accept zip, tar, tar.gz or a single raw/gzipped TeX file, never archive links."""
     if path.stat().st_size > MAX_ARCHIVE:
         raise ValueError("源码包超过 64 MiB。")
     data = path.read_bytes()
@@ -38,6 +40,31 @@ def unpack(path, root):
             data = f.read(MAX_TOTAL + 1)
     if len(data) > MAX_TOTAL:
         raise ValueError("解压后源码过大。")
+    if data.startswith(b"PK\x03\x04"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                total = 0
+                for i, member in enumerate(archive.infolist()):
+                    name = member.orig_filename
+                    p = Path(name)
+                    kind = stat.S_IFMT(member.external_attr >> 16)
+                    if (i >= 3000 or len(name) > 480 or not p.parts or len(p.parts) > 14
+                            or p.is_absolute() or ".." in p.parts or re.search(r"[\x00-\x1f\\]", name)
+                            or kind not in (0, stat.S_IFREG, stat.S_IFDIR) or member.flag_bits & 1
+                            or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                        raise ValueError("源码包的路径、文件类型或数量不受支持。")
+                    if member.is_dir():
+                        continue
+                    total += member.file_size
+                    if member.file_size > MAX_ARCHIVE or total > MAX_TOTAL:
+                        raise ValueError("源码包展开超限。")
+                    target = root / p
+                    target.parent.mkdir(exist_ok=True, parents=True)
+                    with target.open("xb") as out:
+                        out.write(archive.read(member))
+        except zipfile.BadZipFile as exc:
+            raise ValueError("ZIP 工程已损坏。") from exc
+        return
     try:
         archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:")
     except tarfile.ReadError:

@@ -8,7 +8,8 @@ const sourceFile=/^(?:original\.pdf|source\.tar)(?:\.part|\.tmp)?$/;
 const cacheFiles=/^(?:baseline(?:-[a-f0-9]{16})?\.(?:json|pdf)|(?:candidate|chinese|original)\.pdf|source\.tar|(?:layout|pages|quality|zh)\.json|edition-[A-Za-z0-9]{18}\.(?:json|pdf))(?:\.part|\.tmp)?$/;
 function directory(info){
   if(info.kind!=="full" || !Number.isSafeInteger(info.library) || !key(info.parent))return;
-  if(info.arxiv ? !/v\d+$/.test(info.arxiv) : !key(info.item))return;
+  const local=info.mode==="tex" && !info.arxiv && typeof info.item==="string" && /^local-[a-f0-9]{64}$/.test(info.item);
+  if(info.arxiv ? !/v\d+$/.test(info.arxiv) : !key(info.item) && !local)return;
   try{
     return S.translationDirectory({libraryID:info.library,key:info.parent},info.arxiv,{key:info.item});
   }catch{return;}

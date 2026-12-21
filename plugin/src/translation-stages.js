@@ -19,6 +19,8 @@ function create(job,prior){
   let current=rows[index];
   const row=k=>rows.find(s=>s.key===k);
   if(prior){
+    if(index>=keys.indexOf("compile"))info.pdfPages=prior.pdfPages;
+    if(start==="publish")info.pageMap=prior.pageMap;
     if(prior.repairBinding)info.repairBinding=prior.repairBinding;
     S.revisions?.carry(prior,info);
     if(opts.newRevision)info.projectId=undefined;

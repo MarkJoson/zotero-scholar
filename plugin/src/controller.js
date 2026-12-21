@@ -446,7 +446,7 @@
             const selected=S.targets(ctx);
             const parent=selected.length===1 && Zotero.Items.getByLibraryAndKey(ctx.libraryID,selected[0].key);
             const arxiv=parent && S.arxivID(parent);
-            if(arxiv)return ctx.study.configure("full",{parent,arxiv});
+            if(parent)return ctx.study.configure("full",{parent,arxiv});
             return S.arxivCard.open(ctx,session,null,"translate");
           }
           if(["诊断","进度","重连"].includes(value)){

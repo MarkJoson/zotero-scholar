@@ -186,7 +186,7 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false){
     if(!blocked){
       Object.assign(info,{result:pdf.key,edition:r.edition,projectId:r.projectId,main:r.main,
         publication:r.publication,baseEdition:r.edition,summary:r.summary,untranslated:r.untranslated,
-        status:r.untranslated?r.untranslated+" 段未译":"已完成",caption:"已采用 V"+r.number,
+        status:r.untranslated?r.untranslated+(info.pdfPages?" 页未译":" 段未译"):"已完成",caption:"已采用 V"+r.number,
         failed:false,error:undefined,repairError:undefined});
       const stage=info.stages?.find(s=>s.key==="publish");
       if(stage)Object.assign(stage,{state:"done",summary:info.caption});
@@ -196,7 +196,7 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false){
     return {version:r.number,result:pdf.key,blocked:!!blocked};
   }finally{
     writers.delete(message);
-    if(info.status==="已完成" || info.status?.includes("段未译"))S.forgetStudy(message);
+    if(info.status==="已完成" || info.status?.includes("未译"))S.forgetStudy(message);
     S.plans?.sync(session,message);
     refresh();
     await S.store.flush();

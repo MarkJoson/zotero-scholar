@@ -1,7 +1,7 @@
 "use strict";
 const assert=require("node:assert/strict"), test=require("node:test");
 const fs=require("node:fs"), path=require("node:path");
-function fixture(){
+function fixture(core){
   const files=new Map(),attachments=[],opens=[],calls=[];
   let next=0;
   const state={disconnect:true,edit:false,model:"one"};
@@ -15,7 +15,10 @@ function fixture(){
   const Zotero={Profile:{dir:"/fixture"},Utilities:{randomString:n=>String(++next).padStart(n,"0")},
     launchFile:p=>opens.push(files.get(p)),Reader:{open:id=>opens.push(id)},Libraries:{get:()=>({filesEditable:true})},
     Items:{get:ids=>attachments.filter(a=>ids.includes(a.id)),
-      getByLibraryAndKey:(library,key)=>key===parent.key?parent:attachments.find(a=>a.key===key)},
+      getByLibraryAndKey:(library,key)=>{
+        assert.ok(!key.startsWith("local-"),"A local TeX digest is never a Zotero item key");
+        return key===parent.key?parent:attachments.find(a=>a.key===key);
+      }},
     Attachments:{importFromFile({file,title,parentItemID}){
       const id=attachments.length+10,location="/import/"+id;
       files.set(location,files.get(file));
@@ -35,7 +38,7 @@ function fixture(){
   }}})};
   const ctx={parent,key:"1:ABCD1234",title:"Research",win:{AbortController}};
   const opts={arxiv:"2310.09971v4",mode:"tex",repair:true};
-  const S={refreshStudySessions(){},parseArxiv:x=>x,endpoint:x=>x,
+  const S={core,refreshStudySessions(){},parseArxiv:x=>x,endpoint:x=>x,
     config:()=>({managed:{id:"provider",url:"local",model:state.model},fullURL:"local",fullModel:"test"}),
     arxiv:{resolve:(_,id)=>id,file(){
       const p=path.join(S.translationDirectory(parent,opts.arxiv),"source.tar");
@@ -281,4 +284,70 @@ test("I04/I05 adoption, reader lookup and explicit repairs survive skips and res
   await restored.done;
   assert.equal(restored.result,attachments[0]);
   assert.equal(attachments.length,2);
+});
+test("local TeX snapshots never resolve arXiv and resume only against their original digest",async()=>{
+  const {S,ctx,calls,files}=fixture();
+  const hash="b".repeat(64);
+  const item={key:"local-"+hash};
+  const source=path.join(S.translationDirectory(ctx.parent,null,item),"source.tar");
+  files.set(source,hash);
+  const job=S.startStudy({...ctx,item},"full",{mode:"tex",repair:false});
+  await job.done;
+  assert.equal(job.error,undefined);
+  assert.equal(job.message.study.item,item.key);
+  assert.equal(calls.includes("download"),false);
+  assert.equal((await S.editions.load(job.message.study)).zh.a,"初稿");
+  S.forgetStudy(job.message);
+  files.set(source,"changed");
+  const retry=S.retryStudy(ctx,job.thread,job.message,"compile");
+  await retry.done;
+  assert.match(retry.error,/本地工程副本/);
+  assert.equal(calls.filter(c=>c==="compile").length,1);
+});
+test("TaskBook rebinds the local TeX project and preserves OCR intent across a store reload",async()=>{
+  const core=require("./core.cjs");
+  const {S,ctx,calls,files,attachments}=fixture(core);
+  assert.ok(S.store.book instanceof core.TaskBook);
+  const profile="/fixture/transactions.json";
+  await S.store.init(profile);
+  ctx.session=S.store.createLive(ctx.key,"opencode","default");
+  const hash="c".repeat(64),item={key:"local-"+hash};
+  files.set(path.join(S.translationDirectory(ctx.parent,null,item),"source.tar"),hash);
+  const tex=S.startStudy({...ctx,item},"full",{mode:"tex",repair:false});
+  await tex.done;
+  assert.equal(tex.error,undefined);
+  const source={id:42,parentID:ctx.parent.id,libraryID:1,key:"PUB00001",attachmentModificationTime:123,
+    getFilePathAsync:async()=>"/fixture/publisher.pdf",isPDFAttachment:()=>true,getField:()=>"Publisher"};
+  files.set("/fixture/publisher.pdf","original");
+  attachments.push(source);
+  const checked=[];
+  S.pdfSource={extract(job){checked.push(job.opts.ocr);throw Error("OCR unavailable");}};
+  const pdf=S.startStudy({...ctx,item:source},"full",{mode:"current",ocr:true});
+  await pdf.done;
+  assert.equal(pdf.error,"OCR unavailable");
+  await S.store.flush();
+  await S.store.init(profile);
+  const reload=job=>{
+    const session=S.store.allSessions().find(s=>s.id===job.thread.id);
+    const message=session.messages.find(m=>m.study?.id===job.id);
+    assert.notEqual(message,job.message);
+    assert.equal(S.studyJob(message),null);
+    return [session,message];
+  };
+  const [ts,tm]=reload(tex);
+  const fresh=S.retryStudy({...ctx,item:source},ts,tm,"compile");
+  await fresh.done;
+  assert.equal(fresh.error,undefined);
+  assert.equal(fresh.ctx.item.key,item.key);
+  assert.equal(fresh.message.study.item,item.key);
+  assert.equal(fresh.message.study.inputHash,hash);
+  assert.equal(S.store.book.get(tm),fresh);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+  assert.ok(!calls.includes("download"));
+  const [ps,pm]=reload(pdf);
+  const retry=S.retryStudy(ctx,ps,pm,"source");
+  await retry.done;
+  assert.deepEqual(checked,[true,true]);
+  assert.equal(retry.message.study.ocr,true);
+  assert.equal(retry.ctx.item,source);
 });

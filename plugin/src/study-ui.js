@@ -331,26 +331,41 @@ S.studyDock=ctx=>{
       body.append(el("strong","",parent.getField("title")));
       const box=el("div","zs-work-card");
       body.append(box);
-      let picker,model,help,repair;
+      let picker,model,help,repair,ocr;
+      const attachments=new Map();
       if(kind==="margin"){
         picker=select(box,"生成范围",[...(selection?[["selected","选中文字所在的段落"]]:[]),
           ["page","当前页"+(page?" · 第 "+page+" 页":"")],["all","全文 · 逐段生成"]]);
         model=cfg.managed?.model || cfg.model;
         help=(cfg.managed?"OpenCode 查阅所选范围，自主选择段落与重点。":"向对话模型发送所选范围的段落，生成简短中文旁注。")+"确认后优先写在页边，空间不足时保留为便签。";
       }else{
+        for(const pdf of Zotero.Items.get(parent.getAttachments())){
+          if(!pdf.deleted && pdf.id!==ctx.item?.id && pdf.isPDFAttachment?.() && !pdf.getField("title").startsWith("中文译文 · "))
+            attachments.set("attachment:"+pdf.key,pdf);
+        }
         picker=select(box,"翻译方式",[...(arxiv?[["tex","arXiv "+arxiv+" · 保留原稿版式"]]:[]),
-          ...(initial?[]:[["current","当前 PDF · 仅文字重排"]]),...(arxiv?[["pdf","arXiv "+arxiv+" · 仅文字重排"]]:[])]);
-        if(arxiv && cfg.managed){
+          ...(initial?[]:[["current","当前 PDF · "+ctx.item?.key+" · 文字重排"]]),...(arxiv?[["pdf","arXiv "+arxiv+" · 文字重排"]]:[]),
+          ...Array.from(attachments,([key,pdf])=>[key,(pdf.getField("title") || pdf.attachmentFilename)+" · "+pdf.key+" · 文字重排"]),
+          ["local","本地 TeX 工程 · 保留原稿版式"]]);
+        if(!initial && ctx.item && !/^https?:\/\/(?:www\.)?arxiv\.org\/pdf\//i.test(ctx.item.getField("url")) &&
+           !ctx.item.getField("title").startsWith("中文译文 · "))picker.value="current";
+        const ocrLabel=el("label","zs-work-check","本机 OCR · 对文字过少的页面尝试英文识别（需 Tesseract）");
+        ocr=el("input");ocr.type="checkbox";ocrLabel.prepend(ocr);box.append(ocrLabel);
+        if(cfg.managed){
           const label=el("label","zs-work-check","自动修复编译失败、正文漏译、引用和明显的排版问题");
           repair=el("input");repair.type="checkbox";repair.checked=true;
           label.prepend(repair);box.append(label);
-          picker.onchange=()=>{label.hidden=picker.value!=="tex";};picker.onchange();
+          picker.onchange=()=>{label.hidden=!["tex","local"].includes(picker.value);};picker.onchange();
         }
         model=cfg.fullModel;
         const info=el("small");
-        const explain=()=>{info.textContent=picker.value==="tex"?
+        const explain=()=>{
+          ocrLabel.hidden=["tex","local"].includes(picker.value);
+          info.textContent=picker.value==="local"?
+          "点击翻译后选择 .tar.gz、.tar、.zip 工程或独立 .tex 文件。只处理所选副本，译段会发送给翻译模型。":
+          picker.value==="tex"?
           "只下载 LaTeX 源码。翻译正文和图表标题，保留表格内容、图内文字、公式、定义和定理原文。用本地编译稿核对排版。":
-          "仅重排可提取文字，会丢失图表和原版面。需要保留版式时，请从文库导入带版本的 arXiv 论文并使用源码翻译。";};
+          "文字重排会改变版式。识别到图表标题的页面附原页缩略图。请核对双栏、公式和逐页报告。";};
         picker.addEventListener("change",explain);explain();box.append(info);
         help="确认后将在新会话中翻译。";
       }
@@ -360,15 +375,24 @@ S.studyDock=ctx=>{
       body.append(el("small","",help));
       const setupButton=button("模型设置","settings",()=>S.settings(win,"models"));
       body.append(setupButton);
-      action(kind==="full"?"翻译并入库":"生成预览",icons[kind],()=>{
+      action(kind==="full"?"翻译并入库":"生成预览",icons[kind],async()=>{
         const value=picker.value;
+        const session=currentSession;
+        const selected=attachments.get(value);
+        if(selected && (selected.deleted || selected.parentID!==parent.id))throw Error("所选 PDF 已变化，请重新选择。");
+        const local=value==="local" && await S.pdfSource.localTex(win,parent);
+        if(value==="local" && (!local || session!==currentSession || !picker.isConnected))return;
         const opts={instruction:instruction.value.trim(),repair:value==="tex" && !!repair?.checked,
           choice:picker.selectedOptions[0].textContent+(value==="tex" && repair?(repair.checked?" · 自动修复":" · 不自动修复"):""),
           scope:value,pageIndex:value==="selected"?selection.pageIndex:page-1,selection,
           mode:value,arxiv:kind==="full" && value!=="current"?arxiv:null};
         const forContext=initial?{...ctx,parent,title:parent.getField("title")}:ctx;
+        if(selected)Object.assign(opts,{mode:"current",arxiv:null});
+        if(local){
+          Object.assign(opts,{mode:"tex",arxiv:null,repair:!!repair?.checked,choice:"本地 TeX · "+local.name});
+        }else if(ocr && value!=="tex")opts.ocr=ocr.checked;
         clearPlan();
-        S.startStudy({...forContext,session:currentSession},kind,opts);
+        S.startStudy({...forContext,item:local?.item || selected || forContext.item,session},kind,opts);
       },true);
     }
     function review(job){
@@ -434,6 +458,15 @@ S.studyDock=ctx=>{
       }
     }
     if(!setupPlan)sheet.classList.add("zs-translation");
+    if(info?.pdfPages?.length){
+      const report=el("details","zs-diagnostic-list");
+      const missing=info.pdfPages.filter(p=>p.missing).length;
+      report.append(el("summary","","原文逐页报告 · "+info.pdfPages.length+" 页 · "+missing+" 页缺失"));
+      for(const p of info.pdfPages)report.append(el("small","",[
+        "第 "+p.page+" 页",p.order,p.missing?"缺少正文":p.count+" 段",
+        p.visual?"含图表题注":null,p.sparse?"文字较少":null,p.ocr].filter(Boolean).join(" · ")));
+      body.append(report);
+    }
     head.append(sym(icons[mode]),el("strong","",labels[mode]));
     if(setupPlan){
       head.append(button("取消","close",clearPlan));

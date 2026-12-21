@@ -61,7 +61,7 @@ async function loadEdition(info,win,signal){
   if(info.stages && !info.edition)throw Error("当前阶段还没有可用译稿，请先完成翻译。");
   if(!info.edition && info.status==="进行中")throw Error("译稿尚未生成。");
   const parent=parentOf(info);
-  if(!info.arxiv && !/^[A-Z0-9]{8}$/.test(info.item))throw Error("找不到译稿对应的附件。");
+  if(!info.arxiv && !/^[A-Z0-9]{8}$/.test(info.item) && !/^local-[a-f0-9]{64}$/.test(info.item))throw Error("找不到译稿对应的附件。");
   const dir=S.translationDirectory(parent,info.arxiv,{key:info.item});
   const read=async path=>JSON.parse(await IOUtils.readUTF8(path));
   if(info.edition){
@@ -212,7 +212,7 @@ function recompile(ctx,info,hint,localOnly=false,balance=false,source){
   if(revisionOf && S.studyBusy?.(revisionOf))throw Error("请等待当前轮次结束。");
   const base=source || S.revisions?.adopted(info) || info;
   const handoff=ctx.handoff || revisionOf && A.history(session,revisionOf);
-  return S.startStudy({...ctx,session,handoff,parent:parentOf(info),title:info.title},"full",
+  return S.startStudy({...ctx,session,handoff,parent:parentOf(info),item:info.arxiv?ctx.item:{key:info.item},title:info.title},"full",
     {arxiv:info.arxiv,mode:"tex",main:base.main,repair:true,saved:true,hint,localOnly,balance,fromProject:base.projectId||info.id,
       baseEdition:base.edition,revisionOf,newRevision:!!revisionOf,instruction:info.instruction,translationHint:info.translationHint});
 }
@@ -251,12 +251,13 @@ const task={
   openSession:(ctx,origin,opts)=>opts.saved?origin:ctx.translationSession || S.newTranslationSession(ctx,origin,ctx.title),
   initialize(job,prior){
     if(job.opts.saved && !job.opts.localOnly)job.message.agent="repair";
+    job.message.study.ocr=!!job.opts.ocr;
     job.flow=S.translationStages.create(job,prior);
   },
   retry:scope=>S.translationStages.retry(scope),
   compatible(job,opts){
     const same=job.opts.arxiv===opts.arxiv || job.opts.arxiv?.replace(/v\d+$/,"")===opts.arxiv;
-    return same && job.opts.mode===opts.mode && !!job.opts.saved===!!opts.saved && job.opts.main===opts.main;
+    return same && job.opts.mode===opts.mode && !!job.opts.saved===!!opts.saved && job.opts.main===opts.main && !!job.opts.ocr===!!opts.ocr;
   }
 };
 A.register({id:"translator",label:"全文翻译",task,once:{translation_start:true,translation_draft:true,arxiv_import:true},tools:[readTool,draftTool,startTool,importTool],commands:{

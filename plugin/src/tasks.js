@@ -23,7 +23,7 @@ function taskStatus(job){
   if(job.message?.study?.stages?.[0]?.state==="choice")return "待选择";
   if(job.message?.study?.stages?.at(-1)?.state==="choice")return "待采用";
   const remaining=job.reused?.untranslated ?? S.untranslatedIds?.(job.report).length;
-  if(remaining)return remaining+" 段未译";
+  if(remaining)return remaining+(job.message?.study?.pdfPages?" 页未译":" 段未译");
   if(job.reused && job.samples?.inline_fallback)return "部分未译";
   if(job.cards?.some(c=>!c.item && !c.duplicate && (c.p || c.note)))return "待确认";
   if(job.cards?.some(c=>!c.duplicate && !c.p && !c.note))return "有未定位项";
@@ -277,12 +277,14 @@ S.startStudy=(ctx,kind,opts,retry)=>{
 };
 function inputs(ctx,info,live){
   const itemFor=key=>key && Zotero.Items.getByLibraryAndKey(info.library,key);
-  const parent=itemFor(info.parent),item=live?.ctx.item || itemFor(info.item),target=itemFor(info.target);
+  const local=info.kind==="full" && info.mode==="tex" && !info.arxiv && /^local-[a-f0-9]{64}$/.test(info.item);
+  const parent=itemFor(info.parent),target=itemFor(info.target);
+  const item=local?{key:info.item}:live?.ctx.item || itemFor(info.item);
   if(!parent || parent.deleted)throw Error("原文献已移除，请重新选择文献。");
   if(info.mode!=="tex" && info.item && (!item || item.deleted))throw Error("原附件已移除，请重新选择 PDF。");
   if(info.target && (!target || target.deleted))throw Error("目标 PDF 已移除。");
   const opts={...(live?.opts || {choice:info.choice,scope:info.scope,pageIndex:info.pageIndex,mode:info.mode,instruction:info.instruction,repair:info.repair,
-    arxiv:info.arxiv,main:info.main,saved:info.saved,localOnly:info.localOnly,baseEdition:info.baseEdition,balance:info.balance,hint:info.hint,target})};
+    arxiv:info.arxiv,ocr:info.ocr,main:info.main,saved:info.saved,localOnly:info.localOnly,baseEdition:info.baseEdition,balance:info.balance,hint:info.hint,target})};
   return {context:{...ctx,parent,item,title:info.title},opts};
 }
 function canRestore(message){

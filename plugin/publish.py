@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import sys
-from tempfile import NamedTemporaryFile
+import re
+import subprocess
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 
 class InvalidInput(Exception):
@@ -19,6 +21,48 @@ def bind(library, name, result, *arguments):
     return function
 
 
+def run_tool(*args):
+    return subprocess.run(args, check=True, timeout=25, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+
+
+def raster(source, page, folder, size):
+    dest = Path(folder) / "page"
+    run_tool("/usr/bin/pdftocairo", "-png", "-singlefile", "-scale-to", str(size),
+             "-f", str(page), "-l", str(page), source, str(dest))
+    return dest.with_suffix(".png")
+
+
+def extract(options):
+    source = options["source"]
+    page = options.get("page")
+    if page is None:
+        raw = run_tool("/usr/bin/pdfinfo", source).decode("utf-8", "replace")
+        count = re.search(r"^Pages:\s+(\d+)", raw, re.MULTILINE)
+        if not count or not 0 < int(count[1]) < 100000:
+            raise InvalidInput("无法确定原稿页数，请检查 PDF。")
+        return {"ok": True, "pages": [{} for _ in range(int(count[1]))]}
+    if type(page) is not int or page < 1:
+        raise InvalidInput("无效的 OCR 页码。")
+    if not Path("/usr/bin/tesseract").is_file():
+        return {"ok": True, "reason": "未安装 Tesseract，无法识别"}
+    try:
+        with TemporaryDirectory() as temp:
+            image = raster(source, page, temp, 2400)
+            raw = run_tool("/usr/bin/tesseract", str(image), "stdout", "-l", "eng", "tsv")
+            words = []
+            for line in raw.decode("utf8", "replace").splitlines()[1:]:
+                fields = line.split("\t", 11)
+                if len(fields) == 12 and fields[0] == "5" and fields[11].strip():
+                    words.append((float(fields[10]), fields[11].strip()))
+            text = " ".join(w for _, w in words)
+            if words and 12 <= len(text) <= 32000 and sum(v for v, _ in words) / len(words) >= 60:
+                return {"ok": True, "reason": "OCR 英文识别，需核对", "text": text}
+            return {"ok": True, "reason": "OCR 置信度低或文字不足"}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"ok": True, "reason": "OCR 失败，请检查英文语言包与页面"}
+
+
 class Drawing:
     """Only fixed library functions and plain UTF-8 text cross this boundary."""
 
@@ -28,6 +72,15 @@ class Drawing:
         pc = C.CDLL("libpangocairo-1.0.so.0")
         glib = C.CDLL("libgobject-2.0.so.0")
         ptr, string, number, integer = C.c_void_p, C.c_char_p, C.c_double, C.c_int
+        self.png = bind(cairo, "cairo_image_surface_create_from_png", ptr, string)
+        self.image_width = bind(cairo, "cairo_image_surface_get_width", integer, ptr)
+        self.image_height = bind(cairo, "cairo_image_surface_get_height", integer, ptr)
+        self.image = bind(cairo, "cairo_set_source_surface", None, ptr, ptr, number, number)
+        self.save = bind(cairo, "cairo_save", None, ptr)
+        self.restore = bind(cairo, "cairo_restore", None, ptr)
+        self.translate = bind(cairo, "cairo_translate", None, ptr, number, number)
+        self.scale = bind(cairo, "cairo_scale", None, ptr, number, number)
+        self.paint = bind(cairo, "cairo_paint", None, ptr)
         self.pdf = bind(cairo, "cairo_pdf_surface_create", ptr, string, number, number)
         self.metadata = bind(cairo, "cairo_pdf_surface_set_metadata", None, ptr, integer, string)
         self.context = bind(cairo, "cairo_create", ptr, ptr)
@@ -139,6 +192,8 @@ class Publication:
         for page, count in enumerate(counts):
             if page:
                 self.start_page()
+            if count and source is not None and source < len(self.page_map) and self.page_map[source] is None:
+                self.page_map[source] = self.pages-1
             if count and source != self.source:
                 self.label("原文 " + str(source+1), 18, self.y-1, 8, 47, TEAL, True)
                 self.source = source
@@ -148,7 +203,33 @@ class Publication:
                 i += 1
         self.y += 10 if heading else 7
 
-    def render(self, paragraphs, path):
+    def preview(self, source, page, missing):
+        a = self.api
+        with TemporaryDirectory() as temp:
+            surface = a.png(os.fsencode(raster(source, page, temp, 1250)))
+        try:
+            if a.pdf_status(surface):
+                raise InvalidInput("原稿页面渲染失败。")
+            scale = min((RIGHT-LEFT)/a.image_width(surface), 555/a.image_height(surface))
+            height = scale*a.image_height(surface)
+            if self.y + height + 40 > BOTTOM:
+                self.start_page()
+            label = "未识别正文，请查阅原图" if missing else "图表对照"
+            self.label(f"原文第 {page} 页 · {label}", LEFT, self.y, 10, RIGHT-LEFT, TEAL, True)
+            a.save(self.ctx)
+            a.translate(self.ctx, LEFT, self.y+10)
+            a.scale(self.ctx, scale, scale)
+            a.image(self.ctx, surface, 0, 0)
+            a.paint(self.ctx)
+            a.restore(self.ctx)
+            self.y += height + 37
+        finally:
+            a.release(surface)
+
+    def render(self, paragraphs, path, options):
+        pages = options.get("pages") or []
+        self.page_map = [None] * len(pages)
+        self.failed = []
         a = self.api
         surface = a.pdf(os.fsencode(path), WIDTH, HEIGHT)
         a.metadata(surface, 0, self.title.encode())
@@ -164,8 +245,23 @@ class Publication:
                 raise InvalidInput("缺少中文字体，请安装 Noto CJK 字体后重试。")
             self.start_page()
             self.paragraph(self.title)
-            for entry in paragraphs:
-                self.paragraph(entry["translation"].strip(), entry["pageIndex"])
+            if pages:
+                by_page = [[] for _ in pages]
+                for entry in paragraphs:
+                    by_page[entry["pageIndex"]].append(entry)
+                for i, page in enumerate(pages):
+                    if page.get("visual") or page.get("missing"):
+                        try:
+                            self.preview(options["source"], i+1, page.get("missing"))
+                            self.page_map[i] = self.pages-1
+                        except (OSError, InvalidInput, subprocess.SubprocessError):
+                            self.failed.append(i+1)
+                            self.paragraph("原文缩略图不可用，请查看原件。", i)
+                    for entry in by_page[i]:
+                        self.paragraph(entry["translation"].strip(), i)
+            else:
+                for entry in paragraphs:
+                    self.paragraph(entry["translation"].strip(), entry["pageIndex"])
             a.page(self.ctx)
             a.finish(surface)
             if a.status(self.ctx) or a.pdf_status(surface):
@@ -182,7 +278,7 @@ def valid(value):
     return isinstance(value, str) and value.strip() and "\x00" not in value
 
 
-def publish(workspace):
+def publish(workspace, options=None):
     source = workspace / "pages.json"
     if source.stat().st_size > 64 * 1024 * 1024:
         raise InvalidInput("译文文件过大，请分开生成。")
@@ -200,8 +296,11 @@ def publish(workspace):
     with NamedTemporaryFile(dir=workspace, suffix=".pdf", delete=False) as out:
         tmp = Path(out.name)
     try:
-        pages = Publication(title).render(paragraphs, tmp)
+        pub = Publication(title)
+        pages = pub.render(paragraphs, tmp, options or {})
         tmp.replace(workspace / "chinese.pdf")
+        if pub.page_map:
+            return {"ok": True, "pages": pages, "pageMap": pub.page_map, "failedPreviews": pub.failed}
         return {"ok": True, "pages": pages}
     finally:
         tmp.unlink(missing_ok=True)
@@ -209,7 +308,10 @@ def publish(workspace):
 
 if __name__ == "__main__":
     try:
-        result = publish(Path(sys.argv[1]))
+        options = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+        result = extract(options) if sys.argv[2:3] == ["extract"] else publish(Path(sys.argv[1]), options)
+    except subprocess.SubprocessError:
+        result = {"error": "无法读取 PDF，请检查 Poppler 和原文文件。"}
     except InvalidInput as exc:
         result = {"error": str(exc)}
     except (OSError, AttributeError):

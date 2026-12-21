@@ -103,7 +103,9 @@ async function invoke(scope,name,args={}){
   const job=bind(scope,args.job,args.paperKey);
   const signal=scope.signal || job.signal;
   const {arxiv,projectId}=job.opts || {};
-  const dir=job.paper?paperDirectory(job.ctx.parent):S.translationDirectory(job.ctx.parent,arxiv,{key:job.message?.study?.item || job.message?.editionRef?.item});
+  const keyOfSource=job.message?.study?.item || job.message?.editionRef?.item;
+  if(!job.paper && !arxiv && !/^local-[a-f0-9]{64}$/.test(keyOfSource))throw Error("未找到匹配的本地工程。");
+  const dir=job.paper?paperDirectory(job.ctx.parent):S.translationDirectory(job.ctx.parent,arxiv,{key:keyOfSource});
   const key=job.paper?dir:dir+"/"+(projectId || job.id);
   const {action,path,offset,limit,command}=args;
   if(name!=="bash" && (name!=="project" || !actions.includes(action)))
