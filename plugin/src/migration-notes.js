@@ -202,9 +202,8 @@
       if(source.parentID===target.parentID && !changed)
         throw new Error("笔记已共享，请先迁移其中引用的批注，再另存副本。");
 
-      copy=new Zotero.Item("note");
-      copy.libraryID=parent.libraryID;
-      if(intent)copy.key=intent.payload.key;
+      copy=intent?await S.reservedItem("note",parent.libraryID,intent.payload.key):new Zotero.Item("note");
+      if(!intent)copy.libraryID=parent.libraryID;
       copy.parentID=parent.id;
       copy.setTags(note.getTags());
       copy.addRelatedItem(note);

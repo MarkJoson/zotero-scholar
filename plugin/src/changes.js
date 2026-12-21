@@ -319,9 +319,7 @@
               "目标文献已有相同内容的子笔记，请先核对。");
           }
         }
-        item=new Zotero.Item("note");
-        item.libraryID=libraryID;
-        if(intent)item.key=intent.payload.key;
+        item=await S.reservedItem("note",libraryID,intent.payload.key);
         if(parentID)item.parentID=parentID;
       }else{
         item=lookup(libraryID,state.key);

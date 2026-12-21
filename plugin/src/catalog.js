@@ -164,7 +164,11 @@
         throw Error("根目录已有同名分类，请核对后选择已有分类。");
       folder=new Zotero.Collection();
       folder.libraryID=libraryID;
-      if(entry)folder.key=entry.intent.payload.folderKey;
+      if(entry){
+        folder.key=entry.intent.payload.folderKey;
+        await folder.loadPrimaryData();
+        if(folder.id)throw Error("预留的分类编号已存在，请重新核对。");
+      }
       folder.name=value;
       await folder.save();
     });

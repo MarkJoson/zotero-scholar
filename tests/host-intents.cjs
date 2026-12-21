@@ -18,6 +18,9 @@ module.exports=function attach(S,Zotero,f={}){
   Zotero.Utilities.randomString ||= ()=>"ID"+entries.size;
   Zotero.Utilities.generateObjectKey ||= ()=>"KEY"+entries.size;
   Zotero.getMainWindow ||= ()=>({});
+  const library={};
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/library.js","utf8"))(library,Zotero);
+  S.reservedItem=library.reservedItem;
   new Function("Scholar","Zotero",fs.readFileSync("plugin/src/note-receipts.js","utf8"))(S,Zotero);
   return f;
 };

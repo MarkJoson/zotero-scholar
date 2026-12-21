@@ -10,7 +10,8 @@ function fixture(){
     fields={};folders=new Set();attachments=[];
     getAttachments(){return this.attachments;}
     setCreators(){}
-    setField(k,v){this.fields[k]=v;}
+    async loadPrimaryData(){assert.ok(this.key);this.loaded=true;}
+    setField(k,v){assert.ok(this.loaded);this.fields[k]=v;}
     getField(k){return this.fields[k] || "";}
     isRegularItem(){return true;}
     isEditable(){return true;}

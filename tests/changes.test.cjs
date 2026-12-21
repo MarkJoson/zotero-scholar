@@ -52,11 +52,11 @@ test("V10 a saved reply can be undone after restart only in its owning session a
   const Zotero={Utilities:{randomString:()=>"receipt"},DB:{executeTransaction:fn=>fn()},
     Items:{get:id=>id===1?parent:note,getByLibraryAndKey:()=>note},Libraries:{get:()=>({editable:true})},
     Item:class {
-      constructor(){this.id=2;this.key="NOTE0012";}
+      async loadPrimaryData(){assert.ok(this.key);this.loaded=true;}
       isNote(){return true;}isEditable(){return true;}isAnnotation(){return false;}
       getNote(){return this.html;}setNote(value){this.html=value;}
       getTags(){return [];}getCollections(){return [];}getRelations(){return {};}
-      async save(){note=this;}
+      async save(){assert.ok(this.loaded);this.id=2;note=this;}
     }};
   const ledger={};
   async function boot(){

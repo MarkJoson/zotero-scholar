@@ -98,6 +98,16 @@
     }
     return options;
   };
+  // Assigning a key makes a new Zotero item lazy, even for a reserved key.
+  // Load it before setting fields, and never write through a key collision.
+  S.reservedItem=async(type,libraryID,key)=>{
+    const item=new Zotero.Item(type);
+    item.libraryID=libraryID;
+    item.key=key;
+    await item.loadPrimaryData();
+    if(item.id)throw Error("预留的条目编号已存在，请重新核对。");
+    return item;
+  };
   const byKey=(library,key)=>Zotero.Items.getByLibraryAndKey(library,key);
   async function recordIntent(kind,id,payload){
     const inputDigest=await S.studyAPI.fingerprint(Zotero.getMainWindow(),JSON.stringify(payload));
@@ -193,9 +203,7 @@
           library,parent:parent?.key || Zotero.Utilities.generateObjectKey(),arxiv:record.id,created:!existing,membership});
       }
       if (!parent) {
-        parent = new Zotero.Item("preprint");
-        parent.libraryID = Zotero.Libraries.userLibraryID;
-        parent.key=intent.payload.parent;
+        parent=await S.reservedItem("preprint",Zotero.Libraries.userLibraryID,intent.payload.parent);
         parent.setField("title", record.title);
         parent.setField("url", "https://arxiv.org/abs/" + record.id);
         parent.setField("date", record.date);

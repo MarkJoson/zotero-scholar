@@ -31,6 +31,7 @@ function setup(shared=false){
   const src=pdf(parent()),dst=pdf(shared?src.parentItem:parent());
   class Item{
     constructor(type){assert.equal(type,"note");this.relatedItems=[];this.tags=[];}
+    async loadPrimaryData(){assert.ok(this.key);}
     isNote(){return true;}
     getNote(){return this.html;}
     setNote(html){this.html=html;}

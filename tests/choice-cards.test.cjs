@@ -138,7 +138,10 @@ function journalFixture(){
   let id=0;
   Zotero.Utilities={randomString:()=>"op"+(++id),generateObjectKey:()=>"K"+(++id)};
   Zotero.Libraries.get=()=>({name:"文库",editable:true});
-  Zotero.Collection=class{async save(){this.id=folders.length+1;folders.push(this);}};
+  Zotero.Collection=class{
+    async loadPrimaryData(){assert.ok(this.key);this.loaded=true;}
+    async save(){assert.ok(this.loaded);this.id=folders.length+1;folders.push(this);}
+  };
   Zotero.Collections.getByLibraryAndKey=(library,key)=>folders.find(c=>c.libraryID===library && c.key===key);
   for(const item of papers){
     item.version=1;
