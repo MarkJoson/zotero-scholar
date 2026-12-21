@@ -138,17 +138,21 @@ async function fork(job,dir,from,id){
   if(!result.ok)throw Error(result.error || "创建工程副本失败。");
 }
 const receipts=s=>s.messages.filter(m=>m.study?.id || m.editionRef?.id).reverse();
-function linked({ctx,session}){
+function linked({ctx,session},{includeMissing=false}={}){
   if(!ctx?.key)return [];
   const links=session.messages.flatMap(m=>(m.toolEvents || []).filter(e=>e.translationSession)).reverse();
   if(!links.length)return [];
   const threads=S.store.liveProject(ctx.key).sessions;
   return links.flatMap(link=>{
-    const thread=threads.find(s=>s.id===link.translationSession && s!==session);
+    // The launch conversation can outlive the translation conversation.
+    // Resolve retained work from the project index, never from another project.
+    const entry=link.job && S.store.taskEntry?.(link.job,ctx.key);
+    const thread=entry?.session?.id===link.translationSession && entry.session!==session
+      ?entry.session:threads.find(s=>s.id===link.translationSession && s!==session);
     // A 0.15.x launch stored only its destination. The first full task
     // owns that link, even after the destination receives later revisions.
     const message=thread?.messages.find(m=>m.study?.kind==="full" && (!link.job || m.study.id===link.job));
-    return message?[{thread,message}]:[];
+    return message?[{thread,message}]:includeMissing?[{missing:true}]:[];
   });
 }
 function paperDirectory(parent){

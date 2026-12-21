@@ -65,15 +65,18 @@ function resolve(ctx,session,request={},snapshot){
     selected:ctx.libraryID?(session.papers?.length?session.papers:S.targets(ctx)):[],
     source:ctx.selection,page:S.readingPage(ctx)
   });
-  const matches=t=>t?.kind==="full" && !t.forkOwner && (!request.paperKey || t.parent===request.paperKey);
+  const matches=t=>t?.kind==="full" && (!request.paperKey || t.parent===request.paperKey);
   const own=session.messages.map(m=>m.study).filter(matches);
-  const linked=own.length?[]:S.projects.linked({ctx,session}).map(entry=>entry.message.study).filter(matches);
-  const lookup=S.core.documentLookup(request,reading,own.map(t=>t.id),linked.map(t=>t.id));
+  const links=own.length?[]:S.projects.linked({ctx,session},{includeMissing:true});
+  const linked=links.map(entry=>entry.message?.study).filter(matches);
+  const lookup=S.core.documentLookup(request,reading,own.map(t=>t.id),linked.map(t=>t.id),links.some(l=>l.missing));
   if(lookup.kind!=="lookup")return lookup;
   const {libraryID,papers,attachmentKey,jobs}=lookup;
   const infos=new Map(),keys=new Set(papers);
   for(const id of jobs){
-    const info=find(id) || own.concat(linked).find(t=>t.id===id);
+    // A fork is a frozen delivery receipt. Do not replace it with its
+    // source task, whose adopted edition may have changed since the fork.
+    const info=own.find(t=>t.id===id) || linked.find(t=>t.id===id) || S.store.taskEntry(id,ctx.key)?.message.study;
     if(info?.kind!=="full" || info.library!==libraryID)continue;
     infos.set(id,info);
     keys.add(info.parent);
@@ -109,7 +112,7 @@ function resolve(ctx,session,request={},snapshot){
           originals.push(item.key);
         }
       }
-      translations.push({id:info.id,parentKey:key,originals,failed:info.failed || info.state==="stopped",
+      translations.push({id:info.id,parentKey:key,originals,frozen:!!info.forkOwner,failed:info.failed || info.state==="stopped",
         published:rows.find(r=>r.adopted)?.result,versions:rows.map(r=>({number:r.number,published:r.result}))});
     }
     for(const item of items)if(!known.has(item.key))

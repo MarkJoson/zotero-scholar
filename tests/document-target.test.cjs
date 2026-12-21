@@ -127,3 +127,46 @@ test("explicit original cannot silently pick a supplement or a different arXiv r
   make("PREVIOUS",1,paper,"https://arxiv.org/pdf/2310.09971v3");
   assert.notEqual(resolve({original:true}).kind,"ready");
 });
+
+test("a fork stays bound to its historical publication instead of the live adopter or a different selected paper",()=>{
+  const {resolve,session,info,jobs,one,two}=fixture();
+  const snapshot={...structuredClone(info),forkOwner:"old"};
+  session.messages=[{study:snapshot}];
+  info.revisions[0].adopted=true;
+  info.revisions[1].adopted=false;
+  info.result=one.key;
+  const result=resolve({scope:"all"});
+  assert.equal(result.ref.attachmentKey,two.key);
+  assert.equal(result.ref.followAdopted,undefined);
+  jobs.clear();
+  assert.equal(resolve().ref.attachmentKey,two.key);
+  two.deleted=true;
+  assert.equal(resolve().kind,"unavailable");
+  delete snapshot.result;
+  delete snapshot.revisions;
+  const choice=resolve();
+  assert.equal(choice.kind,"choose");
+  assert.ok(choice.candidates.every(r=>r.parentKey===info.parent));
+});
+test("retained translation links resolve via the task's own project, even after the original thread was removed",()=>{
+  const {S,ctx,resolve,session,jobs,info,two,b}=fixture();
+  const retained=jobs.get(info.id);
+  retained.session={id:"detached",taskView:true,messages:[retained.message]};
+  const link={translationSession:"detached",job:info.id};
+  session.messages=[{toolEvents:[link]}];
+  S.store.liveProject=()=>({sessions:[session]});
+  S.store.taskEntry=(id,project)=>project===ctx.key && jobs.get(id);
+  S.agents.registerTools=()=>{};
+  new Function("Scholar",fs.readFileSync("plugin/src/project.js","utf8"))(S);
+  const result=resolve({scope:"all"});
+  assert.equal(result.ref.attachmentKey,two.key);
+  assert.equal(S.projects.linked({ctx,session})[0].thread,retained.session);
+  const otherProject={libraryID:1,key:"1:PAPERBBB"};
+  assert.equal(S.documents.resolve(otherProject,session,{}).kind,"unavailable");
+  jobs.clear();
+  assert.equal(resolve().kind,"unavailable");
+  assert.deepEqual(S.projects.linked({ctx,session}),[]);
+  delete link.job;
+  assert.equal(resolve().kind,"unavailable");
+  assert.equal(resolve({attachmentKey:b.key}).ref.attachmentKey,b.key);
+});

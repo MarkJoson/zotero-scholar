@@ -40,7 +40,7 @@ function pending(kind:Pending["kind"],reason:string,candidates:DocumentRef[]=[],
 // Resolve the intent before enumerating files. In a translation conversation
 // the current library selection is unrelated and must never become a fallback.
 export function documentLookup(request:DocumentRequest,reading:ReadingScope,
-                               own:string[],linked:string[]):Lookup|Pending{
+                               own:string[],linked:string[],missingLink=false):Lookup|Pending{
   const {libraryID,source,page,attachmentKey:visible}=reading
   const {scope,paperKey,version,original,job}=request
   let attachmentKey=request.attachmentKey
@@ -59,6 +59,7 @@ export function documentLookup(request:DocumentRequest,reading:ReadingScope,
   if(!attachmentKey && !job){
     if(own.length)jobs=own
     else if(visible && (!paperKey || paperKey===reading.parentKey) && !original && version===undefined)attachmentKey=visible
+    else if(missingLink && !paperKey)return pending("unavailable","关联的译稿任务已移除，请明确指定 PDF。")
     else if(linked.length)jobs=linked
     else if(!paperKey){
       if(reading.parentKey)papers.push(reading.parentKey)
@@ -73,6 +74,7 @@ export function documentLookup(request:DocumentRequest,reading:ReadingScope,
 interface Translation {
   id:string
   parentKey:string
+  frozen?:boolean
   failed?:boolean
   // Published keys remain meaningful even after the file has been removed.
   published?:string
@@ -116,6 +118,7 @@ export function resolveDocument(lookup:Lookup,refs:DocumentRef[],translations:Tr
         return pending("unavailable","找不到指定的译稿版本，请查看版本记录。",[],job)
       if(version===undefined ? entries.some(t=>t.published) : rows.some(r=>r.published))
         return pending("unavailable","指定的 PDF 已移除或移动，请查看版本记录。",[],job)
+      if(entries.some(t=>t.frozen))return pending(candidates.length?"choose":"unavailable","分叉记录中没有已交付的译稿，请选择目标 PDF。",candidates)
       if(entries.some(t=>t.failed))return pending("unavailable","请先处理尚未交付的翻译任务。",[],job)
       return pending("waiting","译稿尚未入库，请查看翻译进度和版本。",[],job)
     }
@@ -125,6 +128,7 @@ export function resolveDocument(lookup:Lookup,refs:DocumentRef[],translations:Tr
   if(targets.length>1 || !attachmentKey && (papers.length>1 || jobs.length>1 && entries.some(t=>!t.published)))
     return pending("choose","请选择目标 PDF。",targets,job)
   const ref={...targets[0]}
-  if(jobs.length && ref.adopted && !attachmentKey && version===undefined)ref.followAdopted=true
+  if(jobs.length && ref.adopted && !attachmentKey && version===undefined &&
+     !entries.some(t=>t.frozen && t.id===ref.taskId))ref.followAdopted=true
   return {kind:"ready",ref,candidates}
 }
