@@ -111,7 +111,9 @@
       if(!note || state.pair!==pair(source,target) || source.deleted || source.parentItem?.deleted ||
          note.deleted || note.parentID!==source.parentID || note.libraryID!==target.libraryID ||
          state.version!==version(note))throw new Error("来源笔记已更改，请重新预览。");
-      if(target.deleted || !parent || parent.deleted || !parent.isEditable())
+      if(S.noteHost.editing(note))throw new Error("来源笔记正在编辑，请先保存并关闭编辑器。");
+      if(target.deleted || !parent || parent.deleted || !parent.isEditable() ||
+          Zotero.Libraries?.get(target.libraryID)?.editable===false)
         throw new Error("目标条目已移除或不可写。");
       if(copied(note,source,target,children(parent)))duplicate();
 
@@ -144,10 +146,10 @@
     await Zotero.DB.executeTransaction(async()=>{
       if(!written.has(note) || note.deleted || !note.isEditable() || note.parentItem?.deleted ||
          written.get(note)!==version(note) ||
-         Zotero.Notes?._editorInstances?.some(e=>e.itemID===note.id && !e._readOnly))
+         S.noteHost.editing(note) || Zotero.Libraries?.get(note.libraryID)?.editable===false)
         throw new Error("笔记已改动、正在编辑或不可写，保留现有内容。");
       note.deleted=true;
-      await note.save();
+      try{await note.save();}catch(error){note.deleted=false;throw error;}
     });
     written.delete(note);
   }

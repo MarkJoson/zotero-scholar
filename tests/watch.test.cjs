@@ -66,6 +66,10 @@ test("I02 implicit collection comes from submission, explicit key wins, missing 
   await assert.rejects(create(null),/选择一个分类/);
   await assert.rejects(create({...collection,libraryID:2}),/选择一个分类/);
   assert.equal(state.scans,2);
+  const implicit=opts=>S.watch.invoke(ctx,{},{action:"create",question:"test",...opts},{collection:earlier});
+  await assert.rejects(implicit({}),/已删除/);
+  assert.equal((await implicit({collectionKey:collection.key})).collectionKey,collection.key);
+  assert.equal((await implicit({scope:"library"})).scope,"library");
 });
 test("G01 library and explicit category stay fixed, removal and pause stop new work",async()=>{
   const {act,state,add,create,S,ctx,collection}=setup();

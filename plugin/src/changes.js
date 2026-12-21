@@ -195,17 +195,41 @@
     return card;
   };
   S.recordRead=(reads,item)=>reads.set(item.key,snapshot(item));
-  S.changeAvailable=card=>live.has(card);
+  // Only a successful create in the original session can be opened or
+  // undone after restart. Drafts, forked cards and copied JSON stay inert.
+  function ownerOf(card){
+    return S.store?.allSessions?.().find(s=>s.messages.some(m=>m.changes?.includes(card)));
+  }
+  function recover(card){
+    if(card?.status!=="applied" || !card.receipt || !S.store?.research)return;
+    const receipt=S.store.research("noteReceipts")[card.receipt];
+    if(!receipt?.owner || receipt.key!==card.key || ownerOf(card)?.id!==receipt.owner)return;
+    live.set(card,{...receipt,create:true});
+  }
+  S.changeAvailable=card=>{
+    if(!live.has(card))recover(card);
+    return live.has(card);
+  };
+  function editing(note){
+    const editor=Zotero.BetterNotes?.api?.editor?.getEditorInstance?.(note.id);
+    const instances=Zotero.Notes?._editorInstances;
+    const native=instances?.values?Array.from(instances.values()):[];
+    return !!editor || native.some(e=>(e?.itemID===note.id || e?._item?.id===note.id) && !e._readOnly);
+  }
+  function openNote(ctx,item){
+    if(Zotero.BetterNotes?.hooks?.onOpenNote)return Zotero.BetterNotes.hooks.onOpenNote(item.id,"tab",{forceTakeover:true});
+    return (ctx.win || Zotero.getMainWindow()).ZoteroPane.openNote(item.id);
+  }
+  S.noteHost={editing,open:openNote};
+
 
   function writable(item){
     requireState(item.isEditable() && !item.deleted && !item.parentItem?.deleted,"目标已不可写。");
     if(!item.isNote())return;
-    const open=Zotero.BetterNotes?.api?.editor?.getEditorInstance?.(item.id) ||
-      Zotero.Notes?._editorInstances?.find(e=>e.itemID===item.id && !e._readOnly);
-    requireState(!open,"请先关闭这篇笔记的编辑器，再重试。草稿已保留。");
+    requireState(!editing(item),"请先关闭这篇笔记的编辑器，再重试。草稿已保留。");
   }
   const version=item=>JSON.stringify([snapshot(item),item.getTags(),item.getCollections(),item.getRelations(),item.dateModified]);
-  async function commit(state,undo){
+  async function commit(state,undo,ctx){
     const {libraryID,parentID,create,comment}=state;
     if(!undo)for(const ref of state.sources.values())await S.resolveCitation({libraryID},ref);
     let item;
@@ -218,6 +242,11 @@
           requireState(parent?.libraryID===libraryID && parent.isRegularItem() &&
             parent.getField("title")===state.originalTitle,"父条目已变更。");
           writable(parent);
+          for(const id of parent.getNotes()){
+            const existing=Zotero.Items.get(id);
+            requireState(!existing || existing.deleted || existing.getNote()!==state.after,
+              "目标文献已有相同内容的子笔记，请先核对。");
+          }
         }
         item=new Zotero.Item("note");
         item.libraryID=libraryID;
@@ -226,7 +255,12 @@
         item=lookup(libraryID,state.key);
         requireState((item.parentID || null)===parentID && (comment?item.isAnnotation():item.isNote()),"目标已移动。");
         writable(item);
-        requireState(undo ? version(item)===state.written : snapshot(item)===state.base,
+        if(undo && state.digest){
+          const before=version(item);
+          requireState(await S.studyAPI.fingerprint(ctx.win,before)===state.digest && version(item)===before,
+            "目标已有新修改，已保留手动编辑。");
+          writable(item);
+        }else requireState(undo ? version(item)===state.written : snapshot(item)===state.base,
           "目标已有新修改，已保留手动编辑。请让 Agent 重新读取。");
       }
       if(undo && create)item.deleted=true;
@@ -239,6 +273,7 @@
     return item;
   }
   S.decideChange=async(ctx,card,action,refresh)=>{
+    if(!S.changeAvailable(card))return;
     const state=live.get(card);
     if(!state || state.libraryID!==(ctx.libraryID || ctx.parent.libraryID))return;
     if(action==="dismiss" && card.status==="pending"){
@@ -250,19 +285,30 @@
         const position=JSON.parse(item.annotationPosition);
         return Zotero.Reader.open(item.parentID,{pageIndex:position.pageIndex,annotationID:item.key});
       }
-      if(Zotero.BetterNotes?.hooks?.onOpenNote)return Zotero.BetterNotes.hooks.onOpenNote(item.id,"tab",{forceTakeover:true});
-      return Zotero.getMainWindow().ZoteroPane.openNote(item.id);
+      return openNote(ctx,item);
     }
     const undo=action==="undo";
     if(!(undo && card.status==="applied" || action==="apply" && card.status==="pending"))return;
     const previous=card.status;
     card.status="saving";card.error="";refresh();
     try{
-      const item=await commit(state,undo);
+      const item=await commit(state,undo,ctx);
       card.key=item.key;
       card.status=undo?"undone":"applied";
-      if(undo)live.delete(card);
-      else if(card.reply && card.autoOpen){
+      if(undo){
+        live.delete(card);
+        if(card.receipt)delete S.store.research("noteReceipts")[card.receipt];
+      }else if(state.create && S.store?.research && ownerOf(card)){
+        try{
+          const digest=await S.studyAPI.fingerprint(ctx.win,state.written);
+          card.receipt="note/"+Zotero.Utilities.randomString(18);
+          S.store.research("noteReceipts")[card.receipt]={owner:ownerOf(card).id,
+            libraryID:state.libraryID,parentID:state.parentID,key:item.key,digest};
+          S.store.touch();
+          await S.store.flush();
+        }catch{card.error="笔记已保存，未能保存撤销记录。请在关闭前核对。";}
+      }
+      if(!undo && card.reply && card.autoOpen){
         try{await S.decideChange(ctx,card,"open",refresh);}
         catch{card.error="已保存，未能打开编辑器。可在下方重新打开。";}
       }

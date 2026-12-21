@@ -95,8 +95,7 @@ async function verify(ctx,row){
 }
 function availability(note){
   if(!Zotero.Libraries.get(note.libraryID)?.editable || !note.isEditable())return "只读笔记，可复制草稿和来源。";
-  if(Zotero.BetterNotes?.api?.editor?.getEditorInstance?.(note.id) ||
-    Zotero.Notes?._editorInstances?.some(e=>e.itemID===note.id && !e._readOnly))
+  if(S.noteHost.editing(note))
     return "编辑器仍在打开，请先保存并关闭目标笔记。";
   return "";
 }
@@ -183,8 +182,13 @@ async function decide(ctx,card,undo){
           tree.root.insertBefore(next,tree.kids[bounds.end] || null);
         }
       }
-      n.setNote(tree.body.innerHTML);
-      await n.save();
+      const before=n.getNote(),nextHTML=tree.body.innerHTML;
+      n.setNote(nextHTML);
+      try{await n.save();}
+      catch(error){
+        if(n.getNote()===nextHTML)n.setNote(before);
+        throw error;
+      }
     });
     if(undo){
       if(prior)journal()[slot]=prior;
@@ -206,8 +210,7 @@ const apply=(ctx,card)=>decide(ctx,card,false);
 const undo=(ctx,card)=>decide(ctx,card,true);
 function open(ctx,key){
   const note=target(ctx,key);
-  if(Zotero.BetterNotes?.hooks?.onOpenNote)return Zotero.BetterNotes.hooks.onOpenNote(note.id,"tab",{forceTakeover:true});
-  return ctx.win.ZoteroPane.openNote(note.id);
+  return S.noteHost.open(ctx,note);
 }
 async function invoke(ctx,session,args,workspace={}){
   const {action,note,snapshot,section}=args;

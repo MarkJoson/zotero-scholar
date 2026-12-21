@@ -89,7 +89,7 @@ async function create(ctx,args,signal,submitted){
   if(args.snapshot && !source)throw Error("所选证据表不在当前文库。");
   const question=tidy(args.question) || source?.question;
   if(!question)throw Error("请填写研究问题。");
-  const scope=args.scope || "library";
+  const scope=args.scope ?? (args.collectionKey!=null || submitted?"collection":"library");
   const frequency=args.frequency || "manual",actionMode=args.actionMode || "notify",notify=args.notify || "badge";
   if(!Object.hasOwn(periods,frequency) || !["notify","compare"].includes(actionMode) ||
      !["library","collection"].includes(scope) || !["badge","silent"].includes(notify))
@@ -346,7 +346,7 @@ async function invoke(ctx,session,args,workspace={}){
   throw Error("订阅操作无效。");
 }
 const str={type:"string"};
-const tool={name:"watch",description:"持续研究。list 查研究问题及订阅，create 从 question 或 snapshot 建立本地基线。keywords 匹配标题、摘要或标签，逗号分隔，留空为全部。默认仅手查和通知。用户要求自动比较时用 actionMode=compare，联网跟踪指定版本传 arxiv。id 指订阅，entry 指更新。compare 用对话模型，preview 打开指定笔记的更新预览，绝不自动改写。",
+const tool={name:"watch",description:"持续研究。list 查研究问题及订阅，create 从 question 或 snapshot 建立本地基线。默认使用提交时的分类，指定 collectionKey 可改选分类；没有分类时使用文库。明确要求全库时传 scope=library。keywords 匹配标题、摘要或标签，逗号分隔，留空为全部。默认仅手查和通知。用户要求自动比较时用 actionMode=compare，联网跟踪指定版本传 arxiv。id 指订阅，entry 指更新。compare 用对话模型，preview 打开指定笔记的更新预览，绝不自动改写。",
   inputSchema:{type:"object",properties:{
     action:{type:"string",enum:["list","create","check","pause","resume","remove","read","compare","preview","skip","seen"]},
     question:str,snapshot:str,id:str,entry:str,keywords:str,arxiv:str,collectionKey:str,

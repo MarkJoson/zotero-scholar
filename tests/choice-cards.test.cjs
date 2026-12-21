@@ -24,7 +24,7 @@ function fixture(){
   const ctx={win:{AbortController,ZoteroPane:{getSelectedItems:()=>papers.slice(0,2)}},libraryID:1,key:"library:1",title:"库"};
   const open=(kind,params={})=>{S.choiceCards.open(ctx,session,{kind,...params});return session.choicePlan;};
   const submit=(plan,value,folder)=>S.choiceCards.submit(ctx,session,{plan,value,folder});
-  return {S,session,ctx,writes,papers,folders,open,submit,calls};
+  return {S,session,ctx,writes,papers,folders,open,submit,calls,Zotero};
 }
 test("confirmation writes the checked snapshot once, despite changed selection and double click",async()=>{
   const {ctx,session,writes,papers,open,submit}=fixture();
@@ -88,4 +88,47 @@ test("command forms invoke the registered action directly with the original task
   assert.deepEqual(calls,[[message,"只改第二段"]]);
   assert.equal(session.draft,"别覆盖草稿");
   assert.match(session.messages.at(-1).text,/用户选择/);
+});
+test("V10 root creation needs an explicit preview, records each success and retries by folder id",async()=>{
+  const {S,session,folders,papers,open,submit,Zotero}=fixture();
+  Zotero.Libraries.get=()=>({name:"研究库",editable:true});
+  Zotero.Collection=class{async save(){this.id=folders.length+1;folders.push(this);}};
+  const events=[];
+  S.store.flush=async()=>{
+    const undo=session.messages.at(-1).choice.undo;
+    events.push([undo.folder,...undo.rows.map(row=>row.key)]);
+  };
+  const draft=open("folder",{value:"实验"});
+  draft.create=true;
+  assert.equal(folders.length,4);
+  papers[1].isEditable=()=>false;
+  await Promise.all([submit(draft,"实验"),submit(draft,"实验")]);
+  assert.deepEqual(events,[[5],[5,"A"]]);
+  assert.equal(folders.length,5);
+  const message=session.messages.at(-1);
+  assert.equal(message.choice.value,"研究库 / 实验");
+  papers[1].isEditable=()=>true;
+  const retry=open("folder",{retry:message,value:message.choice.value,targets:[{key:"B",title:"论文 B"}]});
+  assert.equal(retry.folder,5);
+  await submit(retry,"实验",retry.options.find(c=>c.id===5));
+  assert.deepEqual(events.at(-1),[5,"A","B"]);
+  const duplicate=open("folder",{value:"实验"});
+  duplicate.create=true;
+  await submit(duplicate,"实验");
+  assert.equal(folders.length,5);
+  assert.match(session.messages.at(-1).text,/同名/);
+});
+test("V10 duplicate review goes to the host and read-only libraries never create a collection",async()=>{
+  const {S,ctx,session,open,submit,Zotero,writes,folders}=fixture();
+  Zotero.Libraries.get=()=>({name:"研究库",editable:false});
+  const draft=open("folder",{value:"新分类"});
+  draft.create=true;
+  await submit(draft,"新分类");
+  assert.match(session.messages.at(-1).text,/只读/);
+  assert.equal(folders.length,4);
+  const calls=[];
+  ctx.win.ZoteroPane.collectionsView={selectByID:id=>calls.push(id)};
+  await S.choiceCards.open(ctx,session,{kind:"duplicates"});
+  assert.deepEqual(calls,["D1"]);
+  assert.deepEqual(writes,[]);
 });

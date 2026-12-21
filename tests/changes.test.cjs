@@ -43,3 +43,46 @@ test('copied cards and model-supplied status cannot authorize changes',async()=>
     assert.equal(card.status,"pending");
   }
 });
+
+test("V10 a saved reply can be undone after restart only in its owning session and before manual edits",async()=>{
+  const journal={},sessions=[{id:"owner",messages:[{text:"reply"}]}];
+  const parent={id:1,libraryID:3,key:"PARENT01",isRegularItem:()=>true,isEditable:()=>true,
+    getField:()=>"title",isNote:()=>false,getNotes:()=>note?[2]:[]};
+  let note;
+  const Zotero={Utilities:{randomString:()=>"receipt"},DB:{executeTransaction:fn=>fn()},
+    Items:{get:id=>id===1?parent:note,getByLibraryAndKey:()=>note},Libraries:{get:()=>({editable:true})},
+    Item:class {
+      constructor(){this.id=2;this.key="NOTE0012";}
+      isNote(){return true;}isEditable(){return true;}isAnnotation(){return false;}
+      getNote(){return this.html;}setNote(value){this.html=value;}
+      getTags(){return [];}getCollections(){return [];}getRelations(){return {};}
+      async save(){note=this;}
+    }};
+  function boot(){
+    const S={noteHTML:async()=>"<p>reply</p>",store:{allSessions:()=>sessions,research:()=>journal,touch(){},async flush(){}},
+      studyAPI:{fingerprint:async(_,text)=>require("node:crypto").createHash("sha256").update(text).digest("hex")}};
+    new Function("Scholar","Zotero",fs.readFileSync("plugin/src/changes.js","utf8"))(S,Zotero);
+    return S;
+  }
+  const ctx={win:{},parent,item:{parentID:1}};
+  const first=boot(),m=sessions[0].messages[0];
+  const card=await first.prepareReplyNote(ctx,m);
+  m.changes=[card];
+  const apply=()=>first.decideChange(ctx,card,"apply",()=>{});
+  await Promise.all([apply(),apply()]);
+  assert.equal(card.status,"applied");
+  assert.ok(!JSON.stringify(journal).includes("reply"));
+  sessions[0]=structuredClone(sessions[0]);
+  sessions.push({...structuredClone(sessions[0]),id:"fork"});
+  const second=boot(),restored=sessions[0].messages[0].changes[0];
+  assert.ok(second.changeAvailable(restored));
+  assert.ok(!second.changeAvailable(sessions[1].messages[0].changes[0]));
+  assert.ok(!second.changeAvailable(structuredClone(restored)));
+  const undo=()=>second.decideChange(ctx,restored,"undo",()=>{});
+  note.setNote("manual");await undo();
+  assert.match(restored.error,/手动编辑/);
+  assert.ok(!note.deleted);
+  note.setNote("<p>reply</p>");await undo();
+  assert.ok(note.deleted);
+  assert.deepEqual(journal,{});
+});

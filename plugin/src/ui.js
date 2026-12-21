@@ -997,6 +997,7 @@
         else {
           handler("批量标记","tag",()=>act("choice",{kind:"tag"}));
           handler("加入分类","folder",()=>act("choice",{kind:"folder"}));
+          handler("在 Zotero 核对重复条目","search",()=>act("choice",{kind:"duplicates"}));
         }
         handler("自定义任务与模板","summarize",()=>api.study?.templates());
         const box=createTask.getBoundingClientRect();
@@ -1411,7 +1412,7 @@
           node.role.append(node.undo);
         }
         node.undo.onclick=()=>act("undoCatalog",m);
-        show(node.undo,!!c.undo?.rows?.length && c.status==="done" && !lastSession.archived);
+        show(node.undo,!!c.undo?.rows?.length && c.status!=="running" && !lastSession.archived);
       }
       if(m.guide){
         const state=S.guidance.stateLabels[m.guide.state] || S.guidance.stateLabels.interrupted;

@@ -1,5 +1,5 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
-const code=fs.readFileSync("plugin/src/research-notes.js","utf8");
+const code=["changes","research-notes"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n");
 // Minimal DOM for these fixtures. The Zotero host test exercises Gecko parsing.
 const escape=text=>String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
 class Node{
@@ -150,4 +150,20 @@ test("stale PDF, invented pages, changed quote, wrong library and read-only targ
   assert.ok(draft.links[0].href.includes("zotero://select/"));
   await assert.rejects(f.api.apply({libraryID:2},draft),/失效/);
   assert.equal(f.note.count,undefined);
+});
+
+test("V10 failed writes can retry and a native editor in a map blocks changes",async()=>{
+  const f=fixture();
+  f.add("A","result");
+  const [card]=f.preview().changes;
+  const editors=f.Zotero.Notes._editorInstances=new Map([[1,{_item:f.note}]]);
+  await assert.rejects(f.apply(card),/编辑器/);
+  editors.clear();
+  const save=f.note.save;
+  f.note.save=async()=>{throw Error("disk");};
+  await assert.rejects(f.apply(card),/disk/);
+  assert.equal(f.note.html,f.raw);
+  f.note.save=save;
+  await f.apply(card);
+  assert.equal(f.note.count,1);
 });

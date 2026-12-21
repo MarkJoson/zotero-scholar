@@ -19,6 +19,7 @@ const active=new Map();
 const latest=(session,scope)=>session.messages.findLast(m=>m.study?.kind===scope || scope==="full" && m.editionRef);
 function open(ctx,session,{kind,proposal,command,value="",message,number,targets,retry}){
   if(session.archived)return;
+  if(kind==="duplicates")return S.openDuplicates(ctx);
   const libraryID=ctx.libraryID || ctx.parent.libraryID;
   const plan={kind,proposal,libraryID,command,message,number,retry,value:proposal?.value || value,title:command?.name || labels[kind]};
   if(kind==="tag" || kind==="folder"){
@@ -26,7 +27,8 @@ function open(ctx,session,{kind,proposal,command,value="",message,number,targets
     plan.selected=new Set(plan.targets.map(t=>t.key));
     if(kind==="folder"){
       plan.options=S.importDestinations(libraryID).slice(1);
-      const found=plan.options.filter(c=>c.name===plan.value);
+      const previous=retry?.choice?.folder;
+      const found=plan.options.filter(c=>previous?c.id===previous && c.path===plan.value:c.name===plan.value);
       if(found.length===1)plan.folder=found[0].id;
     }
   }
@@ -57,7 +59,7 @@ function form(doc,session,api){
     S.refreshStudySessions();
   }
   if(plan.message)body.append(el("small",null,(plan.message.study || plan.message.editionRef).title));
-  let field,number,page;
+  let field,number,page,folderName;
   function numeric(label){
     const input=el("input","zs-choice-input");
     input.placeholder=label;input.setAttribute("aria-label",label);input.inputMode="numeric";
@@ -71,9 +73,26 @@ function form(doc,session,api){
     for(const c of plan.options){
       const option=el("option",null,c.path);option.value=c.id;field.append(option);
     }
-    field.value=plan.folder || "";
-    field.onchange=()=>{plan.folder=Number(field.value);error.textContent="";};
-    body.append(field);
+    const create=el("option",null,"新建顶层分类…");
+    create.value="create";field.append(create);
+    folderName=el("input","zs-choice-input");
+    folderName.placeholder="新分类名称";
+    folderName.setAttribute("aria-label",folderName.placeholder);
+    folderName.value=plan.newName ?? (plan.folder?"":plan.value);
+    const preview=el("small");
+    const show=()=>{
+      plan.create=field.value==="create";
+      plan.folder=plan.create?undefined:Number(field.value);
+      folderName.hidden=preview.hidden=!plan.create;
+      plan.newName=folderName.value.trim();
+      preview.textContent="将在「"+Zotero.Libraries.get(plan.libraryID).name+"」新建顶层分类「"+
+        plan.newName+"」，并加入下方勾选的文献。撤销归类会保留分类。";
+      error.textContent="";
+    };
+    field.value=plan.create?"create":plan.folder || "";
+    field.onchange=folderName.oninput=show;
+    body.append(field,folderName,preview);
+    show();
   }else{
     field=el("input","zs-choice-input");
     field.placeholder=command?.hint || ({search:"题名、作者、标签或 DOI",online:"arXiv 英文关键词",tag:"输入标签名"})[kind];
@@ -123,8 +142,9 @@ function form(doc,session,api){
       return;
     }
     const folder=plan.options?.find(c=>c.id===plan.folder);
-    let value=folder?.name || field.value.trim();
-    if(kind==="folder" && !folder){error.textContent="请选择已有分类。";return;}
+    let value=plan.create?folderName.value.trim():folder?.name || field.value.trim();
+    if(plan.create && !S.validCatalogValue(value)){error.textContent="请输入有效的新分类名称。";return;}
+    if(kind==="folder" && !folder && !plan.create){error.textContent="请选择已有分类。";return;}
     if(!command && !value){error.textContent="请填写"+field.placeholder+"。";return;}
     if(editing && !plan.selected.size){error.textContent="请选择要更新的文献。";return;}
     if(command && session.status==="running"){error.textContent="本轮结束后可以提交。";return;}
@@ -152,6 +172,7 @@ function form(doc,session,api){
 }
 async function submit(ctx,session,{plan,value,folder}){
   if(session.archived || session.choicePlan!==plan)return;
+  if(plan.libraryID!==(ctx.libraryID || ctx.parent?.libraryID))throw Error("文库已切换，请返回原文库核对。");
   if(plan.undoRef)return undoSubmit(ctx,session,plan);
   const {proposal,command}=plan;
   if(proposal && (proposal.done || !session.messages.some(m=>m.proposal===proposal)))throw Error("原提议已变化，请重新选择。");
@@ -167,7 +188,7 @@ async function run(ctx,session,plan,value,folder){
   const {kind,libraryID,title,proposal}=plan;
   const targets=plan.targets?.filter(t=>plan.selected.has(t.key));
   const prevUndo=plan.retry?.choice?.undo;
-  const choice={kind,title,value:folder?.path || value,status:"running"};
+  const choice={kind,title,value:folder?.path || value,folder:folder?.id,status:"running"};
   if(prevUndo && prevUndo.value===value && (kind==="tag" || prevUndo.folder===folder?.id))choice.undo=prevUndo;
   if(targets)choice.targets=targets.map(t=>t.key);
   if(session.pending)S.store.promote(ctx.key,session);
@@ -185,14 +206,20 @@ async function run(ctx,session,plan,value,folder){
   active.set(choice,{owner:session.id,control});
   S.store.touch();S.refreshStudySessions();
   try{
-    const data=targets?await S.applyCatalog(libraryID,{kind,targets,value,folder:folder?.id}):
+    const onReceipt=async undo=>{
+      const rows=new Map((choice.undo?.rows || []).map(row=>[row.key,row]));
+      for(const row of undo.rows)rows.set(row.key,row);
+      choice.undo={...undo,rows:[...rows.values()]};
+      if(kind==="folder"){
+        choice.folder=undo.folder;
+        if(plan.create)choice.value=Zotero.Libraries.get(libraryID).name+" / "+value;
+      }
+      S.store.touch();
+      await S.store.flush?.();
+    };
+    const data=targets?await S.applyCatalog(libraryID,{kind,targets,value,folder:folder?.id,create:plan.create,onReceipt}):
       await S.runCatalog({win:ctx.win,libraryID},{kind,value},[],control.signal);
     message.text=[data.text,...(data.skipped||[]).map(s=>s.title+"："+s.reason)].filter(Boolean).join("\n");
-    if(data.undo?.rows?.length){
-      const existing=new Map((choice.undo?.rows || []).map(r=>[r.key,r]));
-      for(const r of data.undo.rows)existing.set(r.key,r);
-      choice.undo={...data.undo,rows:[...existing.values()]};
-    }
     if(message.study && data.skipped?.length)message.study.skipped=data.skipped.map(r=>r.key);
     if(data.results)message.results=data.results;
     if(data.updated)choice.updated=data.updated;
@@ -232,7 +259,7 @@ async function undoSubmit(ctx,session,plan){
 }
 function reviewUndo(ctx,session,message){
   const undo=message?.choice?.undo;
-  if(!undo?.rows?.length || message.choice.status!=="done" || session.archived || !session.messages.includes(message))return;
+  if(!undo?.rows?.length || message.choice.status==="running" || session.archived || !session.messages.includes(message))return;
   const libraryID=ctx.libraryID || ctx.parent.libraryID;
   if(undo.libraryID!==libraryID)return;
   const name=message.choice.value || undo.value;

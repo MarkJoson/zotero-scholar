@@ -113,6 +113,33 @@
   }
   S.locatePaper=(ctx,row)=>ctx.win.ZoteroPane.selectItem(resolve(ctx,row).id);
 
+  S.openDuplicates=async ctx=>{
+    const view=ctx.win.ZoteroPane?.collectionsView;
+    if(!ctx.libraryID || !view?.selectByID || await view.selectByID("D"+ctx.libraryID)===false)
+      throw Error("请在当前文库的左侧栏显示并打开“重复条目”，在 Zotero 中核对疑似重复项。");
+  };
+  // Creation is an explicit option in the confirmation form. Never infer
+  // permission to create a collection from a missing or ambiguous name.
+  async function createFolder(libraryID,value,targets){
+    if(!S.validCatalogValue(value))throw Error("请输入有效的分类名称。");
+    let folder;
+    await Zotero.DB.executeTransaction(async()=>{
+      if(!Zotero.Libraries.get(libraryID)?.editable)throw Error("文库只读，无法新建分类。");
+      if(!targets.some(row=>{
+        const item=Zotero.Items.getByLibraryAndKey(libraryID,row.key);
+        return item && !item.deleted && item.libraryID===libraryID && item.isRegularItem() &&
+          item.isEditable() && title(item)===row.title;
+      }))throw Error("没有可写入的文献，未创建分类。");
+      if(Zotero.Collections.getByLibrary(libraryID,true)
+          .some(c=>!c.deleted && !c.parentID && c.name.trim()===value))
+        throw Error("根目录已有同名分类，请核对后选择已有分类。");
+      folder=new Zotero.Collection();
+      folder.libraryID=libraryID;
+      folder.name=value;
+      await folder.save();
+    });
+    return folder;
+  }
   const folderGroup=(libraryID,folder,value)=>{
     const group=Zotero.Collections.get(folder);
     return group && !group.deleted && group.name===value && group.libraryID===libraryID ? group : null;
@@ -127,7 +154,7 @@
         const item=Zotero.Items.getByLibraryAndKey(libraryID,row.key);
         const reason=!item || !item.isRegularItem() || item.deleted?"未找到":
           item.libraryID!==libraryID?"文库不匹配":title(item)!==row.title?"标题已变化":
-          !item.isEditable()?"只读":!tag && !folderGroup(libraryID,folder,value)?"分类已变化":
+          !item.isEditable() || Zotero.Libraries?.get(libraryID)?.editable===false?"只读":!tag && !folderGroup(libraryID,folder,value)?"分类已变化":
           remove && (!row.stamp || stampKey(row.stamp)!==stampKey(stampOf(item)))?"条目已改变":"";
         if(reason){result={reason};return;}
         const member=()=>tag?item.hasTag(value):item.inCollection(folder);
@@ -150,27 +177,30 @@
       return {reason:"保存失败"};
     }
   }
-  S.applyCatalog=async(libraryID,{kind,targets,folder,value})=>{
+  S.applyCatalog=async(libraryID,{kind,targets,folder,value,create=false,onReceipt})=>{
     if(!["tag","folder"].includes(kind) || !targets.length)throw Error("请选择需要更新的文献。");
     const tag=kind==="tag";
     if(tag && !S.validCatalogValue(value))throw Error("请填写有效标签。");
     let undoFolder;
     if(!tag){
-      const group=folderGroup(libraryID,folder,value);
+      const group=create?await createFolder(libraryID,value,targets):folderGroup(libraryID,folder,value);
       if(!group)throw Error("分类已变化，请重新选择。");
       undoFolder=group.id;
     }
     const updated=[],skipped=[],rows=[];
+    const undo={libraryID,kind,value,folder:tag?null:undoFolder,rows};
+    if(create)await onReceipt?.(undo);
     for(const row of targets){
       const saved=await commitItem(libraryID,row,{kind,folder:undoFolder,value});
       if(!saved)continue;
       if(saved.reason){skipped.push({key:row.key,title:row.title,reason:saved.reason});continue;}
       updated.push(saved.key);
       rows.push(saved);
+      await onReceipt?.(undo);
     }
-    const undo={libraryID,kind,value,folder:tag?null:undoFolder,rows};
     let text=updated.length?"已更新 "+updated.length+" 篇":skipped.length?"未更新任何文献":"已全部包含，无需修改";
     if(skipped.length)text+="，跳过 "+skipped.length+" 篇";
+    if(create)text="已新建分类「"+value+"」 · "+text+"。撤销归类会保留新分类。";
     return {updated,skipped,undo,text};
   };
   const stampOf=item=>({title:title(item),version:item.version,dateModified:item.dateModified,

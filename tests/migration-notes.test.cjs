@@ -60,14 +60,14 @@ function setup(shared=false){
     n.setTags([{tag:"理论",type:0}]);await n.save();return n;
   }
   const S={pdfLink:(p,i)=>"zotero://open-pdf/library/items/"+p.key+"?page="+(i+1)};
-  vm.runInNewContext(fs.readFileSync("plugin/src/migration-notes.js","utf8"),{Scholar:S,Zotero,DOMParser,URL});
+  for(const name of ["changes","migration-notes"])vm.runInNewContext(fs.readFileSync("plugin/src/"+name+".js","utf8"),{Scholar:S,Zotero,DOMParser,URL});
   const links=new Map([["OLD",{key:"NEW",parentID:dst.id,annotationPosition:'{"pageIndex":8,"rects":[[1,2,4,5]]}',
     annotationColor:"#ff00ff",annotationPageLabel:"ix"}]]);
   const plan=(from=src,to=dst)=>S.migrationNotes.plan(from,to);
   const apply=c=>S.migrationNotes.apply(c,src,dst,links);
   const embedded=p=>encodeURIComponent(JSON.stringify({attachmentURI:Zotero.URI.getItemURI(p),annotationKey:"OLD",
     position:{pageIndex:3},citationItem:{locator:"iv"}}));
-  return {src,dst,note,images,editors,links,embedded,plan,apply,undo:S.migrationNotes.undo,link:S.pdfLink};
+  return {src,dst,note,images,editors,links,embedded,plan,apply,undo:S.migrationNotes.undo,link:S.pdfLink,Zotero};
 }
 
 test("跨条目保留文字、标签、Better Notes 链接，重定位批注并保留无法推断的旧页码",async()=>{
@@ -139,4 +139,21 @@ test("内嵌图片每份复制一次，图片失效则事务回滚",async()=>{
   images[0].fileExists=async()=>true;
   const copy=await apply(c);
   assert.equal(images.length,2);assert.equal(copy.getNote(),('<img data-attachment-key="'+images[1].key+'">').repeat(2));
+});
+
+test("V10 Better Notes drafts block stale copies and rollback while editors are active",async()=>{
+  const f=setup();
+  const source=await f.note("original"),[card]=await f.plan();
+  let editing=source;
+  f.Zotero.BetterNotes={api:{editor:{getEditorInstance:id=>id===editing?.id?{}:null}}};
+  await assert.rejects(f.apply(card),/正在编辑/);
+  assert.deepEqual(f.dst.parentItem.getNotes(),[]);
+  editing=null;
+  const copy=await f.apply(card);
+  editing=copy;
+  await assert.rejects(f.undo(copy),/正在编辑/);
+  assert.ok(!copy.deleted);
+  editing=null;
+  await f.undo(copy);
+  assert.ok(copy.deleted);
 });
