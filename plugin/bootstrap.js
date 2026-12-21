@@ -11,12 +11,22 @@ async function startup({ id, rootURI, version }) {
   }
   const {Sqlite}=ChromeUtils.importESModule("resource://gre/modules/Sqlite.sys.mjs");
   const path=PathUtils.join(Zotero.Profile.dir,"scholar-v3.sqlite");
-  const db=await Scholar.core.openJournal(()=>Sqlite.openConnection({path}));
+  // The host can begin quitting while the initial database read is still
+  // pending, before it has registered our extension shutdown callback.
+  let closing;
+  const ready=Scholar.core.openJournal(()=>Sqlite.openConnection({path})).then(db=>
+    Scholar.store.init(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json"),db));
+  const close=()=>closing ||= ready.catch(()=>{}).then(()=>Scholar.store.close());
+  Sqlite.shutdown.addBlocker("Scholar: finish pending writes",close);
+  Scholar.closeStore=async()=>{
+    try { await close(); }
+    finally { Sqlite.shutdown.removeBlocker(close); }
+  };
   try {
-    await Scholar.store.init(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json"),db);
-    Scholar.start();
+    await ready;
+    if(!closing)Scholar.start();
   } catch(error) {
-    await Scholar.store.close();
+    await Scholar.closeStore();
     throw error;
   }
 }
@@ -32,6 +42,6 @@ async function shutdown() {
     await Scholar.runtime?.stop();
     await Scholar.stopManaged?.();
   } finally {
-    await Scholar.store?.close();
+    await Scholar.closeStore?.();
   }
 }

@@ -13,7 +13,7 @@ async function startup(){
     }
   }}};
   const {Scholar,startup}=new Function("Services","PathUtils","Zotero","ChromeUtils",
-    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}},{importESModule:()=>({Sqlite:{openConnection:()=>({execute(){}})}})});
+    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}},{importESModule:()=>({Sqlite:{shutdown:{addBlocker(){},removeBlocker(){}},openConnection:()=>({execute(){}})}})});
   Scholar.core=require("./core.cjs");
   await startup({id:"test",rootURI:"plugin/"});
   return Scholar;
@@ -106,4 +106,26 @@ test("deduplication is owned by the registered operation, never its name",async(
     assert.equal((await turn.invoke(name,{},{save:false})).counter,first.counter+1);
   }
   assert.ok(!(await A.bindTools("reader").invoke("mutable_read",{},{save:true,meta:{a:1,b:2}})).reused);
+});
+
+test("V14 quit during initial SQLite read closes once without mounting UI",async()=>{
+  let finish,blocker,started=0,closed=0;
+  const opening=new Promise(resolve=>{finish=resolve;});
+  const client={
+    addBlocker(name,callback){assert.match(name,/Scholar/);blocker=callback;},
+    removeBlocker(callback){assert.equal(callback,blocker);}
+  };
+  const Sqlite={shutdown:client,openConnection:()=>opening};
+  const host=new Function("ChromeUtils","Services","PathUtils","Zotero",
+    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup,shutdown};")(
+    {importESModule:()=>({Sqlite})},{scriptloader:{loadSubScriptWithOptions(){}}},path,{Profile:{dir:"."}});
+  let journal;
+  Object.assign(host.Scholar,{core:require("./core.cjs"),start(){started++;},
+    store:{async init(_,db){journal=db;},async close(){await journal.close();}}});
+  const ready=host.startup({id:"fixture",version:"3.0.0",rootURI:"."});
+  const earlyQuit=blocker();
+  finish({async execute(){},async close(){closed++;}});
+  await Promise.all([ready,earlyQuit,host.shutdown()]);
+  assert.equal(closed,1);
+  assert.equal(started,0);
 });
