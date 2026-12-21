@@ -12,8 +12,8 @@ async function startup(){
       Scholar.start=()=>{};
     }
   }}};
-  const {Scholar,startup}=new Function("Services","PathUtils","Zotero",
-    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}});
+  const {Scholar,startup}=new Function("Services","PathUtils","Zotero","ChromeUtils",
+    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}},{importESModule:()=>({Sqlite:{openConnection:()=>({execute(){}})}})});
   Scholar.core=require("./core.cjs");
   await startup({id:"test",rootURI:"plugin/"});
   return Scholar;

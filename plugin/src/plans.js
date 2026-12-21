@@ -23,11 +23,7 @@ const done=p=>p.state==="done" || p.state==="skipped";
 const copy=value=>JSON.parse(JSON.stringify(value));
 const waiting=new WeakMap(),extras=new Map();
 function event(plan,type,fields={}){
-  if(S.core)S.core.appendEvent(plan,type,fields,Date.now());
-  else {
-  const seq=++plan.seq;
-  plan.events.push({seq,type,at:Date.now(),run:plan.runs.length,version:plan.version,...fields});
-  }
+  S.core.appendEvent(plan,type,fields,Date.now());
   S.store.touch();
 }
 function init(session,message,custom){
@@ -58,7 +54,7 @@ function overlay(session,message,steps){
     if(anchor)merged.push(anchor);
   }
   if(merged.length!==steps.length+p.phases.length)throw Error("未找到附加步骤的位置，请检查所选任务类型。");
-  S.planGraph.validate(merged);
+  S.core.planGraph.validate(merged);
   p.phases=merged;
   event(p,"plan.instantiated",{phases:copy(merged)});
 }
@@ -181,7 +177,7 @@ function edit(session,message,version,op){
   if(op.executor==="tool" && !current?.native && !op.tool && !current?.tool)op.tool="ls";
   if(op.tool && p.template && !p.template.startsWith("custom.") && !["ls","read","grep","catalog"].includes(op.tool))
     throw Error("内置任务内请使用资料工具。");
-  const next=S.planGraph.edit(p.phases,op);
+  const next=S.core.planGraph.edit(p.phases,op);
   const changed=next.find(row=>row.id===op.id);
   if(changed?.native && ["skip","complete"].includes(op.action)){
     changed.override=true;
@@ -201,7 +197,7 @@ function edit(session,message,version,op){
   return p;
 }
 function createCustom(ctx,session,opts){
-  S.planGraph.validate(opts.phases);
+  S.core.planGraph.validate(opts.phases);
   if(session.pending)S.store.promote(ctx.key,session);
   if(!session.messages.length)session.title=opts.title;
   const study={kind:"custom",id:id(),title:opts.title,library:ctx.libraryID || ctx.parent?.libraryID,
@@ -243,7 +239,8 @@ async function boundary(job,step){
     const before=step==="end"?p.phases:p.phases.slice(0,p.phases.findIndex(q=>q.id===step));
     const pending=p.phases.filter(q=>!q.native && !done(q) && (q.parentId===step || before.includes(q)));
     if(!pending.length)return;
-    const q=pending.find(q=>S.planGraph.validate(p.phases).ready(q.id));
+    const {ready}=S.core.planGraph.validate(p.phases);
+    const q=pending.find(q=>ready(q.id));
     if(!q){
       if((step==="end" || step==="publish") && !job.message.study.stages?.some(s=>s.state==="choice"))throw Error("附加步骤尚有未满足的依赖。");
       return;

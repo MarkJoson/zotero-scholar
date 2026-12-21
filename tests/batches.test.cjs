@@ -198,12 +198,13 @@ test("a cross-paper batch launched from a reader binds each child to its own pro
 // Only the host items and upstream work are simulated.
 function pipeline(){
   const env=fixture(),{S,Zotero,jobs,items,margins,ctx}=env;
+  S.core=require("./core.cjs");
   ctx.win.AbortController=AbortController;
   const plans=new Map();
   S.store.plans=()=>plans;
   S.refreshStudySessions=()=>{};
   S.revisions.publishing=()=>false;
-  for(const file of ["agents","study","plan-graph","plans","tasks","usage","translator"])
+  for(const file of ["agents","study","plans","tasks","usage","translator"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S,Zotero);
   S.arxivID=p=>p.arxiv;
   S.capacity.estimate=async()=>({});

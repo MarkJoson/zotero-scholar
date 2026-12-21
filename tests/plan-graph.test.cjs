@@ -1,8 +1,7 @@
 const test=require('node:test');
-const assert=require('node:assert/strict'),fs=require('node:fs');
-const S={};
-new Function('Scholar',fs.readFileSync('plugin/src/plan-graph.js','utf8'))(S);
-const applyPlanEdit=S.planGraph.edit;
+const assert=require('node:assert/strict');
+const {planGraph}=require('./core.cjs');
+const applyPlanEdit=planGraph.edit;
 
 const mk = (id, state = 'pending', extra = {}) => ({
   id, title: id, state, parentId: null, dependsOn: [],
@@ -174,7 +173,42 @@ test('reopening invalidates downstream work, including dependents of the parent,
     mk('B','done',{parentId:'check'}),mk('publish','done',{dependsOn:['check']})],
     {action:'reopen',id:'A'});
   assert.deepEqual(out.map(p=>p.state),['invalid','pending','done','invalid']);
-  assert.deepEqual(S.planGraph.schedule(out).ready,['A']);
+  assert.deepEqual(planGraph.schedule(out).ready,['A']);
   assert.throws(()=>applyPlanEdit(out,{action:'start',id:'publish'}));
   assert.throws(()=>applyPlanEdit(out,{action:'update',id:'A',dependsOn:['publish']}),/循环/);
+});
+
+test('validation combines hierarchy and dependency edges, including duplicate references',()=>{
+  const phases=[
+    mk('group','pending',{dependsOn:['child','child']}),
+    mk('child','done',{parentId:'group'}),
+    mk('current','running'),mk('waiting','waiting'),mk('dropped','skipped'),
+    mk('consumer','pending',{dependsOn:['current']}),
+  ];
+  assert.deepEqual(planGraph.schedule(phases),{
+    ready:['group'],active:['current'],blocked:['waiting','consumer'],done:1,skipped:1,total:6
+  });
+  assert.throws(()=>planGraph.validate([...phases,mk('other','pending',{parentId:'group',dependsOn:['group']})]),/循环/);
+  assert.throws(()=>planGraph.validate([mk('a'),mk('a')]),/重复/);
+  assert.throws(()=>planGraph.validate([{id:'a',dependsOn:'b'},{id:'b'}]),/列表/);
+});
+
+test('invalid edits and downstream running phases leave the original plan intact',()=>{
+  const phases=[mk('A','done',{summary:'ok'}),mk('B','running',{dependsOn:['A']})];
+  const original=structuredClone(phases);
+  for(const op of [
+    {action:'reopen'}, {action:'update',dependsOn:'B'}, {action:'update',instruction:{}},
+    {action:'move',after:false}, {action:'skip',reason:{}}, {action:['start']},
+  ])assert.throws(()=>applyPlanEdit(phases,{id:'A',...op}));
+  assert.deepEqual(phases,original);
+});
+
+test('deep nested groups validate and reopen without exhausting the call stack',()=>{
+  const groups=Array.from({length:12000},(_,i)=>mk(String(i),'done',{parentId:i?String(i-1):null,summary:'previous'}));
+  const updated=applyPlanEdit(groups,{action:'reopen',id:'0'});
+  assert.equal(updated[0].state,'pending');
+  assert.equal(updated.at(-1).state,'invalid');
+  assert.ok(updated.every(row=>!Object.hasOwn(row,'summary')));
+  assert.deepEqual(planGraph.schedule(updated).ready,[groups.at(-1).id]);
+  assert.ok(groups.every(p=>p.state==='done' && p.summary==='previous'));
 });

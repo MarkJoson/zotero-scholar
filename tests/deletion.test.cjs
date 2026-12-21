@@ -36,19 +36,22 @@ function fixture(){
     File:{pathToFile:f=>({isSymlink:()=>f.endsWith("012345678901234568")})}};
   new Function("Scholar","Zotero","PathUtils","IOUtils",code)(S,Zotero,
     {parent:path.dirname,join:path.join,filename:path.basename},io);
-  async function dialog(){
-    await S.confirmDeletion(ctx,{top:100,bottom:150,right:400},session,message);
+  async function dialog(whole=false){
+    await S.confirmDeletion(ctx,{top:100,bottom:150,right:400},session,whole?undefined:message);
     const popup=root.children.at(-1);
     const walk=n=>[n,...n.children.flatMap(walk)];
     const all=walk(popup),inputs=all.filter(n=>n.tag==="input"),confirm=all.find(n=>n.className==="zs-delete-confirm");
     assert.equal(confirm.disabled,false);
-    return {inputs,async erase(){
-      for(const input of inputs)input.checked=true;
+    return {inputs,all,popup,confirm,async erase(names){
+      for(const input of inputs){
+        input.checked=names?names.includes(input.name):true;
+        input.onchange?.();
+      }
       await confirm.onclick();
       assert.equal(popup.open,false,all.find(n=>n.textContent?.startsWith("任务"))?.textContent);
     }};
   }
-  return {info,session,message,sessions,mirror,pdfs,trash,removed,purged,requests,files,cacheFile,plans,dialog};
+  return {S,ctx,Zotero,io,info,session,message,sessions,mirror,pdfs,trash,removed,purged,requests,files,cacheFile,plans,dialog};
 }
 test("deleting the original only clears resources exclusive to it, including older revisions",async()=>{
   const f=fixture();
@@ -90,4 +93,93 @@ test("a new reference or moved attachment while the dialog is open is protected"
   await d.erase();
   assert.deepEqual(f.trash,[]);
   assert.deepEqual(f.purged,["2310.09971v4"]);
+});
+
+test("M8 removing chat keeps only owned tasks, linked previews, task costs and references after restart",async()=>{
+  const f=fixture(),{S,Zotero,io,session,message,info,ctx}=f;
+  S.core=require("./core.cjs");
+  let saved;
+  Object.assign(io,{exists:p=>p==="store"?!!saved:true,readUTF8:()=>saved,writeUTF8:(_,data)=>{saved=data;}});
+  for(const name of ["usage","store","task-hub"])
+    new Function("Scholar","Zotero","IOUtils",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,Zotero,io);
+  await S.store.init("store");
+  const project=S.store.liveProject(ctx.key);
+  Object.assign(session,{backend:"opencode",status:"idle",title:"private chat",draft:"secret draft",
+    endpoint:"managed:model",remoteId:"ses_private",remoteIds:["ses_private"],effort:"high"});
+  project.sessions.push(session);project.active=session.id;
+  S.store.book.bind(session.id,message);
+  Object.assign(info,{title:"task",status:"已完成"});
+  const linked={batchNote:info.id,text:"preview"};
+  session.messages.unshift({role:"user",text:"private question"},{role:"assistant",text:"private answer"});
+  session.messages.push(linked,{study:{id:"fork",forkOwner:"elsewhere"}});
+  const plan={owner:session.id,id:info.id,seq:0,events:[],runs:[],phases:[]};
+  S.store.plans().set("user/job",plan);
+  S.store.research("batches").groups=[{rows:[{job:info.id,session:session.id}]}];
+  S.usage.record(session,"full",{total_tokens:60},S.usage.attribution(info));
+  S.usage.record(session,"chat",{total_tokens:140});
+  const d=await f.dialog(true);
+  assert.ok(d.inputs.find(i=>i.name==="tasks" && !i.checked));
+  assert.ok(d.inputs.find(i=>i.name==="pdf").disabled);
+  await d.erase([]);
+  assert.deepEqual([...f.trash,...f.removed,...f.purged,...f.requests],[]);
+  assert.equal(S.store.plans().get("user/job"),plan);
+  assert.deepEqual(session.messages,[message,linked]);
+  assert.equal(session.messages[0].study,info);
+  assert.doesNotMatch(saved,/private|secret draft|elsewhere/);
+  await S.store.init("store");
+  const [retained]=S.store.liveProject(ctx.key).sessions;
+  assert.equal(retained.id,"user");
+  assert.match(retained.title,/保留任务/);
+  assert.equal(retained.draft,"");
+  assert.equal(retained.remoteId,null);
+  assert.equal(retained.usage.full.total,60);
+  assert.equal(retained.usage.chat,undefined);
+  assert.equal(Object.keys(retained.usage.full.calls).length,1);
+  assert.equal(S.store.plans().get("user/job").owner,retained.id);
+  assert.equal(S.store.research("batches").groups[0].rows[0].session,retained.id);
+  S.studyJob=()=>null;S.tasks={labels:{full:"全文翻译"}};
+  const [row]=S.taskHub.rows(S.store.liveProject(ctx.key));
+  assert.equal(row.message.study.id,"job");
+  assert.equal(row.message.study.repairBinding.session,"mirror");
+});
+test("M8 deleting associated tasks and trashing PDFs require separate selections",async()=>{
+  const f=fixture();
+  f.S.store.remove=(key,id)=>{
+    assert.equal(id,f.session.id);
+    f.sessions.splice(f.sessions.indexOf(f.session),1);return true;
+  };
+  const d=await f.dialog(true);
+  const tasks=d.inputs.find(i=>i.name==="tasks"),pdf=d.inputs.find(i=>i.name==="pdf");
+  tasks.checked=true;tasks.onchange();
+  assert.ok(!pdf.disabled);
+  pdf.checked=true;
+  tasks.checked=false;tasks.onchange();
+  assert.ok(pdf.disabled && !pdf.checked);
+  await d.erase(["tasks"]);
+  assert.deepEqual(f.sessions,[f.mirror]);
+  assert.equal(f.plans.size,0);
+  assert.deepEqual([...f.trash,...f.removed,...f.requests],[]);
+});
+test("M8 new tasks appearing after inspection cannot be silently erased",async()=>{
+  const f=fixture(),d=await f.dialog(true);
+  f.session.messages.push({study:{id:"new"}});
+  await d.confirm.onclick();
+  assert.equal(d.popup.open,true);
+  assert.ok(d.all.some(n=>n.textContent?.includes("任务已更新")));
+  assert.equal(f.plans.size,1);
+});
+test("M7 only a local TeX source with an exact digest may identify its cache directory",async()=>{
+  for(const [mode,item,ok] of [["tex","local-"+"c".repeat(64),true],["pdf","local-"+"b".repeat(64),false],
+      ["tex","local-"+"b".repeat(63),false],["tex","local-"+"b".repeat(64)+"/..",false]]){
+    const f=fixture();
+    Object.assign(f.info,{arxiv:undefined,mode,item});
+    let calls=0;
+    f.S.translationDirectory=(parent,id,file)=>{
+      calls++;
+      assert.equal(file.key,item);return "/mock/cache/one";
+    };
+    const d=await f.dialog();
+    assert.equal(calls>0,ok);
+    assert.equal(d.inputs.find(i=>i.name==="cache").disabled,!ok);
+  }
 });

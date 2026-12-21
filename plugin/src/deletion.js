@@ -122,7 +122,8 @@ async function removeRemote(win,remotes,available){
 function checkTarget(ctx,session,message,plan){
   if(!S.store.liveProject(ctx.key).sessions.includes(session) ||
     (message && !session.messages.includes(message)))throw Error("记录已变更，请重新打开。");
-  if(plan.receipts.some((m,i)=>!session.messages.includes(m) || plan.studies[i]!==m.study))
+  if(!message && session.messages.filter(m=>m.study).length!==plan.receipts.length ||
+      plan.receipts.some((m,i)=>!session.messages.includes(m) || plan.studies[i]!==m.study))
     throw Error("任务已更新，请重新选择要删除的记录。");
   if(message?S.studyBusy(message):session.status==="running" || S.studyActive(session.id) || plan.receipts.some(m=>S.studyBusy(m)))
     throw Error("请先停止运行中的任务。");
@@ -130,10 +131,42 @@ function checkTarget(ctx,session,message,plan){
     if(other.status==="running" && ids(other).some(id=>plan.remotes.has(id)))throw Error("关联的 OpenCode 会话正在运行。");
   }
 }
+// TaskBook, batch rows, plans and external references use the owner ID.
+// Retain that identity while discarding the transcript and its remote binding.
+function retainTasks(session,owned){
+  const taskIds=new Set(owned.map(m=>m.study.id));
+  const messages=session.messages.filter(m=>owned.includes(m) || taskIds.has(m.batchNote));
+  const totals={};
+  for(const m of owned){
+    for(const bucket of m.study.costs || []){
+      for(const [kind,usage] of Object.entries(S.usage?.normalize(bucket.usage,false) || {})){
+        const sum=totals[kind] ||= {};
+        for(const [field,n] of Object.entries(usage))sum[field]=(sum[field] || 0)+n;
+      }
+    }
+  }
+  for(const [kind,row] of Object.entries(totals)){
+    row.calls=Object.fromEntries(Object.entries(session.usage?.[kind]?.calls || {})
+      .filter(([,call])=>taskIds.has(call.task)));
+  }
+  const {id,backend,effort}=session;
+  const title="保留任务 · "+(owned.length===1?owned[0].study.title || owned[0].study.id:owned.length+" 项");
+  for(const key of Object.keys(session))delete session[key];
+  Object.assign(session,{id,title,backend,effort,messages,status:"idle",archived:false,draft:"",
+    remoteId:null,remoteIds:[],endpoint:null});
+  if(Object.keys(totals).length)session.usage=totals;
+}
+function conversationRemotes(session,owned){
+  const retained=new Set(owned.flatMap(m=>ids(m.study)));
+  return new Set(managed(session)?ids(session).filter(id=>!retained.has(id)):[]);
+}
 async function erase(ctx,session,message,plan,checked){
+  const keep=!message && !checked.tasks?plan.receipts.filter(m=>!m.study.forkOwner):[];
+  const cleanup=keep.length?{...plan,attachments:new Map(),caches:new Set(),
+    remotes:conversationRemotes(session,keep),studies:[],receipts:[]}:plan;
   const available=()=>{
     checkTarget(ctx,session,message,plan);
-    return unshared(session,plan);
+    return unshared(session,cleanup);
   };
   const selected=available();
   if(checked.oc && selected.remotes.size)
@@ -158,8 +191,10 @@ async function erase(ctx,session,message,plan,checked){
   }
   checkTarget(ctx,session,message,plan);
   if(message)session.messages.splice(session.messages.indexOf(message),1);
+  else if(keep.length)retainTasks(session,keep);
   else if(!S.store.remove(ctx.key,session.id))throw Error("会话已变更，请重试。");
   for(const m of plan.receipts){
+    if(keep.includes(m))continue;
     S.forgetStudy(m);
     S.store.book?.drop(m);
     S.store.plans?.().delete(session.id+"/"+m.study.id);
@@ -230,10 +265,36 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
       catch{unreadable=true;plan.caches.delete(dir);}
     }
     if(!pop.open)return;
+    const owned=plan.receipts.filter(m=>!m.study.forkOwner);
+    const taskIds=new Set(owned.map(m=>m.study.id));
+    if(!message && owned.length){
+      note.textContent="删除对话内容与草稿。默认保留任务、计划和成果，可从项目任务列表打开。";
+      option("tasks","同时删除关联任务",owned.length,"勾选后可另选清理译文附件、缓存和任务的 OpenCode 记录");
+    }
+    if(owned.length){
+      const references=S.store.allSessions().filter(other=>other!==session && other.messages.some(m=>
+        taskIds.has(m.study?.id) || taskIds.has(m.editionRef?.id) || taskIds.has(m.revisionRef?.id) ||
+        taskIds.has(m.parentTask) || taskIds.has(m.study?.batchParent)));
+      if(references.length)options.append(el("div","引用会话 · "+references.map(s=>s.title || s.id).join("、")));
+      const outputs=new Set(owned.flatMap(m=>results(m.study)));
+      if(outputs.size)options.append(el("div","关联译稿 · "+[...outputs].join("、")));
+    }
     option("pdf","译文附件",plan.attachments.size,"中文 PDF 及其批注移入 Zotero 回收站，保留原文");
     option("cache","翻译缓存",translations,"清除译稿、编译文件和翻译进度，保留原文和源码");
     option("raw","arXiv 原文与源码",originals,"清除本条目和同版本的共享下载缓存，其他条目的副本保留");
     option("oc","OpenCode 记录",plan.remotes.size,"永久删除关联的托管会话，保留其他会话的本地消息");
+    if(inputs.tasks){
+      const ownRemotes=conversationRemotes(session,owned);
+      const availability={pdf:plan.attachments.size,cache:translations,raw:originals,oc:plan.remotes.size};
+      inputs.tasks.onchange=()=>{
+        for(const [name,count] of Object.entries(availability)){
+          const input=inputs[name];
+          input.disabled=inputs.tasks.checked?!count:name!=="oc" || !ownRemotes.size;
+          if(input.disabled || name==="oc")input.checked=false;
+        }
+      };
+      inputs.tasks.onchange();
+    }
     const {shared}=unshared(session,plan);
     status.textContent=shared?"其他任务也使用这些数据。勾选后仅清理未共享的资源，保留仍被引用的附件、缓存和会话。":"不勾选则仅删除本地"+(message?"任务记录。":"会话。");
     if(unreadable)status.append("无法读取的缓存将保留。");
@@ -244,7 +305,7 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
       confirm.disabled=cancel.disabled=true;
       confirm.textContent="正在删除…";
       const checked={};
-      for(const [name,input] of Object.entries(inputs)){checked[name]=input.checked;input.disabled=true;}
+      for(const [name,input] of Object.entries(inputs)){checked[name]=!input.disabled && !!input.checked;input.disabled=true;}
       try{await erase(ctx,session,message,plan,checked);pop.close();}
       catch(e){
         cancel.disabled=false;cancel.textContent="关闭";

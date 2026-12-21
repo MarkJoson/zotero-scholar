@@ -24,7 +24,7 @@ function fixture(){
       return "总结完成";
     }}
   };
-  for(const src of ["agents","events","plan-graph","plans","templates","template-ui"])
+  for(const src of ["agents","events","plans","templates","template-ui"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+src+".js","utf8"))(S,Zotero);
   const ctx={libraryID:1,key:"ITEM0001",win:{AbortController}};
   const session={id:"s",messages:[],backend:"chat"};

@@ -17,7 +17,8 @@
   const book = S.core && new S.core.TaskBook();
   let plans = new Map(), templates = [], research = {};
   let statePath = null;
-  let dirty = false;
+  let dirty = false, journal, records, migrationNotice = "";
+  const drafts = new Map();
   let debounceTimer = null;
   let queue = Promise.resolve();
 
@@ -284,7 +285,7 @@
     };
   }
 
-  function serializeState() {
+  function snapshot() {
     const projectsOut = {};
     projects.forEach(function (project, key) {
       const sessionsOut = [];
@@ -304,22 +305,27 @@
     for (const project of projects.values()) for (const session of project.sessions)
       for (const message of session.messages) if (message.study?.id) refs.add(session.id + "/" + message.study.id);
     const records = Array.from(plans).filter(([key]) => refs.has(key)).map(([,value]) => value);
-    return JSON.stringify({ version: VERSION, projects: projectsOut,
+    return { version: VERSION, projects: projectsOut,
       ...(Object.keys(research).length ? {research} : {}),
-      ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) });
+      ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) };
   }
 
-  // Snapshot only persisted fields. Serialize overlapping writes and let
-  // Gecko atomically replace the previous file after the temporary file is ready.
+  // Capture before awaiting I/O. Any intervening edit belongs to the next
+  // commit. A rejected transaction retries from live state, never a stale delta.
   function flush() {
     if (debounceTimer !== null) clearTimeout(debounceTimer);
     debounceTimer = null;
     queue = queue.catch(() => {}).then(async () => {
-      if (!dirty || !statePath) return;
+      if ((!dirty && !drafts.size) || !statePath) return;
+      const partial = !dirty && records;
+      const edits = Array.from(drafts.values());
+      drafts.clear();
       dirty = false;
       try {
+        if (partial && await records.drafts(edits)) return;
         S.columns?.refresh();
-        await IOUtils.writeUTF8(statePath, serializeState(), {
+        if (records) await records.save(snapshot());
+        else await IOUtils.writeUTF8(statePath, JSON.stringify(snapshot()), {
           tmpPath: statePath + ".tmp", flush: true
         });
       } catch (err) {
@@ -330,8 +336,28 @@
     return queue;
   }
 
+  async function close() {
+    try { await flush(); }
+    finally {
+      const db = journal;
+      statePath = null;
+      journal = records = null;
+      await db?.close();
+    }
+  }
+
+  function touchDraft(project, session) {
+    const id = session.pending ? null : session.id;
+    drafts.set(JSON.stringify([project,id]),{project,id,text:session.draft});
+    schedule();
+  }
+
   function touch() {
     dirty = true;
+    schedule();
+  }
+
+  function schedule() {
     if (debounceTimer === null) {
       const save = () => flush().catch(error => {
         if (typeof globalThis.Zotero?.logError === 'function') Zotero.logError(error);
@@ -343,7 +369,7 @@
     }
   }
 
-  async function init(path) {
+  async function init(path, database) {
     if (statePath) await flush();
     // Disarm writes even when re-opening the same file. A read or schema
     // failure must never let a later touch overwrite the damaged source.
@@ -352,9 +378,18 @@
         ['exists', 'readUTF8', 'writeUTF8'].some(name => typeof IOUtils[name] !== 'function')) {
       throw new Error('会话文件读写接口不可用，已停止写入。');
     }
-    const loaded = await IOUtils.exists(path);
-    let raw = {version: VERSION, projects: {}};
-    if (loaded) {
+    if (database) {
+      journal = database;
+      records = new S.core.Records(database);
+    }
+    drafts.clear();
+    const legacy = await IOUtils.exists(path);
+    const digest = records && legacy ? await IOUtils.computeHexDigest(path,"sha256") : null;
+    const opened = await records?.open(digest);
+    const loaded = !!opened?.state || legacy;
+    migrationNotice = opened?.changed ? "旧版会话文件已发生变化。当前使用 3.0 数据库，两边的改动已分别保留，未自动合并。" : "";
+    let raw = opened?.state || {version: VERSION, projects: {}};
+    if (!opened?.state && legacy) {
       const text = await IOUtils.readUTF8(path);
       try { raw = JSON.parse(text); }
       catch { throw new Error('无法解析会话文件，已保留原文件并停止写入。'); }
@@ -370,15 +405,24 @@
     for (const plan of Array.isArray(raw.plans) ? raw.plans : []) {
       if (!isPlainObject(plan) || !plan.owner || !plan.id || !Array.isArray(plan.phases) ||
           !Array.isArray(plan.events) || !Array.isArray(plan.runs) || !Number.isSafeInteger(plan.seq)) continue;
-      try { S.planGraph?.validate(plan.phases); } catch { continue; }
+      try { S.core?.planGraph?.validate(plan.phases); } catch { continue; }
       plans.set(plan.owner + "/" + plan.id, plan);
     }
     dirty = false;
-    if(S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
+    if(!records && S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
       await IOUtils.copy(path,path+".pre-plans",{noOverwrite:true});
     }
     book?.reset();
     S.plans?.recover(projects);
+    if (records && !opened.state) {
+      if (legacy && digest !== await IOUtils.computeHexDigest(path,"sha256"))
+        throw Error("导入时旧会话文件已变更，请重新启动。");
+      const first = snapshot();
+      const omitted = (raw.plans?.length || 0) - (first.plans?.length || 0);
+      if (omitted > 0) migrationNotice = omitted+" 条孤立或不兼容计划仍保存在旧文件中。";
+      await records.save(first);
+      dirty = false;
+    }
     statePath = path;
     if (recovered.count || dirty) touch();
     return {loaded, recovered: recovered.count};
@@ -602,7 +646,9 @@
   }
 
   S.store = {
-    book, init: init,
+    book, init, close, touchDraft,
+    readPersisted: () => records.read(),
+    get migrationNotice() {return migrationNotice;},
     research(key) {
       if (!isSafeKey(key) || Object.hasOwn(Object.prototype,key)) throw Error('研究数据键无效');
       if (!isPlainObject(research[key])) research[key] = {};

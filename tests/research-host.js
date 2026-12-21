@@ -194,7 +194,7 @@
        S.store.touch();
      }
      await S.store.flush();
-     const raw=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
+     const raw=await S.store.readPersisted();
      expect(Object.values(raw.research.focus.marks)[0].question===saved.question,"position persisted");
    }
  }catch(e){result=String(e)+"\n"+e.stack;}

@@ -1,7 +1,7 @@
 "use strict";
 const assert=require("node:assert/strict"), test=require("node:test");
 const fs=require("node:fs"), path=require("node:path");
-function fixture(core){
+function fixture(core=require("./core.cjs")){
   const files=new Map(),attachments=[],opens=[],calls=[];
   let next=0;
   const state={disconnect:true,edit:false,model:"one"};
@@ -54,7 +54,7 @@ function fixture(core){
         await accept({pdfReady:true,pages:1,issues:[]},{a:"修订"},{});
       }else job.reviewOnly=true;
     }};
-  for(const mod of ["store","agents","events","agent-turn","project","translation-agent","translation-stages","repair-policy","translation","revisions","tasks","study","plan-graph","plans"])
+  for(const mod of ["store","agents","events","agent-turn","project","translation-agent","translation-stages","repair-policy","translation","revisions","tasks","study","plans"])
     new Function("Scholar","Zotero","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/"+mod+".js","utf8"))(S,Zotero,chrome,path,io);
   ctx.session=S.store.createLive(ctx.key,"opencode","default");
   return {S,ctx,opts,files,state,attachments,opens,calls};

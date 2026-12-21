@@ -531,7 +531,7 @@
         }
         case "steer":return S.guidance.enqueue(session,value.id,value.text);
         case "unsteer":return S.guidance.cancel(session,value);
-        case "draft": session.draft = value; store.touch(); return;
+        case "draft": session.draft = value; store.touchDraft(ctx.key,session); return;
         case "effort": session.effort = value; break;
         case "page": {
           const internal = ctx.reader._internalReader;

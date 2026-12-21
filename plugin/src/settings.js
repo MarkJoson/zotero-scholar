@@ -191,6 +191,7 @@
     const saved=new Map(values), edited=new Set(), pending=new Map(), statuses=new Map();
     let current=eps.find(ep=>ep.id===routes[role]?.endpoint) || eps[0], closed=false;
     const dialog = S.dialog(win,"Scholar 设置","保存设置",(body,el,error)=>{
+      if(S.store?.migrationNotice)body.append(el("p",S.store.migrationNotice,"color:var(--zs-danger)"));
       const oc=state.openCode;
       let localOnly, maxRequestsInput, maxCharsInput;
       let invalid;

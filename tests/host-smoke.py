@@ -637,6 +637,11 @@ prefs = {
     "network.proxy.http": "127.0.0.1", "network.proxy.http_port": 1,
     "network.proxy.ssl": "127.0.0.1", "network.proxy.ssl_port": 1
 }
+if os.environ.get("SCHOLAR_TEST_CORE"):
+    legacy = {"version":1,"projects":{"legacy":{"active":"old","sessions":[
+        {"id":"old","backend":"chat","draft":"old draft","title":"legacy",
+         "messages":[{"role":"user","text":"legacy sample"}]}]}}}
+    (profile/"scholar-sessions.json").write_text(json.dumps(legacy))
 (profile/"user.js").write_text("".join(f'user_pref("{k}", {json.dumps(v)});\n' for k,v in prefs.items()))
 if len(sys.argv)>3:
     shutil.copyfile(sys.argv[3], ext/"Knowledge4Zotero@windingwind.com.xpi")

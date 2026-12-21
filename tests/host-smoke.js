@@ -197,7 +197,7 @@
       const pop=root.querySelector(".zs-delete-pop");
       await check(()=>pop?.open && (!pop.querySelector(".zs-delete-confirm").disabled || pop.querySelector('[role=status]').style.color.includes("danger")),"deletion popover ready");
       const inputs=[...pop.querySelectorAll("input")];
-      assert(inputs.length===4 && inputs.every(i=>!i.checked),"cleanup starts unchecked "+pop.textContent);
+      assert(inputs.length===4+Number(!!pop.querySelector('[name=tasks]')) && inputs.every(i=>!i.checked),"cleanup starts unchecked "+pop.textContent);
       return pop;
     };
     const remove=async(pop,...options)=>{
@@ -258,7 +258,7 @@
       await publicView.act("send","哪里出了问题？");
       assert(session.messages.at(-1).text.includes("中文 PDF 已入库") && !session.remoteId,"diagnose without API key");
       await shot("recovered");
-      await remove(await sessionPop(lib.root),"pdf","cache");
+      await remove(await sessionPop(lib.root),"tasks","pdf","cache");
       await Zotero.Items.trashTx(paper.id);
     }
     const standalone=new Zotero.Item("note");
@@ -1123,7 +1123,7 @@
       await S.plans.control(ctx,planSession,custom.message,"resume").done;
       assert(custom.message.study.status==="已完成","template completed");
       await S.store.flush();
-      const state=JSON.parse(await IOUtils.readUTF8(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")));
+      const state=await S.store.readPersisted();
       assert(state.plans.find(p=>p.id===receipt.job)?.runs.length===2,"independent task persisted");
       await Zotero.Items.trashTx(revision.id);
       await Zotero.Items.trashTx([translated.id,originals[0].id]);
@@ -1433,7 +1433,7 @@ Test MIME Title
     await S.store.flush();
     await S.store.init(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json"));
     assert(v.state().session.title === branch.title && v.state().session.messages.length===2, "recovered");
-    assert(await IOUtils.exists(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json")),"saved");
+    assert(await IOUtils.exists(PathUtils.join(Zotero.Profile.dir,"scholar-v3.sqlite")),"saved");
     const choiceSession=v.state().session;
     choiceSession.messages[1]={...first.messages[1],text:"MIME 数据库记录文件类型，应用程序可以据此选择打开文件的方式。"};
     await v.act("note",1);

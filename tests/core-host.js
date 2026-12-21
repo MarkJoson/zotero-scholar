@@ -18,6 +18,28 @@
    try{await db.commit(new Map([["bad",null]]),["id"]);}catch{failed=true;}
    if(!failed || (await db.read()).get("id")!=="one")throw Error("rollback");
    await db.close();
+   const legacy=PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json");
+   const store=Scholar.store;
+   const digest=()=>IOUtils.computeHexDigest(legacy,"sha256");
+   const original=await digest();
+   const old=store.liveProject("legacy").sessions[0];
+   if(old?.draft!=="old draft")throw Error("missing migrated draft");
+   await store.flush();
+   const samples=[];
+   for(let i=0;i<50;i++){
+     const start=win.performance.now();
+     old.draft="new draft "+i;
+     store.touchDraft("legacy",old);
+     await store.flush();
+     samples.push(win.performance.now()-start);
+   }
+   await store.init(legacy);
+   if(await digest()!==original || store.liveProject("legacy").sessions.length!==1 ||
+      store.liveProject("legacy").sessions[0].draft!=="new draft 49")throw Error("migration replay");
+   await IOUtils.writeUTF8(legacy,(await IOUtils.readUTF8(legacy))+" ");
+   await store.init(legacy);
+   if(!store.migrationNotice || store.liveProject("legacy").sessions[0].draft!=="new draft 49")throw Error("legacy divergence");
+   await IOUtils.writeUTF8(PathUtils.join(dir,"draft-times"),JSON.stringify(samples));
    Scholar.removeWindow(win);
    Scholar.addWindow(win);
    if(!Scholar.openLibrary(win))throw Error("mount");

@@ -42,7 +42,7 @@ function overlayFor(tool,steps){
     }
     return row;
   });
-  S.planGraph.validate([...builtins,...phases]);
+  S.core.planGraph.validate([...builtins,...phases]);
   return {phases};
 }
 // Never retain ids from a source plan. Preserve edges by re-numbering them.
@@ -66,7 +66,7 @@ function definition(title,steps){
     }
     return phase;
   });
-  S.planGraph.validate(phases);
+  S.core.planGraph.validate(phases);
   return {title:name,phases};
 }
 const list=()=>S.store.templates().map(t=>({id:t.id,title:t.title,version:t.version,
@@ -278,7 +278,7 @@ function launch(ctx,session,message,resuming){
         if(phases.every(finished)){
           info.status="已完成";info.phase="全部步骤已处理";break;
         }
-        const {ready}=S.planGraph.validate(phases);
+        const {ready}=S.core.planGraph.validate(phases);
         current=phases.find(p=>!finished(p) && ready(p.id));
         if(!current)throw Error("当前步骤的依赖不可满足，请调整计划。");
         if(current.executor==="user"){
