@@ -9,7 +9,8 @@ const owner=item=>item.parentItem || (item.parentID?Zotero.Items.get(item.parent
 const find=id=>S.store.taskEntry(id)?.message.study;
 function open(ref){
   const {libraryID,parentKey,attachmentKey}=ref;
-  const item=byKey(libraryID,attachmentKey),parent=byKey(libraryID,parentKey);
+  const item=attachmentKey && byKey(libraryID,attachmentKey);
+  const parent=pdf(item) && (parentKey?byKey(libraryID,parentKey):owner(item));
   if(!pdf(item) || item.libraryID!==libraryID || !parent || parent.deleted || parent.libraryID!==libraryID ||
       (item.parentID || item.id)!==parent.id)throw Error("目标 PDF 已移动或删除，请重新选择。");
   return {item,parent,title:title(parent)};
@@ -20,15 +21,21 @@ function accepted(info){
   const revision=S.revisions.adopted(info);
   if(info.revisions?.length && (!revision || revision.result!==info.result))return;
   const pdf=S.revisions.attachment(info,revision || info);
-  if(pdf)return {pdf,version:JSON.stringify([pdf.key,revision?.edition || info.edition])};
+  if(pdf){
+    const ref=translation(info,revision || {number:1,edition:info.edition,adopted:true,result:pdf.key});
+    return {pdf,version:JSON.stringify([pdf.key,ref.edition]),ref:{...ref,followAdopted:true}};
+  }
 }
 
-function describe(parent,item,info,revision,original){
+function translation(info,revision){
+  return {libraryID:info.library,parentKey:info.parent,attachmentKey:revision.result,title:info.title || info.parent,
+    taskId:info.id,version:revision.number,edition:revision.edition,adopted:!!revision.adopted,label:"中文稿 V"+revision.number};
+}
+
+function describe(parent,item,original){
   const ref={libraryID:parent.libraryID,parentKey:parent.key,attachmentKey:item.key,title:title(parent),
     label:original?"原稿":item.getField("title") || item.key};
   if(original)ref.original=true;
-  if(revision)Object.assign(ref,{taskId:info.id,version:revision.number,edition:revision.edition,
-    adopted:!!revision.adopted,label:"中文稿 V"+revision.number});
   return ref;
 }
 
@@ -44,7 +51,7 @@ function current(ref){
   if(info?.kind!=="full" || info.library!==ref.libraryID || info.parent!==ref.parentKey)return;
   const revision=versions(info).find(r=>r.adopted);
   const item=revision && S.revisions.attachment(info,revision);
-  if(item)return describe(byKey(ref.libraryID,ref.parentKey),item,info,revision);
+  if(item)return translation(info,revision);
 }
 function isCurrent(ref){
   if(!ref?.followAdopted)return true;
@@ -92,7 +99,7 @@ function resolve(ctx,session,request={},snapshot){
       for(const r of rows){
         const item=items.find(f=>f.key===r.result);
         if(!item)continue;
-        files.push(describe(parent,item,info,r));
+        files.push({...translation(info,r),title:title(parent)});
         known.add(item.key);
       }
       for(const item of items){
@@ -106,7 +113,7 @@ function resolve(ctx,session,request={},snapshot){
         published:rows.find(r=>r.adopted)?.result,versions:rows.map(r=>({number:r.number,published:r.result}))});
     }
     for(const item of items)if(!known.has(item.key))
-      files.push(describe(parent,item,null,null,sources.has(item.key)));
+      files.push(describe(parent,item,sources.has(item.key)));
   }
   return S.core.resolveDocument(lookup,files,translations);
 }

@@ -71,11 +71,15 @@ async function resolve(ctx,input){
     ready:!!(input && source && target && source.id!==target.id)};
 }
 function pair(ctx,a,b){
-  const id=library(ctx);
-  const get=key=>key && Zotero.Items.getByLibraryAndKey(id,key);
-  const source=get(keyOf(a)),target=get(keyOf(b));
-  if(!valid(id,source) || !valid(id,target) || !source.isPDFAttachment() || !target.isPDFAttachment() || source.id===target.id)
-    throw Error("请选择同一文库中两份不同的 PDF 附件。");
+  const libraryID=library(ctx);
+  const bind=(name,value)=>{
+    const attachmentKey=keyOf(value);
+    const parentKey=/^(?:papers|selected|collection)\/([a-z0-9]{8})\//i.exec(value)?.[1].toUpperCase();
+    try{return S.documents.open({libraryID,attachmentKey,parentKey}).item;}
+    catch{throw Error(name+" PDF 不存在、已移动或不在当前文库，请重新选择。");}
+  };
+  const source=bind("来源",a),target=bind("目标",b);
+  if(source.id===target.id)throw Error("请选择同一文库中两份不同的 PDF 附件。");
   return {source,target};
 }
 S.migrationFiles={library,selection,describe,label,search,parse,resolve,pair};

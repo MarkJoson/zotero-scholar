@@ -34,7 +34,7 @@ function fixture(data={},projects=new Map()){
       const info={id:id(),kind,library:1,parent:ctx.parent.key,status:"进行中",stage:"translate",stages:[]};
       const message={study:info};session.messages.push(message);
       let done;
-      const job={id:info.id,message,session,ctx,signal:new AbortController().signal,running:true,done:new Promise(resolve=>done=resolve),
+      const job={id:info.id,message,session,ctx,opts,signal:new AbortController().signal,running:true,done:new Promise(resolve=>done=resolve),
         finish(error,approved=true){
           this.running=false;
           this.error=error;
@@ -42,7 +42,7 @@ function fixture(data={},projects=new Map()){
           else if(kind==="full"){
             const pdf={id:id(),key:id(),parentID:ctx.parent.id,attachmentModificationTime:123};
             info.result=pdf.key;info.status=approved?"已完成":"待采用";
-            info.revisions=[{result:pdf.key,edition:id(),adopted:approved}];
+            info.revisions=[{number:1,result:pdf.key,edition:id(),adopted:approved}];
             items.set(pdf.key,pdf);
           }
           done();
@@ -53,6 +53,7 @@ function fixture(data={},projects=new Map()){
     }};
   new Function("Scholar","Zotero",fs.readFileSync("plugin/src/translation.js","utf8"))(S,Zotero);
   require("./operation-store.cjs")(S,ctx);
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/documents.js","utf8"))(S,Zotero);
   new Function("Scholar","Zotero",code)(S,Zotero);
   return {S,b:S.batches,ctx,origin,items,selection,jobs,controls,priorities,margins,projects,data,Zotero};
 }
@@ -122,6 +123,10 @@ test("dependent previews bind to adopted output, preserve old previews and exclu
   assert.equal(margins.length,1);
   const info=jobs[0].message.study;
   assert.equal(margins[0].ctx.item.key,info.result);
+  assert.equal(margins[0].opts.document.taskId,info.id);
+  assert.equal(margins[0].opts.document.edition,info.revisions[0].edition);
+  assert.equal(margins[0].opts.document.attachmentKey,info.result);
+  assert.equal(margins[0].opts.document.followAdopted,true);
   const bill={phase:"translate",round:1,usage:{full:{reported:1,total:105,missing:1}}};
   info.costs=[bill];
   margins[0].message.study.costs=[{...bill,phase:"draft"}];
@@ -588,4 +593,26 @@ test("a direct translation cancelled before its first seat can retry the same st
   assert.equal(S.plans.get(thread,message).runs.length,1);
   for(const job of jobs)job.finish();
   await Promise.all(jobs.map(j=>j.done));
+});
+test("a retained batch preview can write only to the pinned file after adopting a different edition",async()=>{
+  const {b,S,ctx,origin,jobs,margins,items,selection}=pipeline();
+  await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,1)),{margin:true});
+  await tick();
+  jobs[0].finish();
+  await tick();
+  const {thread,message}=jobs[0],preview=margins[0].message;
+  const pinned=preview.study.document,pdf=items.get(pinned.attachmentKey);
+  Object.assign(pdf,{libraryID:1,isPDFAttachment:()=>true});
+  assert.equal(pinned.followAdopted,true);
+  const next={id:999,key:"another",parentID:pdf.parentID};
+  items.set(next.key,next);
+  message.study.revisions[0].adopted=false;
+  message.study.revisions.push({result:next.key,adopted:true,edition:"v2",number:2});
+  message.study.result=next.key;
+  assert.throws(()=>b.validate(thread,preview),/已换版/);
+  S.tasks.keepVersion(preview);
+  b.validate(thread,preview);
+  assert.equal(preview.study.item,pdf.key);
+  pdf.deleted=true;
+  assert.throws(()=>b.validate(thread,preview),/已移动或删除/);
 });

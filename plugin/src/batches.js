@@ -130,13 +130,6 @@ function find(row){
   if(!message || message.study.library!==row.library || message.study.parent!==row.key)return {};
   return {session,message,info:message.study,job:S.studyJob(message)};
 }
-function accepted(info){
-  if(!info || !info.result || info.failed || info.waitingReason==="adoption")return;
-  const revision=S.revisions.adopted(info);
-  if(info.revisions?.length && (!revision || revision.result!==info.result))return;
-  const pdf=S.revisions.attachment(info,revision || info);
-  if(pdf)return {pdf,version:JSON.stringify([pdf.key,revision?.edition || info.edition])};
-}
 // Re-read the upstream receipt before applying a preview. Recompiling or
 // switching to an older adopted edition must not retarget a pending write.
 function validate(session,message){
@@ -144,14 +137,23 @@ function validate(session,message){
   if(!parent)return;
   const version=message.batchNote?message.version:message.study.batchVersion;
   const source=session?.messages.find(m=>m.study?.id===parent && m.study.kind==="full" && !m.study.forkOwner);
-  const output=accepted(source?.study);
+  const pinned=message.study?.document;
+  // Keeping a preview explicitly freezes it to its original published file.
+  // The active batch may already have a separate preview for a newer edition.
+  if(pinned?.followAdopted===false && source && session.messages.includes(message) &&
+      pinned.taskId===parent && pinned.attachmentKey===message.study.item &&
+      JSON.stringify([pinned.attachmentKey,pinned.edition])===version){
+    S.documents.open(pinned);
+    return;
+  }
+  const output=S.documents.accepted(source?.study);
   if(!output || output.version!==version || !session.messages.includes(message) ||
      message.study?.item && message.study.item!==output.pdf.key)
     throw Error("已换版，请更新预览");
 }
 function needs(row,group){
   if(!group.note && !group.margin)return false;
-  const output=accepted(find(row).info);
+  const output=S.documents.accepted(find(row).info);
   return !!output && (output.version!==row.version || group.note && !row.note || group.margin && !row.margin);
 }
 function status(row,group){
@@ -167,7 +169,7 @@ function status(row,group){
   if(active.has(row))return row.phase || "执行中";
   if(row.error && !info?.result)return "等待处理";
   if(needs(row,group))return "预览待更新";
-  if(info?.result && !accepted(info))return "请核对附件版本";
+  if(info?.result && !S.documents.accepted(info))return "请核对附件版本";
   if(info?.result)return "已入库";
   return info?.status || "待恢复";
 }
@@ -259,13 +261,13 @@ async function preview(ctx,output){
   return {text:"# "+ctx.title+"\n\n首页摘录\n"+p.text.slice(0,600)+" "+token,ref,token};
 }
 async function publishPreview(row){
-  const {session,info}=find(row),output=accepted(info);
+  const {session,info}=find(row),output=S.documents.accepted(info);
   if(!output || row.version!==output.version)throw Error("译稿已变化，请先更新预览。");
   const old=session.messages.findLast(m=>m.batchNote===row.job && m.version===row.version);
   if(old && (S.changeAvailable(old.changes[0]) || old.changes[0].status==="applied"))return;
   const {text,ref,token}=row.note;
   if(ref.attachmentKey!==output.pdf.key || ref.modified!==await output.pdf.attachmentModificationTime ||
-      accepted(find(row).info)?.version!==row.version)
+      S.documents.accepted(find(row).info)?.version!==row.version)
     throw Error("译稿已变化，请先更新预览。");
   const card=S.planChange(row.library,"propose_note",{action:"create",path:"papers/"+row.key+"/",text},
     new Map(),new Map([[token,ref]]));
@@ -308,7 +310,7 @@ async function execute(group,row,win,token){
   const valid=()=>!scheduler.closed && active.get(row)===token && row.state==="running" &&
     !ctx.session.archived && ctx.session.messages.includes(task);
   if(!valid())return;
-  const output=accepted(task.study);
+  const output=S.documents.accepted(task.study);
   if(!output){row.state="waiting";return;}
   if(output.version!==row.version){
     // A user may re-adopt an earlier edition. Reuse that edition's receipts.
@@ -321,7 +323,7 @@ async function execute(group,row,win,token){
     const prior=history.find(t=>t.version===output.version);
     row.version=output.version;row.note=prior?.note;row.margin=prior?.margin;
   }
-  const stillCurrent=()=>valid() && accepted(task.study)?.version===row.version;
+  const stillCurrent=()=>valid() && S.documents.accepted(task.study)?.version===row.version;
   if(group.note && !row.note){
     row.phase="准备笔记预览";refresh();
     const note=await preview(ctx,output);
@@ -330,7 +332,7 @@ async function execute(group,row,win,token){
   }
   if(group.margin && !row.margin && stillCurrent()){
     row.phase="生成旁注预览";refresh();
-    const job=S.startStudy({...ctx,item:output.pdf},"margin",{scope:"all"});
+    const job=S.startStudy({...ctx,item:output.pdf},"margin",{scope:"all",document:output.ref});
     token.job=job;admissions.set(job,token);
     job.message.study.batchParent=row.job;
     job.message.study.batchVersion=row.version;

@@ -20,7 +20,7 @@ function runtime(){
     const job={id:"job0",ctx,opts,kind};
     session.messages.push({study:{kind},job});return job;
   };
-  for(const file of ["agents","migration-files","migration-agent","study"])
+  for(const file of ["agents","documents","migration-files","migration-agent","study"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S,Zotero);
   return {src,dst,session,ctx,seen,S,make,selected};
 }
@@ -50,6 +50,7 @@ test("同名或多份附件时请求选择，明确附件键不扁平化到父�
 test("阅读 Agent 与本地命令走同一入口，拒绝同一附件、跨库或父条目键",()=>{
   const {S,ctx,session,src,dst}=runtime();
   const preview=(source,target)=>S.agents.delegate("migration_preview",{ctx,session},{source,target});
+  assert.match(preview("papers/PAPERBBB/SOURCEAA.txt",dst.key).error,/来源/);
   assert.ok(preview(src.key,src.key).error);assert.ok(preview(src.key,dst.parentItem.key).error);
   assert.equal(preview("papers/PAPERAAA/SOURCEAA.txt",dst.key).target,dst.key);
   dst.libraryID=2;
@@ -94,4 +95,16 @@ test("手动定位需要目标实际的唯一原句，只替换对应预览",asy
   assert.equal(job.cards[0].p,rows[1]);
   assert.ok(job.cards[0].checked);assert.equal(job.cards[0].number,1);
   assert.equal(job.cards[0].item,undefined);
+});
+test("迁移重试锁定来源和目标的原父条目，不跟随新选择或附件移动",()=>{
+  const {S,ctx,session,src,dst,selected}=runtime();
+  const info={kind:"migration",item:src.key,target:dst.key,snapshot:{files:[{parent:src.parentID},{parent:dst.parentID}]}};
+  const retry=()=>S.agents.task("migration").restart({ctx,session,message:{study:info},info});
+  selected.length=0;
+  const job=retry();
+  assert.equal(job.ctx.item,src);
+  assert.equal(job.opts.target,dst);
+  dst.parentItem=src.parentItem;
+  dst.parentID=src.parentID;
+  assert.throws(retry,/已移动/);
 });

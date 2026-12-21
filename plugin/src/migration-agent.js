@@ -8,6 +8,9 @@ const eligible=c=>!c.duplicate && !c.item && (c.note || c.p);
 function start(ctx,session,sourceKey,targetKey,retry,hint,choice){
   const {source,target}=files.pair(ctx,sourceKey,targetKey);
   const parent=source.parentItem || source;
+  const previous=retry?.study.snapshot?.files;
+  if(previous && [source,target].some((item,i)=>item.parentID!==previous[i].parent))
+    throw Error("来源或目标 PDF 已移动，请重新核对迁移方向。");
   ctx.study?.dismiss?.("migration",session);
   return S.startStudy({...ctx,session,parent,item:source,title:files.label(source)+" → "+files.label(target)},
     "migration",{target,choice:choice || retry?.study.choice,instruction:hint || retry?.study.instruction},retry);
