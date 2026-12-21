@@ -524,3 +524,68 @@ test("an explicit range is part of the operation key and survives a durable rest
   assert.match(S.reportText(entry.message),/第 3 到 8 页/);
   await S.store.close();
 });
+
+test("the PDF in the agent prompt survives adoption mid-turn without overriding an explicit version",async()=>{
+  const {S,ctx,session,source}=await documentFixture();
+  const defaultDocument=S.documents.resolve(ctx,session,{scope:"all"},{libraryID:1,selected:[]}).ref;
+  source.study.revisions[0].adopted=false;
+  source.study.revisions[1].adopted=true;
+  source.study.result="NEW";
+  const request=target=>S.plans.create(ctx,session,{template:"paper.margin",target},{defaultDocument});
+  const original=await request({scope:"all"});
+  await original.done;
+  assert.equal(original.document.attachmentKey,"PDF");
+  assert.equal(S.tasks.versionChange(S.store.taskEntry(original.job).message.study).attachmentKey,"NEW");
+  const explicit=await request({scope:"all",version:2});
+  await explicit.done;
+  assert.equal(explicit.document.attachmentKey,"NEW");
+  await S.store.close();
+});
+
+test("waiting while archived or after an upstream failure does not start a model call until the same translation recovers",async()=>{
+  const {S,ctx,session,source,prompts}=await documentFixture();
+  S.documentWork.start();
+  const study=source.study;
+  const v2=study.revisions[1];
+  delete v2.result;
+  const args={template:"paper.margin",target:{scope:"all",job:"T",version:2},requestId:"later"};
+  const result=await S.plans.create(ctx,session,args);
+  assert.equal(result.pending,true);
+  S.store.archive(ctx.key,session.id,true);
+  v2.result="NEW";
+  await S.store.flush();
+  assert.equal(prompts.length,0);
+  study.failed=true;
+  S.store.archive(ctx.key,session.id,false);
+  await S.store.flush();
+  assert.equal(prompts.length,0);
+  const create=S.plans.create;
+  let trigger;
+  S.plans.create=(...args)=>trigger=create(...args);
+  study.failed=false;
+  S.store.touch({task:study.id});
+  await S.store.flush();
+  const receipt=await trigger;
+  await receipt.done;
+  assert.equal(receipt.document.attachmentKey,"NEW");
+  assert.equal(session.documentPlan,undefined);
+  assert.equal(prompts.length,1);
+  S.documentWork.stop();
+  await S.store.close();
+});
+
+test("a reply choosing V2 keeps the waiting range, goal and request identity from the original turn",async()=>{
+  const {S,ctx,session,turn}=await documentFixture();
+  const resolution={kind:"choose",candidates:S.documents.resolve(ctx,session).candidates};
+  const choice={action:"margin",requestId:"my-choice",scope:"range",pageFrom:3,pageTo:8,
+    instructions:"每段一句",resolution};
+  S.documentWork.present(ctx,session,choice);
+  const scope={ctx,session,pendingDocument:choice};
+  const receipt=await turn.invoke("margin_start",scope,{scope:"range",requestId:choice.requestId,attachmentKey:"NEW"});
+  const m=S.store.taskEntry(receipt.job).message;
+  await S.studyJob(m).done;
+  assert.equal(m.study.document.attachmentKey,"NEW");
+  assert.deepEqual([m.study.pageFrom,m.study.pageTo,m.study.instruction],[3,8,"每段一句"]);
+  assert.equal(session.documentPlan,undefined);
+  await S.store.close();
+});

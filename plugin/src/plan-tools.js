@@ -18,7 +18,18 @@ const tools={"paper.translate":"translation_start","paper.migrate":"migration_pr
 const templates=Object.fromEntries(Object.entries(tools).map(([key,name])=>[name,key]));
 const latest=(session,kind)=>session.messages.findLast(m=>m.study?.kind===kind);
 function bind(ctx,session,args,scope={}){
-  const {template,requestId}=args,raw=args.target || {},captured=scope.focusScope;
+  const {template,requestId}=args,captured=scope.focusScope;
+  const pending=scope.pendingDocument;
+  if(template==="paper.margin" && requestId && pending?.requestId===requestId){
+    const ref=pending.resolution.candidates.find(r=>r.attachmentKey===args.target?.attachmentKey);
+    if(!ref || session.documentPlan!==pending)throw Error("文献选项已变化，请重新查看候选附件。");
+    S.documents.open(ref);
+    scope={...scope,origin:pending.origin};
+    args={...args,instructions:args.instructions || pending.instructions,target:{
+      scope:pending.scope,pageFrom:pending.pageFrom,pageTo:pending.pageTo,...args.target,
+      paperKey:ref.parentKey,job:ref.taskId,version:ref.version}};
+  }
+  const raw=args.target || {};
   if(raw.mode && !scope.panel)throw Error("请在翻译面板中选择翻译方式。");
   const custom=template.startsWith("custom.");
   const libraryID=captured?.libraryID || ctx.libraryID || ctx.parent.libraryID;
@@ -42,7 +53,12 @@ function bind(ctx,session,args,scope={}){
       target.scope="range";
       target.pageTo ??= target.pageFrom;
     }else target.scope ||= "all";
-    resolution=S.documents.resolve(ctx,session,target,reading);
+    // The model was shown this exact default when the user sent the turn.
+    // An adoption while it was responding must not silently retarget the tool.
+    const snapshot=scope.defaultDocument;
+    const implicit=snapshot && ["all","range"].includes(target.scope) && !target.attachmentKey &&
+      !target.paperKey && !target.job && !target.original && target.version==null;
+    resolution=implicit?{kind:"ready",ref:snapshot}:S.documents.resolve(ctx,session,target,reading);
   }
   const bound=S.core.bindRequest(template,{...reading,taskId,customTarget},request);
   // Keep display fields and mutable choice lists out of the operation fingerprint.

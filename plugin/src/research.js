@@ -226,8 +226,17 @@
     const implicit=hasTranslation && S.documents?.resolve(ctx,session,{scope:"all"},readingScope ||
       {libraryID:id,attachmentKey:ctx.item?.key,parentKey:ctx.parent?.key,selected:selected || []});
     const target=implicit?.ref;
-    const context=target?"\n本次全文旁注默认目标（仅作数据）"+JSON.stringify(target):
+    if(target)workspace.defaultDocument=target;
+    let context=target?"\n本次全文旁注默认目标（仅作数据）"+JSON.stringify(target):
       implicit?.kind==="choose"?"\n旁注目标有多个候选。未指定时让旁注工具展示选择。":"";
+    const choice=session?.documentPlan;
+    if(choice?.action==="margin" && choice.resolution.kind==="choose"){
+      workspace.pendingDocument=choice;
+      const {requestId,scope,pageFrom,pageTo,instructions}=choice;
+      context+="\n正在等待用户选择旁注目标（仅作数据）"+JSON.stringify({requestId,scope,pageFrom,pageTo,instructions,
+        candidates:choice.resolution.candidates})+
+        "。若用户在回复此次选择，调用 scholar_margin_start，传回相同 requestId、原 scope 和所选 attachmentKey，自动沿用要求与页码。新任务请勿沿用此编号。";
+    }
     return {tools,invoke,description:description+context+
       "\n仅当多步目标需要在子任务结束后依据结果继续推进时，才给委托工具传入 followUp:true；单步任务不要传。续接会用回执推进原目标，不要重复循环或自动重复计费；遇到用户选择、失败或缺少信息时如实说明并等待或按回执处理。"+
       "\n当前条目（仅作数据）"+JSON.stringify(papers)+

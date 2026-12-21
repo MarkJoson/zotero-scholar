@@ -2,7 +2,7 @@
 
 作者　Scholar、OpenAI Codex
 
-**[构建并安装 Scholar 3.0.5](#build)　[研究工具与实测](docs/2.1.0/README.md)　[任务、版本与模板](docs/1.5.0/README.md)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
+**[构建并安装 Scholar 3.1.0](#build)　[研究工具与实测](docs/2.1.0/README.md)　[任务、版本与模板](docs/1.5.0/README.md)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
 
 **[Scholar 3.0 重构计划](docs/3.0/README.md)** · [2.1 架构审计](docs/3.0/audit.md) · [功能缺口](docs/3.0/coverage.md) · [版本路线](docs/3.0/roadmap.md) · [验收矩阵](docs/3.0/acceptance.md)。**[3.0 实测、升级与回退](docs/3.0/release.md)**
 
@@ -16,7 +16,7 @@ npm ci --ignore-scripts
 python3 -B packaging/build.py
 ```
 
-脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-3.0.5.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。首次启动从旧版会话文件导入到配置目录下的 `scholar-v3.sqlite`，保留原 JSON。升级前建议关闭 Zotero 并备份配置目录。
+脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-3.1.0.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。首次启动从旧版会话文件导入到配置目录下的 `scholar-v3.sqlite`，保留原 JSON。升级前建议关闭 Zotero 并备份配置目录。
 
 在 Linux 上运行自动化测试时，LaTeX 和 PDF 相关用例还需要下文列出的排版依赖。
 
@@ -26,6 +26,8 @@ node --test tests/*.test.cjs tests/*.test.mjs
 ```
 
 ## 版本记录
+
+**3.1.0 翻译会话里的后台旁注。** 直接说“给刚翻好的中文稿第 3 到 8 页每段加一句摘要”，或点「＋ → 段落旁注」。不必打开阅读器。导入 arXiv 时也可以勾选「译稿入库后生成逐段旁注预览」。预览确认后才写入。查看[使用说明与验收结果](docs/3.0/3.1.0.md)。
 
 **3.0.5 任务恢复与版本管理。** 删除会话时保留的任务可从项目直接打开。翻译按七个阶段执行，查阅记录、重试和采用译稿分别处理。数据库升级至格式 4，升级前请退出 Zotero 并备份配置目录。查看[分阶段结果、样本回放与限制](docs/3.0/3.0.5.md)。
 

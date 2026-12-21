@@ -212,6 +212,7 @@ S.studyDock=ctx=>{
     const pending=!session.archived && !session.choicePlan && !session.arxivPlan && session.documentPlan;
     if(documentPlan && documentPlan!==pending)unmountPlan();
     if(pending && !planNode)showPlan("margin",pending,true);
+    planNode?.reportUpstream?.();
     for(const slot of slots.values()){
       if(slot.root.parentNode!==chat){dispose(slot);}
     }
@@ -371,7 +372,18 @@ S.studyDock=ctx=>{
       }
       if(resolved.kind==="waiting"){
         slot.root.dataset.waiting="";
-        if(upstream)box.append(el("strong","",upstream.message.study.title));
+        if(upstream){
+          const t=upstream.message.study;
+          box.append(el("strong","",t.title));
+          const progress=el("small");
+          function report(){
+            const task=upstream.message.study;
+            progress.textContent=[task.status,task.error || task.phase].filter(Boolean).join(" · ");
+          }
+          report();
+          box.append(progress);
+          slot.root.reportUpstream=report;
+        }
         if(initial.instructions)box.append(el("small","",initial.instructions));
         if(!documentPlan && resolved.job){
           const instruction=requirements(box,"旁注要求");
