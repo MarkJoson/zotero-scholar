@@ -128,7 +128,7 @@ function checkpoint(job){
     phase:job.phase,baseEdition:job.opts.baseEdition,saved:job.opts.saved,localOnly:job.opts.localOnly,summary:job.reused?.summary || digest(job.report),samples:job.samples,error:job.error,
     repairError:job.repairError,layoutNote:job.layoutNote,balanceAvailable:job.balanceAvailable,warning:job.warning,
     arxiv:job.opts.arxiv,failed:!!job.error,role:job.pipeline?.key==="repair" || job.repair?"oc":job.authRole || job.task.role});
-  S.store.touch();
+  S.store.touch({task:info.id});
 }
 S.stopRepair=session=>{for(const j of jobs.values())if(j.repair===session)j.abort.abort();};
 S.repairProgress=session=>{
@@ -164,13 +164,13 @@ function createJob(ctx,session,message,opts){
       if((task.restore || this.sourceRepair) && this.provider){
         info.bindingOwner=session.id;info.remoteId=id;info.remoteKeys=keys;info.provider=this.provider;
       }
-      S.store.touch();
+      S.store.touch({task:info.id});
     },
     // A streamed text delta changes only the timeline. Rebuild potentially
     // large snapshots when a preview actually changes.
     notify(){update(this);},
     refresh(){
-      if(this.running){savePreview(this);S.store.touch();}
+      if(this.running){savePreview(this);S.store.touch({task:info.id});}
       else checkpoint(this);
       update(this);
     },
@@ -187,12 +187,13 @@ function execute(job,win,phase,operation){
   if(!job.restoring)delete info.previousFailure;
   Object.assign(job,{win,config:S.config(),abort,signal:abort.signal,started:Date.now(),running:true,
     error:undefined,warning:"",receipt:"",missingKey:false,fraction:undefined,phase});
+  delete info.queueState;
   Object.assign(info,{status:"进行中",phase,error:undefined,failed:false});
   jobs.set(job.id,job);
-  const seat=S.batches?.acquire?.(job);
+  const seat=S.paperQueue?.acquire?.(job);
   if(!seat && !job.restoring)S.plans?.beginRun(job.thread,job.message);
   job.previewReady=false;
-  S.store.touch();
+  S.store.touch({task:info.id});
   S.refreshStudySessions();
   update(job);
   job.done=(async()=>{
@@ -218,9 +219,9 @@ function execute(job,win,phase,operation){
         // A failed rebind never overwrites the recoverable snapshot.
         jobs.delete(job.id);
         Object.assign(info,{status:"等待处理",failed:true,error:job.error});
-        S.store.touch();
+        S.store.touch({task:info.id});
       }else {job.refresh();S.plans?.finishRun(job.thread,job.message);}
-      S.batches?.release?.(job,win);
+      S.paperQueue?.release?.(job,win);
       S.refreshStudySessions();
     }
   })();
@@ -387,10 +388,10 @@ function drain(ctx,session,message,through){
       if(typeof job==="string"){
         info.warning="续改待处理 · "+job;
         if(live){live.warning=info.warning;live.notify();}
-        S.store.touch();S.refreshStudySessions();return;
+        S.store.touch({task:info.id});S.refreshStudySessions();return;
       }
       info.pendingCommands.shift();
-      S.store.touch();
+      S.store.touch({task:info.id});
       await job.done;
     }
   };
@@ -415,7 +416,7 @@ function control(job,action,instruction,keys){
   if(!job?.running || job.committing)throw Error("任务不在可控制的运行阶段。");
   if(action==="guide")return {job:job.id,guide:S.guidance.relay(job,instruction,keys),status:"已排队"};
   if(action==="stop"){
-    S.batches?.cancel?.(job);
+    S.paperQueue?.cancel?.(job);
     job.abort.abort();job.refresh();
     return {job:job.id,status:"已请求停止"};
   }
@@ -437,7 +438,7 @@ function control(job,action,instruction,keys){
       }
       job.refresh();
     };
-    if(S.batches?.resume)S.batches.resume(job,run);
+    if(S.paperQueue?.resume)S.paperQueue.resume(job,run);
     else run();
     if(job.queued)job.refresh();
     return {job:job.id,status:job.queued?"排队中":"已继续"};
@@ -455,7 +456,7 @@ function control(job,action,instruction,keys){
         job.signal.addEventListener("abort",release,{once:true});
       });
       S.plans.finishRun(job.thread,job.message,"已暂停");
-      S.batches?.paused?.(job);
+      S.paperQueue?.paused?.(job);
     }
     job.refresh();
     return {job:job.id,status:"已请求暂停"};
@@ -463,7 +464,7 @@ function control(job,action,instruction,keys){
   if(action!=="pause")throw Error("修复未暂停。");
   job.pauseRequested=true;
   S.plans?.finishRun(job.thread,job.message,"已暂停");
-  S.batches?.paused?.(job);
+  S.paperQueue?.paused?.(job);
   job.refresh();
   return {job:job.id,status:"已请求暂停"};
 }

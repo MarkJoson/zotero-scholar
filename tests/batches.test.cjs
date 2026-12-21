@@ -323,7 +323,7 @@ test("V07 abort before admission consumes no run, human decisions yield and reac
   assert.equal(S.plans.get(cancelled.thread,cancelled.message).runs.length,0);
   assert.equal(jobs.length,5);
   let decide;
-  const wait=b.waitForDecision(jobs[0],new Promise(resolve=>decide=resolve));
+  const wait=S.paperQueue.waitForDecision(jobs[0],new Promise(resolve=>decide=resolve));
   await tick();
   assert.equal(jobs[5],next);
   assert.equal(b.snapshot(ctx)[0].rows[0].status,"等待确认");
@@ -439,4 +439,110 @@ test("an interrupted new publication on a reuse task recovers its own key and ig
   assert.ok(lookups.every(id=>id==="publish-id"));
   assert.equal(writes.length,1);
   assert.equal(writes[0].result,"NEWPDF");
+});
+
+test("I06 a suspended workspace and five blocked duplicates leave capacity for unrelated work and resume",async()=>{
+  const {S,ctx,jobs,items,selection}=pipeline();
+  const direct=i=>S.startStudy({...ctx,parent:items.get(selection[i].key),session:S.store.createLive(ctx.key),
+    title:"Paper "+i},"full",{mode:"tex"});
+  const first=direct(0);
+  await tick();
+  S.tasks.control(first,"pause");
+  const blocked=Array.from({length:5},()=>direct(0));
+  const other=direct(1);
+  await tick();
+  assert.deepEqual(jobs,[first,other]);
+  assert.ok(blocked.every(j=>j.queued));
+  S.tasks.control(first,"resume");
+  await tick();
+  assert.equal(S.tasks.taskStatus(first),"进行中");
+  first.finish();other.finish();
+  await Promise.all([first.done,other.done]);
+  for(const job of blocked){
+    await tick();
+    assert.equal(jobs.at(-1),job);
+    job.finish();await job.done;
+  }
+});
+test("I07 an explicit conversation retry supersedes cancellation and produces one preview",async()=>{
+  const {S,b,ctx,origin,selection,jobs,margins}=pipeline();
+  const group=await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,1)),{margin:true});
+  await tick();
+  const old=jobs[0];
+  b.control(ctx,group,group.rows[0],"cancel");
+  await old.done;await tick();
+  assert.equal(b.snapshot(ctx)[0].rows[0].status,"已取消");
+  const next=S.retryStudy(ctx,old.thread,old.message);
+  await tick();
+  assert.equal(next.id,old.id);
+  assert.equal(b.snapshot(ctx)[0].rows[0].status,"进行中");
+  next.finish();
+  await next.done;await tick();
+  assert.equal(b.snapshot(ctx)[0].rows[0].status,"已入库");
+  assert.equal(margins.length,1);
+  b.adopted(ctx,next.thread,next.message);
+  await tick();
+  assert.equal(margins.length,1);
+});
+test("R3 atomic submission reserves ten tasks, reverses all on failure, and admits only five",async()=>{
+  const {S,b,ctx,origin,jobs,projects}=pipeline();
+  S.store.stageSession=(key,backend,effort)=>{
+    const session=S.store.createLive(key,backend,effort,false);
+    const list=projects.get(key).sessions;
+    list.pop();
+    return {session,apply(){list.push(session);},rollback(){list.splice(list.indexOf(session),1);}};
+  };
+  let fail=true;
+  const draft=await b.estimate(ctx);
+  S.store.flush=async()=>{
+    assert.equal(jobs.length,0);
+    assert.equal(S.store.plans().size,10);
+    assert.equal(S.store.allSessions().length,10);
+    assert.ok(S.store.allSessions().every(s=>s.messages[0].study.queueState==="queued"));
+    if(fail)throw Error("disk");
+  };
+  await assert.rejects(b.submit(ctx,origin,draft),/disk/);
+  assert.equal(S.store.allSessions().length,0);
+  assert.equal(S.store.plans().size,0);
+  fail=false;
+  const group=await b.submit(ctx,origin,draft);
+  await tick();
+  assert.equal(jobs.length,5);
+  assert.equal(new Set(group.rows.map(r=>r.job)).size,10);
+  b.control(ctx,group,group.rows[7],"pause");
+  b.control(ctx,group,group.rows[6],"cancel");
+  const stopped=S.store.allSessions()[6].messages[0];
+  assert.equal(stopped.study.status,"已停止");
+  assert.equal(S.plans.get(S.store.allSessions()[6],stopped).runs.length,0);
+  b.control(ctx,group,group.rows[7],"resume");
+  for(let i=0;i<9;i++){jobs[i].finish();await tick();}
+  assert.equal(jobs.length,9);
+  const again=S.retryStudy(ctx,S.store.allSessions()[6],stopped);
+  await tick();
+  assert.equal(jobs.length,10);
+  assert.equal(jobs[9],again);
+  assert.equal(again.id,group.rows[6].job);
+  again.finish();await again.done;
+  assert.equal(b.snapshot(ctx)[0].rows[6].status,"已入库");
+  assert.equal(S.plans.get(again.thread,stopped).runs.length,1);
+  assert.equal(S.store.allSessions().length,10);
+});
+
+test("a stale lease cannot release the next execution, including after a failed dispatch",()=>{
+  const {PaperScheduler}=require("./core.cjs"),leases=[];
+  let scheduler=new PaperScheduler((id,lease)=>{
+    if(id==="fail")throw Error("workspace");
+    leases.push(lease);
+  },1);
+  assert.throws(()=>scheduler.enqueue("fail",1,"A"),/workspace/);
+  scheduler.enqueue("one",1,"A");
+  const first=leases[0];
+  scheduler.suspend("one",first);
+  scheduler.enqueue("two",10,"A");
+  scheduler.enqueue("one",0,"A");
+  assert.equal(leases.length,2);
+  assert.equal(scheduler.release("one",first),false);
+  assert.equal(scheduler.queued("two"),true);
+  assert.equal(scheduler.release("one",leases[1]),true);
+  assert.equal(leases[2].id,"two");
 });

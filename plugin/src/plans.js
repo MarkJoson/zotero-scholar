@@ -20,7 +20,7 @@ const copy=value=>JSON.parse(JSON.stringify(value));
 const waiting=new WeakMap(),extras=new Map();
 function event(plan,type,fields={}){
   S.core.appendEvent(plan,type,fields,Date.now());
-  S.store.touch();
+  S.store.touch({task:plan.id});
   S.store.book?.notify?.(plan.id,plan.seq);
 }
 function init(session,message,custom){
@@ -264,7 +264,7 @@ async function boundary(job,step){
         job.signal.addEventListener("abort",wake,{once:true});
         if(job.signal.aborted)wake();
       });
-      await (S.batches?.waitForDecision?.(job,decision) || decision);
+      await (S.paperQueue?.waitForDecision?.(job,decision) || decision);
     }else{
       edit(session,message,p.version,{action:"start",id:q.id});
       const t=message.study;

@@ -53,6 +53,7 @@ interface Evidence {
 }
 
 interface Receipt extends Evidence {
+  queueState?: string
   goal?: Goal
   hint?: string
   waitingReason?: string
@@ -120,7 +121,7 @@ function retry({info, opts, stage, resume, skip, hint, main, repair, goal}: Retr
     options.main=main
   }
   if (steps) {
-    if (!step || step.state==="pending" || step.state==="invalid" || selected==="publish" && step.state==="done" ||
+    if (!step || step.state==="pending" && !info.queueState || step.state==="invalid" || selected==="publish" && step.state==="done" ||
         selected==="repair" && info.mode!=="tex") throw Error("该阶段当前不可重试。")
     options.restart=selected
     if(selected==="review" && !continuing)options.goal="inspect"
