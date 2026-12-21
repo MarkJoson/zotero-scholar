@@ -141,6 +141,7 @@ test("M8 removing chat keeps only owned tasks, linked previews, task costs and r
   assert.equal(S.store.liveProject(ctx.key).sessions.length,0);
   assert.equal(retained.id,"user");
   assert.equal(retained.title,"task");
+  assert.deepEqual(retained.messages.find(m=>m.batchNote===info.id),linked);
   assert.equal(retained.draft,"");
   assert.equal(retained.remoteId,null);
   assert.equal(retained.usage.full.total,60);

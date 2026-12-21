@@ -81,7 +81,7 @@ function create(ctx,paint,selection=ctx.selection,visible=selection?.pageIndex ?
       stamp,at:Date.now(),page:row.pageIndex+1,id:row.id,quote:row.text,question,
       before:rows[index-1]?.text.slice(-60),after:rows[index+1]?.text.slice(0,60)};
     (data().marks ||= {})[key(ctx)]=saved;
-    S.store.touch();
+    S.store.touch({collection:"focus"});
     notice="已保存阅读位置与问题。";paint();
     return saved;
   }
@@ -140,7 +140,7 @@ function create(ctx,paint,selection=ctx.selection,visible=selection?.pageIndex ?
       if(!result?.trim())throw Error("未收到概括。");
       answer=result;
       (data().summaries ||= {})[id]={answer,text,stamp,receipt};
-      S.store.touch();notice="";return answer;
+      S.store.touch({collection:"focus"});notice="";return answer;
     }catch(e){
       if(signal.aborted){
         if(request===controller){answer="";notice="已停止生成。";}
@@ -160,7 +160,7 @@ function create(ctx,paint,selection=ctx.selection,visible=selection?.pageIndex ?
     await valid();
     if(owner.pending)S.store.promote(ctx.key,owner);
     owner.messages.push(message);
-    S.store.touch();S.refreshStudySessions();
+    S.store.touch({session:owner,messages:[message]});S.refreshStudySessions();
     notice="已在对话中生成笔记预览，请确认后保存。";paint();
   }
   function state(){

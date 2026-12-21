@@ -40,8 +40,8 @@ function toolStatus(result){
   const failed=result?.error || result?.ok===false || (Number.isInteger(result?.exitCode) && result.exitCode!==0);
   return failed?"error":"completed";
 }
-function changed(refresh){
-  S.store?.touch?.();
+function changed(refresh,change){
+  S.store?.touch?.(change);
   (refresh || S.refreshStudySessions)?.();
 }
 function progress(target,text,refresh){
@@ -53,7 +53,8 @@ function progress(target,text,refresh){
 // session changes while multiple MCP calls are running.
 const outputs=new WeakMap();
 function output(args,frame){outputs.get(args)?.(frame);}
-function recorder({target,agent,goal,refresh,job,batch=false}){
+function recorder({target,agent,goal,refresh,job,batch=false,change}){
+  const updated=()=>change?.() || (job?.message?.study?.id ? {task:job.message.study.id}:undefined);
   const plan=job?.thread && job.message?.study?.id && S.plans?.get?.(job.thread,job.message);
   const runNumber=plan?.runs.length;
   function trace(type,fields){
@@ -82,9 +83,9 @@ function recorder({target,agent,goal,refresh,job,batch=false}){
       const detail=summary || result?.error || (Number.isInteger(result?.exitCode) && "退出码 "+result.exitCode);
       if(detail)event.summary=excerpt(redact([result?.sandbox,detail].filter(Boolean).join(" · "),secrets),500);
       trace("tool.finished",{tool:name,ref:event.planEvent,status:event.status,summary:event.summary});
-      changed(refresh);
+      changed(refresh,updated());
     }
-    if(!wireName)changed(refresh);
+    if(!wireName)changed(refresh,updated());
     function stream({stdout="",stderr="",sandbox}){
       if(event.status!=="running")return;
       event.result=snapshot({stdout:streamText(stdout,secrets),stderr:streamText(stderr,secrets),sandbox},secrets);
@@ -98,11 +99,11 @@ function recorder({target,agent,goal,refresh,job,batch=false}){
   function text(value){
     if(!value)return;
     append({type:"text",text:excerpt(redact(value),24000),at:Date.now()});
-    changed(refresh);
+    changed(refresh,updated());
   }
   function guidance(messages){
     for(const m of messages)append({type:"guidance",guideId:m.guide.id,from:m.guide.from,text:redact(m.text),at:Date.now()});
-    if(messages.length)changed(refresh);
+    if(messages.length)changed(refresh,updated());
   }
   async function run(opts,send){
     const {config,signal,research}=opts;
@@ -115,7 +116,7 @@ function recorder({target,agent,goal,refresh,job,batch=false}){
         // Parallel translation groups share instructions. Record changes
         // (including user steering), never a second copy of the entire paper.
         const existing=current()?.timeline?.findLast(e=>e.type==="request" && e.batch && e.model===model && e.text===text);
-        if(existing){existing.count++;S.store?.touch?.();return;}
+        if(existing){existing.count++;S.store?.touch?.(updated());return;}
       }
       const tools=research?.tools?.map(t=>"scholar_"+t.name);
       const purpose=excerpt(redact(goal,secrets),500);
@@ -123,7 +124,7 @@ function recorder({target,agent,goal,refresh,job,batch=false}){
       append({type:"request",model,agent,text,at:Date.now(),goal:purpose,
         ...(tools?.length?{tools}:{}),
         ...(batch?{batch:true,count:1}:{}),...(historyCount?{historyCount}:{})});
-      changed(refresh);
+      changed(refresh,updated());
     }
     // OpenCode sends cumulative snapshots. The first poll can be later than
     // the actual MCP call, even later than a delegation to another agent.
@@ -141,7 +142,7 @@ function recorder({target,agent,goal,refresh,job,batch=false}){
       call.prefix={type:"text",text,at:call.event.at};
       const list=call.owner.timeline;
       list.splice(list.indexOf(call.event),0,call.prefix);
-      S.store?.touch?.();
+      S.store?.touch?.(updated());
     }
     function frame(next){
       if(closed || signal?.aborted)return;
@@ -165,7 +166,7 @@ function recorder({target,agent,goal,refresh,job,batch=false}){
       const group=queue(name);
       group.started.push(finish);
       attach(group,group.started.length-1);
-      changed(refresh);
+      changed(refresh,updated());
       return finish;
     }
     const observed=research && {...research,async invoke(name,args,...rest){

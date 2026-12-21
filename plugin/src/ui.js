@@ -611,7 +611,8 @@
     var renameRow, renameInput, renameOk, renameCancel;
     var contextEl, selectionEl, selText, selPage, clearSelBtn;
     var translateBtn, explainBtn, summarizeBtn;
-    var chatEl, emptyEl, emptyTitle, emptyHint;
+    var chatEl, earlierBtn, emptyEl, emptyTitle, emptyHint;
+    let shownOffset=0;
     let steering,steerTo,steerButton,steerTip,lanes=[];
     const recipients=new WeakMap();
     var composer, taskForm, statusEl, textarea, backendSel, effortSel, stopBtn, sendBtn;
@@ -905,7 +906,21 @@
         }
         emptyEl.append(grid);
       }
-      chatEl.appendChild(emptyEl);
+      earlierBtn=btn('加载更早的消息','zs-tool');
+      earlierBtn.style.cssText='margin:0 auto 10px';
+      earlierBtn.onclick=async()=>{
+        if(!lastSession?.historyOffset || earlierBtn.disabled)return;
+        const session=lastSession;
+        earlierBtn.disabled=true;
+        earlierBtn.textContent="正在读取历史…";
+        try{await act("earlier",session);}
+        finally{earlierBtn.disabled=false;earlierBtn.textContent="加载更早的消息";}
+      };
+      chatEl.addEventListener("scroll",()=>{
+        if(chatEl.scrollTop<=1 && chatEl.scrollHeight>chatEl.clientHeight && lastSession?.historyOffset)
+          earlierBtn.onclick();
+      });
+      add(chatEl,earlierBtn,emptyEl);
 
       /* Composer */
       taskForm=el("div","zs-task-form");
@@ -1164,9 +1179,15 @@
       var chatTop = chatEl.scrollTop;
       var chatStick = (chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight) < 56;
       renderSessionId = session ? session.id : null;
-      updateTranscript(session, switched);
+      const offset=session?.historyOffset || 0;
+      const expanded=!switched && offset<shownOffset;
+      const previousHeight=chatEl.scrollHeight;
+      show(earlierBtn,!!offset);
+      updateTranscript(session, switched || expanded);
+      shownOffset=offset;
       updateProgress(st);
       if (switched) chatEl.scrollTop = chatEl.scrollHeight;
+      else if (expanded) chatEl.scrollTop = chatTop + chatEl.scrollHeight - previousHeight;
       else if (chatStick) chatEl.scrollTop = chatEl.scrollHeight;
       else chatEl.scrollTop = chatTop;
 

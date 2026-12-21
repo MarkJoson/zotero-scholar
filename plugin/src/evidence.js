@@ -235,7 +235,7 @@ async function run(ctx,session,{question,project,baseSnapshot,items,signal,onPro
     // Keep the paid request available locally without returning its raw
     // excerpts to a reader tool that requests an existing table.
     if(receipt.timeline)(S.lab.data("evidence").receipts ||= {})[snapshot.id]=receipt;
-    S.store.touch();
+    S.store.touch({collection:"evidence"});
     return snapshot;
   }finally{if(busy.get(project)===ticket)busy.delete(project);}
 }

@@ -1,5 +1,12 @@
-const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
+const baseTest=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 const script=fs.readFileSync("plugin/src/watch.js","utf8");
+const nativeSetInterval=globalThis.setInterval,nativeClearInterval=globalThis.clearInterval;
+function test(name,fn){
+  baseTest(name,async()=>{
+    try{await fn();}
+    finally{globalThis.setInterval=nativeSetInterval;globalThis.clearInterval=nativeClearInterval;}
+  });
+}
 function setup(){
   const state={scans:0,paid:[],flushed:0,remote:[],opened:[],errors:[],data:{},reports:[]};
   let serial=0;
@@ -14,7 +21,10 @@ function setup(){
     files.set(pdf.key,pdf);item.files.push(pdf.key);return pdf;
   }
   const win={AbortController,setInterval:fn=>{const id=++serial;timers.set(id,fn);return id;},clearInterval:id=>timers.delete(id)};
+  state.windows=[win];
   const ctx={libraryID:1,win};
+  globalThis.setInterval=fn=>{const id=++serial;timers.set(id,fn);return id;};
+  globalThis.clearInterval=id=>{timers.delete(id);};
   const zotero={
     Search:class{
       addCondition(field,op,value){if(field==="collection")this.folder=value;}
@@ -22,7 +32,9 @@ function setup(){
     },
     Collections:{getByLibraryAndKey:(lib,key)=>key===collection.key?collection:null},
     Libraries:{get:()=>({name:"我的文库"})},Items:{getAsync:rows=>rows,get:keys=>keys.map(k=>files.get(k))},
-    Utilities:{randomString:()=>"id"+(++serial)},logError:e=>state.errors.push(e)};
+    Utilities:{randomString:()=>"id"+(++serial)},logError:e=>state.errors.push(e),
+    getMainWindow:()=>state.windows.find(candidate=>!candidate.closed) || null,
+    getMainWindows:()=>state.windows.filter(candidate=>!candidate.closed)};
   const S={selectedCollection:()=>collection,arxivID:item=>item.arxiv,parseArxiv:s=>s.trim(),
     memory:{questions:()=>[{text:"记忆中的问题"}]},focus:{questions:()=>[{question:"阅读断点问题",title:"测试文章"}]},
     arxiv:{async record(win,base){
@@ -295,4 +307,80 @@ test("manual comparison rechecks the saved folder and observed PDF version befor
   item.inCollection=()=>true;
   pdf.attachmentModificationTime++;
   await assert.rejects(compare(),/附件已变化/);
+});
+test("watch scheduling is plugin-owned: one timer across windows and survives closing the first window",async()=>{
+  const {S,state,ctx,add,create,timers}=setup();
+  const first=ctx.win,second={AbortController,
+    setInterval(){throw Error("watch must not schedule on a window");},
+    clearInterval(){throw Error("watch must not clear a window timer");}};
+  state.windows=[first,second];
+  const rule=await create({frequency:"daily"});
+  add();
+  rule.next=Date.now()-1;
+  S.watch.start(first);S.watch.start(second);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(timers.size,1);
+  assert.equal(state.scans,2);
+  first.closed=true;
+  state.windows=[second];
+  const fresh=add({title:"second"});
+  rule.next=Date.now()-1;
+  timers.values().next().value();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(timers.size,1);
+  assert.equal(state.scans,3);
+  assert.equal(rule.updates[0].changes[0].key,fresh.key);
+  assert.deepEqual(state.errors,[]);
+  S.watch.stop();
+  assert.equal(timers.size,0);
+});
+test("watch mount only subscribes to plugin changes and unsubscribes on destroy",async()=>{
+  const {S,state,ctx,timers}=setup();
+  const node=tag=>({tag,children:[],style:{},dataset:{},open:false,value:"",textContent:"",
+    append(...children){this.children.push(...children);},
+    replaceChildren(...children){this.children=[...children];},
+    setAttribute(){},addEventListener(){}});
+  const el=(tag,cls="",text="")=>{const item=node(tag);item.className=cls;item.textContent=text;return item;};
+  const button=(label,fn)=>{const item=node("button");item.textContent=label;item.onclick=fn;return item;};
+  const root=node("div");
+  const view=state.feature.mount({ctx,root,el,button,options:{}});
+  const feed=root.children[1];
+  assert.equal(feed.children.length,0);
+  assert.equal(timers.size,0);
+  await S.watch.create(ctx,{question:"first"});
+  assert.equal(feed.children.length,1);
+  view.destroy();
+  await S.watch.create(ctx,{question:"second"});
+  assert.equal(feed.children.length,1);
+  assert.equal(S.watch.list(ctx).length,2);
+  assert.equal(timers.size,0);
+});
+test("host window lifecycle keeps Reader events but starts and stops plugin services once",async()=>{
+  const calls=[],registered=[],unregistered=[];
+  const node=()=>({remove(){},setAttribute(){},addEventListener(){}});
+  const menu={append(){}};
+  const S={id:"scholar",
+    columns:{start:()=>calls.push("columns.start"),stop:()=>calls.push("columns.stop")},
+    batches:{start:()=>calls.push("batches.start"),stop:()=>calls.push("batches.stop")},
+    watch:{start:()=>calls.push("watch.start"),stop:()=>calls.push("watch.stop")},
+    stopStudy:()=>calls.push("stopStudy"),abortAll:()=>calls.push("abortAll"),
+    el:()=>({prepend(){},setAttribute(){},addEventListener(){}}),icon:()=>node(),alert(){}};
+  const Zotero={
+    Reader:{registerEventListener:(name)=>registered.push(name),
+      unregisterEventListener:(name)=>unregistered.push(name)},
+    getMainWindows:()=>[]};
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/host.js","utf8"))(S,Zotero);
+  const win={document:{getElementById:id=>id==="menu_ToolsPopup"?menu:null,
+    createXULElement:()=>node(),querySelectorAll:()=>[]}};
+  S.addWindow(win);
+  assert.deepEqual(calls,[]);
+  S.start();
+  assert.deepEqual(calls,["columns.start","batches.start","watch.start"]);
+  assert.deepEqual(registered,["renderToolbar","renderTextSelectionPopup"]);
+  S.removeWindow(win);
+  assert.deepEqual(calls,["columns.start","batches.start","watch.start"]);
+  S.stop();
+  assert.ok(calls.includes("batches.stop"));
+  assert.ok(calls.includes("watch.stop"));
+  assert.deepEqual(unregistered,["renderToolbar","renderTextSelectionPopup"]);
 });

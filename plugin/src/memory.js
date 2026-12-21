@@ -208,6 +208,8 @@ function prepare(ctx,session,collection,messages,{scope=session,config=S.config(
   S.store.touch();
   function record(input){info.input=Number.isSafeInteger(input) && input>0?input:null;}
   track(ctx,collection,keys,record,session);
+  // The model may request an ordinal from a summary outside the UI page.
+  if(session.historyOffset)record.history=scope.messages;
   record.follow=next=>{
     info.keys=[...keys];
     info={...info,keys,input:null,history:info.history===null?null:info.history+2};
@@ -344,7 +346,7 @@ function invoke(ctx,session,args,workspace={}){
     return {records};
   }
   if(args.action==="read"){
-    const row=transcript(scopeOf(session),activeKeys(ctx,collection)).find(({i})=>i===args.number-1)?.m;
+    const row=transcript(workspace.onContextInput?.history || scopeOf(session),activeKeys(ctx,collection)).find(({i})=>i===args.number-1)?.m;
     if(!Number.isSafeInteger(args.number) || !row)throw Error("未找到当前范围可用的原消息。");
     if(row.role!=="user")workspace.onContextInput?.add(row.contextUsage?.keys ?? row.memoryKeys);
     return {role:row.role,text:row.text,source:row.source,citations:row.citations};

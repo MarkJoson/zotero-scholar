@@ -8,9 +8,31 @@ const now=()=>Date.now(),uid=()=>Zotero.Utilities.randomString(18);
 const rules=()=>S.lab.data("watch").rules ||= [];
 const list=ctx=>rules().filter(rule=>rule.libraryID===lib(ctx));
 const snapshots=ctx=>S.evidence.list(ctx);
-const active=new Map(),windows=new Map();
+const active=new Map(),subscribers=new Set();
+let timer=null,started=false,generation=0;
 const next=rule=>periods[rule.frequency]?now()+periods[rule.frequency]:null;
-const save=()=>{S.store.touch();S.refreshStudySessions?.();};
+const changed=()=>{
+  S.refreshStudySessions?.();
+  for(const listener of [...subscribers]){
+    try{listener();}catch(e){Zotero.logError(e);}
+  }
+};
+const save=()=>{S.store.touch({collection:"watch"});changed();};
+function subscribe(listener){
+  subscribers.add(listener);
+  return ()=>subscribers.delete(listener);
+}
+function availableWindow(){
+  try{
+    const win=Zotero.getMainWindow?.();
+    if(win && !win.closed)return win;
+    return (Zotero.getMainWindows?.() || []).find(candidate=>candidate && !candidate.closed) || null;
+  }catch{return null;}
+}
+function controllerFor(ctx){
+  const Controller=ctx?.win?.AbortController || availableWindow()?.AbortController || AbortController;
+  return new Controller();
+}
 const tidy=value=>typeof value==="string"?value.trim():"";
 const format=ms=>new Date(ms).toLocaleString();
 const badge=ctx=>list(ctx).reduce((n,r)=>n+(r.notify==="badge"?r.updates.filter(u=>u.unread).length:0),0);
@@ -121,19 +143,19 @@ async function create(ctx,args,signal,submitted){
 }
 async function operation(ctx,rule,fn,external){
   if(active.has(rule.id))throw Error("此订阅正在处理。");
-  const control=new ctx.win.AbortController();
+  const control=controllerFor(ctx);
   if(external?.aborted)throw Error("检查已停止。");
   const abort=()=>control.abort();
   external?.addEventListener("abort",abort,{once:true});
-  const task={control,win:ctx.win};
+  const task={control};
   active.set(rule.id,task);
-  S.refreshStudySessions?.();
+  changed();
   try{
     guard(rule,control.signal);
     return await fn(control.signal);
   }finally{
     external?.removeEventListener("abort",abort);
-    active.delete(rule.id);
+    if(active.get(rule.id)===task)active.delete(rule.id);
     save();
   }
 }
@@ -201,7 +223,7 @@ async function compare(ctx,rule,batches,signal){
       },
       onProgress:phase=>{
         for(const entry of entries)entry.progress=phase;
-        S.refreshStudySessions?.();
+        changed();
       }});
     guard(rule,signal);
     for(const entry of entries){
@@ -271,35 +293,37 @@ function control(ctx,id,action){
   return {id,action};
 }
 async function due(win){
-  if(windows.keys().next().value!==win)return;
+  const cycle=generation;
   for(const rule of [...rules()]){
-    if(!windows.has(win))break;
+    if(cycle!==generation)break;
     if(!rule.next || rule.next>now() || rule.paused || active.has(rule.id))continue;
-    try{await check({win,libraryID:rule.libraryID,key:"library:"+rule.libraryID},rule.id);}
+    const ctx={win:win || availableWindow(),libraryID:rule.libraryID,key:"library:"+rule.libraryID};
+    try{await check(ctx,rule.id);}
     catch(e){if(!rule.error && !rule.paused && rules().includes(rule))Zotero.logError(e);}
   }
 }
 function start(win){
-  if(windows.has(win))return;
+  if(started)return;
+  started=true;
   for(const rule of rules()){
     for(const entry of rule.updates){
       if(!active.has(rule.id) && entry.state==="比较中"){
         entry.state="比较中断";
         entry.error="上轮请求结果未知，请先检查已有证据表，再决定是否重新比较。";
         delete entry.progress;
-        S.store.touch();
+        save();
       }
     }
   }
-  const tick=()=>due(win).catch(e=>Zotero.logError(e));
-  windows.set(win,win.setInterval(tick,60000));
-  tick();
+  timer=setInterval(()=>due().catch(e=>Zotero.logError(e)),60000);
+  due(win).catch(e=>Zotero.logError(e));
 }
-function stop(win){
-  if(!windows.has(win))return;
-  win.clearInterval(windows.get(win));
-  windows.delete(win);
-  for(const task of active.values())if(task.win===win)task.control.abort();
+function stop(){
+  if(timer!==null){clearInterval(timer);timer=null;}
+  started=false;
+  generation++;
+  for(const task of active.values())task.control.abort();
+  active.clear();
 }
 function questions(ctx,collection){
   return [
@@ -447,8 +471,9 @@ function mount({ctx,root,el,button,options={}}){
     }
   }
   refresh();
-  return {refresh};
+  const unsubscribe=subscribe(refresh);
+  return {refresh,destroy(){unsubscribe();}};
 }
-S.watch={start,stop,create,check,list,invoke,due};
+S.watch={start,stop,create,check,list,invoke,due,subscribe};
 S.lab.register({id:"watch",title:"持续研究",icon:"watch",badge,mount,invoke,tools:[tool]});
 })(Scholar);

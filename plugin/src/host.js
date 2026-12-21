@@ -210,11 +210,8 @@
       nodes.push(b,library);
     }
     windows.set(win,nodes);
-    S.batches?.start(win);
-    S.watch?.start(win);
   };
   S.removeWindow = win => {
-    S.watch?.stop(win);
     hideLibrary(win);
     for (const node of windows.get(win) || []) node.remove();
     for (const node of win.document?.querySelectorAll(".scholar-modal") || []) {
@@ -227,12 +224,15 @@
   const events = {renderToolbar:toolbar, renderTextSelectionPopup:selection};
   S.start = () => {
     S.columns.start();
+    S.batches?.start();
+    S.watch?.start();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.registerEventListener(name,fn,S.id);
     for (const win of Zotero.getMainWindows()) S.addWindow(win);
   };
   S.stop = () => {
     S.columns.stop();
     S.batches?.stop();
+    S.watch?.stop();
     S.stopStudy?.();
     S.abortAll();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.unregisterEventListener(name,fn);

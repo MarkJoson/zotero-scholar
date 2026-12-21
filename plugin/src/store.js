@@ -16,7 +16,7 @@
   let projects = new Map();
   const book = S.core && new S.core.TaskBook(row=>plans.get(row.owner+"/"+row.id));
   const links = new Map(), detached = new Map();
-  let migration;
+  let migration, migrationChanges=[];
 
   // A link is a runtime presentation handle only. The saved task row owns
   // the checkpoint. Opening it needs no conversation and sends no prompt.
@@ -46,12 +46,25 @@
     if(detached.has(session.id) && !session.messages.some(m=>links.get(m.study?.id)?.session===session))
       detached.delete(session.id);
   }
+  function addTaskCosts(costs,study,usage){
+    for(const bucket of study.costs || []){
+      for(const [kind,counts] of Object.entries(S.usage.normalize(bucket.usage,false) || {})){
+        const total=costs[kind] ||= {};
+        for(const [field,n] of Object.entries(counts))total[field]=(total[field]||0)+n;
+      }
+    }
+    for(const [kind,total] of Object.entries(costs))
+      Object.assign(total.calls ||= {},Object.fromEntries(Object.entries(usage?.[kind]?.calls || {}).filter(([,call])=>call.task===study.id)));
+  }
   function taskRow(row){
     const {session,message}=links.get(row.id);
     const {study,taskRef,...view}=message;
     const data={...row,view,backend:session.backend,effort:session.effort};
     delete data.detachedUsage;
-    if(detached.has(session.id) && session.usage)data.detachedUsage=session.usage;
+    if(detached.has(session.id)){
+      addTaskCosts(data.detachedUsage={},study,session.usage);
+      data.notes=session.messages.filter(m=>m.batchNote===row.id);
+    }
     return data;
   }
   function loadTasks(raw,recovered){
@@ -71,10 +84,11 @@
         session=detached.get(owner);
         if(!session){
           session={id:owner,backend,effort,title:study.title || "项目任务",status:"idle",draft:"",
-            messages:[],usage:detachedUsage,remoteId:null,remoteIds:[],pending:true,taskView:true};
+            messages:[],usage:{},remoteId:null,remoteIds:[],pending:true,taskView:true};
           detached.set(owner,session);
         }
-        session.messages.push(message);
+        session.messages.push(message,...(row.notes || []));
+        addTaskCosts(session.usage,study,detachedUsage);
       }
       message.study=task.study;
       if(interruptTranscript([message]))recovered.count++;
@@ -95,14 +109,7 @@
     const messages=session.messages.filter(m=>receipts.includes(m) || owned.has(m.batchNote));
     const {id,backend,effort,usage}=session;
     const costs={};
-    for(const {study} of receipts)for(const bucket of study.costs || []){
-      for(const [kind,counts] of Object.entries(S.usage.normalize(bucket.usage,false) || {})){
-        const total=costs[kind] ||= {};
-        for(const [field,n] of Object.entries(counts))total[field]=(total[field]||0)+n;
-      }
-    }
-    for(const [kind,total] of Object.entries(costs))
-      total.calls=Object.fromEntries(Object.entries(usage?.[kind]?.calls || {}).filter(([,call])=>owned.has(call.task)));
+    for(const {study} of receipts)addTaskCosts(costs,study,usage);
     for(const prop of Object.keys(session))delete session[prop];
     Object.assign(session,{id,backend,effort,messages,usage:costs,status:"idle",draft:"",pending:true,taskView:true,
       title:receipts[0].study.title || "项目任务",remoteId:null,remoteIds:[]});
@@ -113,6 +120,31 @@
   let statePath = null;
   let dirty = false, journal, records, migrationNotice = "";
   const drafts = new Map();
+  const changedTasks=new Set(),changedResearch=new Set(),changedSessions=new Map();
+  function delta(){
+    const changes={drafts:[...drafts.values()],sessions:[],messages:[],plans:[],tasks:[],research:{}};
+    for(const [session,items] of changedSessions){
+      const {messages}=session;
+      const header=exportSession({...session,messages:[]});
+      changes.sessions.push({...header,messages});
+      for(const msg of items){
+        const index=messages.indexOf(msg);
+        if(index>=0)changes.messages.push({sessionId:session.id,seq:(session.historyOffset || 0)+index,body:sanitizeValue(msg,0,[])});
+      }
+    }
+    for(const id of changedTasks){
+      const row=book?.record(id);
+      if(!row)continue;
+      changes.tasks.push(taskRow(row));
+      const plan=plans.get(row.owner+"/"+id);
+      if(plan)changes.plans.push(plan);
+    }
+    for(const key of changedResearch)if(research[key])changes.research[key]=research[key];
+    return changes;
+  }
+  function clearChanges(){
+    drafts.clear();changedTasks.clear();changedResearch.clear();changedSessions.clear();
+  }
   let debounceTimer = null;
   let queue = Promise.resolve();
   let operations = new Map(), intents = null;
@@ -354,6 +386,7 @@
       title: title,
       backend: backend,
       messages: messages,
+      ...(raw.historyOffset>0?{historyOffset:raw.historyOffset}:{}),
       ...(usage && Object.keys(usage).length?{usage}:{}),
       ...(raw.papers?.length?{papers:S.papers.normalize(raw.papers)}:{}),
       archived: archived,
@@ -429,6 +462,7 @@
   function exportSession(session, persist=false) {
     return {
       id: session.id,
+      ...(session.historyOffset?{historyOffset:session.historyOffset}:{}),
       title: session.title,
       backend: session.backend,
       messages: sanitizeValue(persist ? session.messages.map(m=>{
@@ -479,13 +513,16 @@
     if (debounceTimer !== null) clearTimeout(debounceTimer);
     debounceTimer = null;
     return serialize(async () => {
-      if ((!dirty && !drafts.size) || !statePath) return;
+      if ((!dirty && !drafts.size && !changedTasks.size && !changedSessions.size && !changedResearch.size) || !statePath) return;
       const partial = !dirty && records;
-      const edits = Array.from(drafts.values());
-      drafts.clear();
+      const edits = partial && delta();
+      clearChanges();
       dirty = false;
       try {
-        if (partial && await records.drafts(edits)) return;
+        if (partial && await records.commit(edits)){
+          if(edits.tasks.length || Object.keys(edits.research).length)S.columns?.refresh();
+          return;
+        }
         S.columns?.refresh();
         await persist();
       } catch (err) {
@@ -511,8 +548,16 @@
     schedule();
   }
 
-  function touch() {
-    dirty = true;
+  // Structural edits use a snapshot. Streamed answers, task events and
+  // research edits only encode the affected rows when this writer runs.
+  function touch(change) {
+    const {task,session,messages=[],collection}=change || {};
+    if(session && !session.pending){
+      if(!changedSessions.has(session))changedSessions.set(session,new Set());
+      for(const m of messages)changedSessions.get(session).add(m);
+    }else if(task && book?.record(task))changedTasks.add(task);
+    else if(collection && Object.hasOwn(research,collection))changedResearch.add(collection);
+    else dirty=true;
     schedule();
   }
 
@@ -541,10 +586,11 @@
       journal = database;
       records = new S.core.Records(database);
     }
-    drafts.clear();
+    clearChanges();
     const legacy = await IOUtils.exists(path);
     const digest = records && legacy ? await IOUtils.computeHexDigest(path,"sha256") : null;
-    const opened = await records?.open(digest);
+    const opened = await records?.open(digest,{paged:true});
+    migrationChanges=[];
     const loaded = !!opened?.state || legacy;
     migrationNotice = opened?.changed ? "旧版会话文件已发生变化。当前使用 3.0 数据库，两边的改动已分别保留，未自动合并。" : "";
     let raw = opened?.state || {version: VERSION, projects: {}};
@@ -559,6 +605,15 @@
     operations = journal?.operations ? await journal.operations() : new Map(raw.operations || []);
     intents = journal?.lookup ? intentWriter(journal) : null;
     const recovered = { count: 0 };
+    if(records && legacy && !opened.state)records.importLegacy(raw);
+    if(records && legacy && opened.changed){
+      try{
+        migrationChanges=await records.compareLegacy(JSON.parse(await IOUtils.readUTF8(path)));
+      }catch{
+        // A stale or damaged legacy file must never replace a working private database.
+        migrationNotice+=" 旧版文件无法对账，请检查原文件。";
+      }
+    }
     if(S.core?.migrateTasks)raw=S.core.migrateTasks(raw);
     migration=raw.migration;
     if(migration?.issues?.length)migrationNotice=[migrationNotice,...migration.issues].filter(Boolean).join(" ");
@@ -826,6 +881,32 @@
     return true;
   }
 
+  // Reading for inference/export must not change the page the reader sees.
+  // Serialize concurrent scroll requests and reject responses from an old DB.
+  function earlier(session,{all=false,prepend=false,current}={}) {
+    const source=records;
+    return serialize(async()=>{
+      if(!source || source!==records || !session.historyOffset)return [];
+      let before=session.historyOffset;
+      const pages=[];
+      do{
+        const rows=await source.messages(session.id,before,all?500:50);
+        if(!rows.length || rows[0].seq+rows.length!==before)throw Error("本地历史记录有缺失，请检查数据库。");
+        if(source!==records || current && !current())return [];
+        const messages=normalizeMessages(rows.map(row=>row.body));
+        if(messages.length!==rows.length)throw Error("无法读取早期对话。");
+        pages.push(messages);
+        before=rows[0].seq;
+      }while(all && before);
+      const prefix=pages.reverse().flat();
+      if(prepend){
+        session.messages=prefix.concat(session.messages);
+        session.historyOffset=before;
+      }
+      return prefix;
+    });
+  }
+
   function fork(key, id, messageIndex, beforeAnswer=false) {
     if (!isSafeKey(key)) return null;
     const entry = projects.get(key);
@@ -881,6 +962,8 @@
     init, close, touchDraft, operation, acceptOperation,
     get intents(){return intents;},
     readPersisted: () => records.read(),
+    earlier,
+    get migrationChanges() {return migrationChanges;},
     get migrationNotice() {return migrationNotice;},
     research(key) {
       if (!isSafeKey(key) || Object.hasOwn(Object.prototype,key)) throw Error('研究数据键无效');
