@@ -46,8 +46,27 @@ function setup(){
   reload();
   const act=(action,rule,opts={})=>S.watch.invoke(ctx,{}, {action,id:rule?.id,...opts});
   const create=opts=>S.watch.create(ctx,{question:"泛化改善了吗？",...opts});
-  return {S,state,ctx,add,attach,act,create,reload,timers,collection};
+  return {S,state,ctx,add,attach,act,create,reload,timers,collection,zotero};
 }
+test("I02 implicit collection comes from submission, explicit key wins, missing or deleted never broadens",async()=>{
+  const {S,ctx,collection,zotero,state,add}=setup();
+  add();
+  const earlier={...collection,key:"EARLIER1",name:"提交时分类"};
+  zotero.Collections.getByLibraryAndKey=(lib,key)=>[earlier,collection].find(c=>c.key===key);
+  S.selectedCollection=()=>assert.fail("should not read live selection");
+  const create=(target,collectionKey)=>S.watch.invoke(ctx,{},{
+    action:"create",scope:"collection",question:"test",collectionKey
+  },{collection:target});
+  const first=await create(earlier);
+  assert.equal(first.collectionKey,earlier.key);
+  assert.equal(first.baseline,0);
+  assert.equal((await create(earlier,collection.key)).baseline,1);
+  earlier.deleted=true;
+  await assert.rejects(create(earlier),/已删除/);
+  await assert.rejects(create(null),/选择一个分类/);
+  await assert.rejects(create({...collection,libraryID:2}),/选择一个分类/);
+  assert.equal(state.scans,2);
+});
 test("G01 library and explicit category stay fixed, removal and pause stop new work",async()=>{
   const {act,state,add,create,S,ctx,collection}=setup();
   add();add({folder:"OTHER000"});add({libraryID:2});

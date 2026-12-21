@@ -4,6 +4,7 @@
 "use strict";
 const data=()=>S.lab.data("focus");
 const active=new WeakMap();
+const turns=new WeakMap();
 const normalize=s=>s.normalize("NFKC").replace(/[\s\u00ad\u200b]+/gu,"");
 const short=(text,n=60)=>text.length>n?text.slice(0,n)+"…":text;
 const key=ctx=>[ctx.item.libraryID,ctx.parent.key,ctx.item.key].join("/");
@@ -39,11 +40,13 @@ function navigate(ctx,row){
   const {pageIndex,rects}=row;
   return ctx.reader.navigate(rects?.length?{position:{pageIndex,rects}}:{pageIndex});
 }
-function create(ctx,paint){
+function create(ctx,paint,selection=ctx.selection,visible=selection?.pageIndex ?? page(ctx)){
   let rows=[],index=-1,stamp,request,closed=false,notice="",choices=[],from=null,answer="",question="";
+  let unresolved=false;
+  const attachment=key(ctx);
   const now=()=>rows[index];
   const valid=async()=>{
-    if(closed || ctx.item.deleted || stamp!==await ctx.item.attachmentModificationTime || closed)
+    if(closed || ctx.item.deleted || key(ctx)!==attachment || stamp!==await ctx.item.attachmentModificationTime || closed)
       throw Error("附件已变化，请重新打开专注阅读。");
   };
   function stop(){
@@ -52,25 +55,27 @@ function create(ctx,paint){
   function change(i,reason=""){
     if(!rows[i])throw Error("未找到目标段落。");
     stop();
-    index=i;notice=reason;choices=[];from=null;answer="";
+    index=i;notice=reason;choices=[];from=null;answer="";unresolved=false;
     paint();
   }
   function select(text,pageIndex){
     const candidates=locate(rows,text,pageIndex);
     if(candidates.length===1)change(candidates[0]);
     else{
+      stop();answer="";unresolved=true;
       notice=candidates.length?"有多处相同文字，请选择。":"无法唯一定位选段，请在本页另选一段。";
       choices=candidates;from=null;paint();
     }
   }
   async function init(){
+    if(selection?.attachmentKey && selection.attachmentKey!==ctx.item.key ||
+       selection?.attachmentID!=null && selection.attachmentID!==ctx.item.id)
+      throw Error("选段所属附件已变化，请重新选择。");
     stamp=await ctx.item.attachmentModificationTime;
     if(!stamp)throw Error("请先下载 PDF。");
     rows=await S.pdfParagraphs(ctx,ctx.item);
     await valid();
     if(!rows.length)throw Error("此 PDF 没有可提取的段落，扫描件请先 OCR。");
-    const selection=ctx.selection;
-    const visible=selection?.pageIndex ?? page(ctx);
     index=rows.findIndex(r=>r.pageIndex===visible);
     if(index<0){
       const next=rows.findIndex(r=>r.pageIndex>visible);
@@ -107,7 +112,7 @@ function create(ctx,paint){
     if(saved.attachment===ctx.item.key && saved.stamp===stamp && exact!==-1){
       await go(exact);return;
     }
-    stop();answer="";from=saved;
+    stop();answer="";from=saved;unresolved=true;
     // Keep all plausible matches. A different edition must never silently
     // inherit the old position, even if only a single candidate survives.
     choices=locate(rows,saved.quote);
@@ -165,11 +170,12 @@ function create(ctx,paint){
   function state(){
     const row=now();
     const describe=i=>({id:rows[i].id,page:rows[i].pageIndex+1,text:rows[i].text});
-    return {current:row&&describe(index),count:rows.length,number:index+1,question,answer,notice,
+    return {current:!unresolved && row?describe(index):null,count:rows.length,number:unresolved?null:index+1,question,answer,notice,
       bookmark:mark(ctx),candidates:choices.map(describe),generating:!!request};
   }
   async function run(owner,{action,id,text,attachment}){
     if(action==="status")return state();
+    if(unresolved && (Object.hasOwn(prompts,action) || ["save","note"].includes(action)))return state();
     if(action==="resume"){
       const saved=attachment?data().marks?.[[ctx.item.libraryID,ctx.parent.key,attachment].join("/")]:mark(ctx);
       await resume(saved);
@@ -192,7 +198,7 @@ function create(ctx,paint){
     return state();
   }
   return {init,state,run,select,go,save,stop,destroy(){closed=true;stop();},
-    model:()=>({rows,index,question,answer,notice,choices,from,request}),
+    model:()=>({rows,index,question,answer,notice,choices,from,request,unresolved}),
     edit:value=>{question=value;},notice:value=>{notice=value;paint();}};
 }
 function mount({ctx,root,el,button,close,ask,session}){
@@ -262,7 +268,8 @@ function mount({ctx,root,el,button,close,ask,session}){
     }
     note.hidden=!m.answer || !!m.request;
     cancel.hidden=!m.request;
-    for(const btn of modes)btn.disabled=!!m.request;
+    save.disabled=follow.disabled=m.unresolved;
+    for(const btn of modes)btn.disabled=!!m.request || m.unresolved;
     result.textContent=m.answer;
     if(question.value!==m.question)question.value=m.question;
     if(m.request)return;
@@ -312,16 +319,24 @@ function mount({ctx,root,el,button,close,ask,session}){
     }
   };
 }
-async function invoke(ctx,session,args){
+async function invoke(ctx,session,args,workspace={}){
   if(!ctx.reader)throw Error("请在 PDF 阅读器中使用专注阅读。");
-  let panel=active.get(ctx.reader);
-  if(!panel){
-    await S.lab.open(ctx,"focus");
-    panel=active.get(ctx.reader);
+  const bound=Object.hasOwn(workspace,"source");
+  const source=bound?workspace.source ?? null:ctx.selection;
+  // The tool owns a cursor for the duration of a turn. A panel refresh or
+  // unrelated selection must not move it between brief, pick and save.
+  const token=workspace.focusScope || (bound && source) || ctx.reader;
+  const registry=token===ctx.reader?active:turns;
+  let cursor=registry.get(token);
+  if(!cursor){
+    const reader=create(ctx,()=>{},source,source?.pageIndex ?? (workspace.page?workspace.page-1:page(ctx)));
+    cursor={reader,ready:reader.init()};
+    registry.set(token,cursor);
   }
-  if(!panel)throw Error("未能打开专注阅读。");
-  await panel.ready;
-  return panel.reader.run(session,args);
+  try{await cursor.ready;}
+  catch(e){if(registry.get(token)===cursor)registry.delete(token);throw e;}
+  if(workspace.signal?.aborted)throw Error("已停止");
+  return cursor.reader.run(session,args);
 }
 S.focus={questions,invoke};
 S.lab.register({id:"focus",title:"专注阅读",icon:"page",visible:ctx=>!!ctx.reader,mount,invoke,tools:[{

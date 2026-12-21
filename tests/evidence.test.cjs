@@ -157,3 +157,38 @@ test("saved subscription keeps its original research snapshot after a manual pro
   assert.deepEqual(update.rows.map(r=>r.key),[a.key,c.key]);
   assert.deepEqual(logs.at(-1).retained.map(r=>r.key),[a.key]);
 });
+test("I01 watch sends only changed in-scope papers and never resolves the other papers",async()=>{
+  const {run,S,ctx,logs,a,b,p,q,state}=setup();
+  const base=await run({items:[a]});
+  const folder=[],collection={key:"FOLDER02",name:"B only",libraryID:1};
+  S.selectedCollection=()=>collection;
+  S.arxivID=()=>null;
+  S.store.flush=async()=>{};
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/watch.js","utf8"))(S,{
+    Search:class{addCondition(){} search(){return folder;}},
+    Collections:{getByLibraryAndKey:()=>collection},
+    Items:{getAsync:items=>items,get:ids=>[p,q].filter(pdf=>ids.includes(pdf.key))},
+    Utilities:{randomString:()=>"rule"}
+  });
+  const rule=await S.watch.create(ctx,{snapshot:base.id,scope:"collection",actionMode:"compare"});
+  p.pages=["New text outside the subscribed folder."];
+  p.attachmentModificationTime++;
+  const reads=[];
+  state.onRead=pdf=>reads.push(pdf.key);
+  folder.push(b);
+  const original=a.getAttachments;
+  a.getAttachments=()=>assert.fail("out-of-scope metadata lookup");
+  const update=await S.watch.check(ctx,rule.id);
+  assert.deepEqual(update.changes.map(c=>c.key),[b.key]);
+  assert.deepEqual(reads,[q.key]);
+  assert.deepEqual(logs.at(-1).papers.map(r=>r.key),[b.key]);
+  assert.deepEqual(logs.at(-1).retained.map(r=>r.key),[a.key]);
+  assert.doesNotMatch(JSON.stringify(logs.at(-1)),/New text outside|First paper uses/);
+  const saved=S.evidence.list(ctx)[0];
+  assert.deepEqual(saved.historical,[a.key]);
+  assert.deepEqual(saved.rows[0],base.rows[0]);
+  a.getAttachments=original;
+  await run({project:base.project});
+  assert.deepEqual(reads,[q.key,p.key]);
+  assert.match(JSON.stringify(logs.at(-1)),/New text outside/);
+});

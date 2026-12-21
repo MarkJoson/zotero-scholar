@@ -137,3 +137,51 @@ test("reader delegation delivers one passive receipt when followUp is false", as
 test("reader delegation resumes exactly once with a transient receipt when followUp is true", async () => {
   await runScenario(true);
 });
+
+for(const backend of ["chat","opencode"])test("I03 "+backend+" guided replies keep provenance across compression, reopen and fork",async()=>{
+  const {S,ctx,session,alerts,errors}=createHarness(false);
+  S.core=require("./core.cjs");
+  ctx.parent={key:"P",libraryID:1};
+  const data={};
+  session.backend=backend;
+  S.config=()=>({baseURL:"http://local",model:"test",managed:{id:"test",model:"test",url:"http://local"}});
+  S.lab={data:()=>data,register:f=>S.feature=f,mount:noop};
+  for(const name of ["guidance","memory"]){
+    const code=fs.readFileSync(path.join(__dirname,"../plugin/src",name+".js"),"utf8");
+    new Function("Scholar","Zotero",code)(S,{Utilities:{randomString:()=>"id1"}});
+  }
+  const word="PREVIOUS_TERM_X17";
+  const memory=S.memory.save(ctx,session,{scope:"global",kind:"preference",text:word});
+  const logs=[];
+  S.agentRuntime.run=opts=>S.guidance.generate(opts,async req=>{
+    logs.push({content:JSON.stringify(req.messages),remoteId:req.session.remoteId});
+    if(logs.length===1){
+      if(backend==="opencode")req.onRemote("original");
+      S.guidance.enqueue(session,S.guidance.choices(session)[0].id,"再补充一段");
+    }
+    req.onContextInput(100*logs.length);
+    return logs.length===2?"echo "+word:"ok";
+  });
+  const view=S.connect(ctx,null);
+  await view.act("send","第一轮");
+  assert.equal(logs.length,2);
+  assert.equal(session.messages[1].contextUsage.input,100);
+  assert.equal(session.messages.at(-1).contextUsage.input,200);
+  const reopened=JSON.parse(JSON.stringify(session));
+  S.memory.mutate(ctx,memory,"forget");
+  for(const fork of [reopened,{...reopened,messages:structuredClone(reopened.messages),remoteId:null}]){
+    S.memory.setCompression(fork,true);
+    const messages=[{role:"system",content:""}],answer={};
+    S.memory.prepare(ctx,fork,null,messages,{answer});
+    assert.ok(!JSON.stringify(messages).includes(word));
+    assert.ok(!answer.contextUsage.summary.includes(word));
+  }
+  assert.throws(()=>S.feature.invoke(ctx,session,{action:"read",number:4}),/当前范围/);
+  await view.act("send","下一轮");
+  assert.deepEqual(logs.map(x=>x.content.includes(word)),[true,true,false]);
+  assert.ok(!logs[2].remoteId);
+  assert.equal(session.messages[3].text,"echo "+word);
+  await view.act("send","主动输入 "+word);
+  assert.ok(logs[3].content.includes(word));
+  assert.deepEqual([alerts,errors],[[],[]]);
+});

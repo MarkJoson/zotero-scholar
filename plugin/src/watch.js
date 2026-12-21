@@ -84,24 +84,33 @@ function diff(rule,latest){
   }
   return {seen,changes};
 }
-async function create(ctx,args,signal){
+async function create(ctx,args,signal,submitted){
   const source=args.snapshot && snapshots(ctx).find(s=>s.id===args.snapshot);
   if(args.snapshot && !source)throw Error("所选证据表不在当前文库。");
   const question=tidy(args.question) || source?.question;
   if(!question)throw Error("请填写研究问题。");
-  const scope=args.scope || "library",collection=scope==="collection" && S.selectedCollection(ctx.win);
+  const scope=args.scope || "library";
   const frequency=args.frequency || "manual",actionMode=args.actionMode || "notify",notify=args.notify || "badge";
   if(!Object.hasOwn(periods,frequency) || !["notify","compare"].includes(actionMode) ||
      !["library","collection"].includes(scope) || !["badge","silent"].includes(notify))
     throw Error("请选择范围、频率、执行方式和通知方式。");
   const id=tidy(args.arxiv) && S.parseArxiv(args.arxiv);
-  const rule={id:uid(),libraryID:lib(ctx),question,scope,collectionKey:scope==="collection"?args.collectionKey || collection?.key:undefined,
+  let collectionKey;
+  if(scope==="collection"){
+    if(args.collectionKey!=null)collectionKey=tidy(args.collectionKey);
+    else{
+      const collection=submitted===undefined?S.selectedCollection(ctx.win):submitted;
+      if(collection?.libraryID===lib(ctx))collectionKey=collection.key;
+    }
+    if(!collectionKey)throw Error("请明确选择一个分类。");
+  }
+  const rule={id:uid(),libraryID:lib(ctx),question,scope,collectionKey,
     frequency,keywords:tidy(args.keywords),actionMode,notify,arxiv:id || null,remoteVersion:split(id).version,
     project:source?.project,snapshot:source?.id,created:now(),updates:[],seen:{},paused:false};
-  if(scope==="collection" && !rule.collectionKey)throw Error("请明确选择一个分类。");
   rule.scopeName=folder(rule)?.name || Zotero.Libraries.get(rule.libraryID).name;
   const baseline=await scan(rule,signal);
   if(signal?.aborted)throw Error("订阅已取消。");
+  folder(rule);
   const result=diff(rule,baseline);
   rule.seen=result.seen;
   rule.baseline=result.changes.length;
@@ -180,7 +189,7 @@ async function compare(ctx,rule,batches,signal){
     await S.store.flush();
     guard(rule,signal);
     const result=await S.evidence.run(ctx,rule,{question:rule.question,project:rule.project,
-      baseSnapshot:rule.snapshot,items,signal,onProgress:phase=>{
+      baseSnapshot:rule.snapshot,items,incremental:true,signal,onProgress:phase=>{
         for(const entry of entries)entry.progress=phase;
         S.refreshStudySessions?.();
       }});
@@ -297,7 +306,8 @@ function summary(r){
 async function invoke(ctx,session,args,workspace={}){
   const {action,id,entry}=args;
   if(action==="list")return {rules:list(ctx).map(summary),questions:questions(ctx)};
-  if(action==="create")return summary(await create(ctx,args,workspace.signal));
+  if(action==="create")return summary(await create(ctx,args,workspace.signal,
+    Object.hasOwn(workspace,"collection")?workspace.collection ?? null:undefined));
   if(["pause","resume","remove"].includes(action))return control(ctx,id,action);
   const rule=requireRule(ctx,id);
   if(action==="check"){

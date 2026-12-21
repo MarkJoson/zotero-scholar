@@ -152,7 +152,7 @@
   S.agents.registerTools("reader",[catalog],(_,{runCatalog,signal},args)=>runCatalog(args,signal));
   S.agents.registerTools("reader",S.changeTools,(name,{planChange},args)=>planChange(name,args));
   S.readingTools=()=>S.agents.tools("reader");
-  S.researchTurn = (ctx,source,selected,collection,onTool,onProposal,session,events)=>{
+  S.researchTurn = (ctx,source,selected,collection,onTool,onProposal,session,events,readingScope)=>{
     const library=!!ctx.libraryID;
     const id=ctx.libraryID || ctx.parent.libraryID;
     const current=library ? null : ctx.parent;
@@ -201,7 +201,7 @@
       return {text:result.text,results:result.results?.map(r=>({...r,path:r.key?"papers/"+r.key+"/":undefined})),
         pending:!!result.proposal};
     }
-    const workspace={ctx,session,selected,source,page,collection,events,files,planChange,runCatalog};
+    const workspace={ctx,session,selected,source,page,collection,focusScope:readingScope || {},events,files,planChange,runCatalog};
     const binding=S.agents.bindTools("reader");
     async function invoke(name,args,signal){
       const display=onTool(name,args);

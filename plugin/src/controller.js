@@ -66,12 +66,20 @@
     const library=opts.delegation ? !!opts.delegation.library : !!ctx.libraryID;
     const command=library && !opts.delegation && S.catalogCommand(text);
     const pinned=library && !command && !!session.papers?.length;
-    const targets=opts.delegation ? (opts.delegation.targets ?? null) :
+    let targets=opts.delegation ? (opts.delegation.targets ?? null) :
       pinned?S.papers.resolve(ctx,session):library && command?.kind!=="count" && S.targets(ctx);
-    const collection=opts.delegation ? (opts.delegation.collection ?? null) : S.selectedCollection?.(ctx.win);
+    let collection=opts.delegation ? (opts.delegation.collection ?? null) : S.selectedCollection?.(ctx.win);
     const retry=!opts.delegation && retryIndex!==null;
 
-    const source = opts.delegation ? null : retry?session.messages[retryIndex-1].source:ctx.selection;
+    let source = opts.delegation ? null : retry?session.messages[retryIndex-1].source:ctx.selection;
+    const readingScope=!command && S.core?.captureReadingScope({
+      libraryID:ctx.libraryID || ctx.parent?.libraryID,parentKey:ctx.parent?.key,attachmentKey:ctx.item?.key,
+      selected:targets || [],source,collection
+    });
+    if(readingScope){
+      ({source,collection}=readingScope);
+      if(library)targets=readingScope.selected;
+    }
     if (quick && !source) throw new Error("请先在 PDF 中选择一段文字。");
     const translation = quick === "translate";
     const oc = session.backend === "opencode" && !translation;
@@ -147,6 +155,7 @@
       });
     }
     let answer = {role:"assistant",agent:!quick && !command?"reader":undefined,text:"",source,partial:true,translation,local:!!command};
+    if(readingScope)answer.readingScope=readingScope;
     if(retry){
       const past=[...(previous.past || [])];
       if(!previous.failed && !previous.partial && previous.text)past.push(previous.text);
@@ -237,7 +246,7 @@
         if(!active())return;
         if(data.change)(answer.changes ||= []).push(data.change);
         else Object.assign(answer,{results:data.results,proposal:data.proposal});
-      },session,events);
+      },session,events,readingScope);
       if(research){
         const decisions=scope.messages.slice(-24).flatMap(m=>m.changes || [])
           .filter(c=>["applied","undone","dismissed"].includes(c.status))
@@ -271,6 +280,8 @@
             answer.citations=Object.fromEntries([...research.refs].filter(([token])=>answer.text.includes(token)));
           delete answer.partial;
           answer={role:"assistant",agent:answer.agent,text:"",partial:true,translation};
+          if(readingScope)answer.readingScope=readingScope;
+          onContextInput?.follow?.(answer);
           session.messages.push(answer);
           directText="";onPhase("处理引导消息");
           return true;

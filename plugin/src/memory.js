@@ -83,8 +83,14 @@ function transcript(raw,memories){
   const keys=new Set(memories.map(stamp));
   // Old responses may echo a now forgotten preference. Keep those turns in
   // the UI but omit them from automatic replay and extractive summaries.
-  return raw.map((m,i)=>({m,i})).filter(({m})=>visible(m) &&
-    !m.contextUsage?.keys?.some(k=>!keys.has(k)));
+  let previous;
+  return raw.map((m,i)=>({m,i})).filter(({m,i})=>{
+    // 2.x did not stamp a reply following a guidance-only prompt. Its
+    // prompt was an extension of the preceding request in the same turn.
+    if(m.contextUsage)previous=m.contextUsage;
+    const provenance=m.contextUsage || (m.role==="assistant" && raw[i-1]?.guide?.state==="follow" && previous);
+    return visible(m) && !provenance?.keys?.some(k=>!keys.has(k));
+  });
 }
 function excerpt({m,i}){
   const source=m.source?.pageIndex!=null?" · 第 "+(m.source.pageIndex+1)+" 页":"";
@@ -169,13 +175,18 @@ function prepare(ctx,session,collection,messages,{scope=session,config=S.config(
   messages.push(...extra);
   if((last?.cut || 0)!==cut || JSON.stringify(last?.keys || [])!==JSON.stringify(keys) ||
      controls || pressure && !cut)detach(session);
-  const info={keys,model,limit,input:null,cut,history:session.backend==="opencode" && session.remoteId?
+  let info={keys,model,limit,input:null,cut,history:session.backend==="opencode" && session.remoteId?
     null:Math.max(0,messages.length-2),summary,
     sources:[ctx.libraryID?"文库":"论文",rows.at(-1)?.m.source && "选段",collection?.libraryID===library(ctx) && collection.name,
       ...new Set(records.map(r=>scopes[r.scope]+"记忆")),tasks.length && "任务"].filter(Boolean)};
   if(answer)answer.contextUsage=info;
   S.store.touch();
-  return input=>{info.input=Number.isSafeInteger(input) && input>0?input:null;};
+  function record(input){info.input=Number.isSafeInteger(input) && input>0?input:null;}
+  record.follow=next=>{
+    info={...info,input:null,history:info.history===null?null:info.history+2};
+    next.contextUsage=info;
+  };
+  return record;
 }
 function describe(session){
   const info=lastUsage(session);
@@ -302,8 +313,8 @@ function invoke(ctx,session,args,workspace={}){
   const collection=Object.hasOwn(workspace,"collection")?workspace.collection:current(ctx);
   if(args.action==="list")return {records:active(ctx,collection)};
   if(args.action==="read"){
-    const row=scopeOf(session)[args.number-1];
-    if(!Number.isSafeInteger(args.number) || !row || !visible(row))throw Error("未找到指定轮次的原消息。");
+    const row=transcript(scopeOf(session),active(ctx,collection)).find(({i})=>i===args.number-1)?.m;
+    if(!Number.isSafeInteger(args.number) || !row)throw Error("未找到当前范围可用的原消息。");
     return {role:row.role,text:row.text,source:row.source,citations:row.citations};
   }
   if(args.action==="show" || args.action==="propose"){

@@ -25,14 +25,23 @@ function sources(ctx,key){
 }
 // Lock parent and attachment keys before any asynchronous work. An update
 // preserves the rest of the project even if the UI selection changed.
-function freeze(ctx,scope,items){
+function freeze(ctx,scope,items,history){
   const byKey=new Map((scope || []).map(p=>[p.key,p]));
+  const submitted=new Set();
   for(const input of items || []){
     const {key,attachmentKey}=typeof input==="string"?{key:input}:input;
     if(typeof key!=="string" || !keyPattern.test(key) || attachmentKey && !keyPattern.test(attachmentKey))throw Error("文献或附件编号无效。");
+    submitted.add(key);
     byKey.set(key,{key,attachmentKey:attachmentKey || byKey.get(key)?.attachmentKey});
   }
   return Array.from(byKey.values(),({key,attachmentKey})=>{
+    // The watch change set is the complete read allowlist. Do not resolve,
+    // stat or revalidate attachments belonging only to the old snapshot.
+    if(history && !submitted.has(key)){
+      const saved=history.find(row=>row.key===key && row.attachmentKey===attachmentKey);
+      if(!saved)throw Error("旧表缺少对应的证据记录，请先核对历史版本。");
+      return {key,attachmentKey,saved};
+    }
     const {item,pdfs}=sources(ctx,key);
     const pdf=attachmentKey?pdfs.find(p=>p.key===attachmentKey):
       pdfs.find(p=>p.fileExistsCached?.()!==false) || pdfs[0];
@@ -161,13 +170,15 @@ function verify(entry,output){
   if(rejected)row.status+=" · 已排除 "+rejected+" 条页码或摘录不符的结果";
   return row;
 }
-async function run(ctx,session,{question,project,baseSnapshot,items,signal,onProgress,terms,replace=false,force=false}={}){
+async function run(ctx,session,{question,project,baseSnapshot,items,signal,onProgress,terms,replace=false,force=false,incremental=false}={}){
   const previous=project && list(ctx).find(s=>s.project===project && (!baseSnapshot || s.id===baseSnapshot));
   if(project && !previous)throw Error("找不到当前文库的研究项目。");
   question=tidy(question || previous?.question);
   terms=tidy(terms ?? previous?.terms);
   if(!question)throw Error("请写下比较问题。");
-  const scope=freeze(ctx,replace?[]:previous?.scope,items ?? (previous?[]:selected(ctx,session)));
+  if(incremental && (!items?.length || project && !baseSnapshot))throw Error("缺少订阅更新范围或原表。");
+  const scope=freeze(ctx,replace?[]:previous?.scope,items ?? (previous?[]:selected(ctx,session)),
+    incremental && previous?.rows);
   if(!scope.length)throw Error("请先选择或固定文献。");
   if(scope.length>50)throw Error("单个项目支持 50 篇，请分组比较。");
   project=previous?.project || uid();
@@ -182,6 +193,10 @@ async function run(ctx,session,{question,project,baseSnapshot,items,signal,onPro
     const entries=[];
     for(const paper of scope){
       guard(signal);
+      if(paper.saved){
+        entries.push({reuse:paper.saved,historical:true});
+        continue;
+      }
       onProgress?.("检索 "+(entries.length+1)+" / "+scope.length+" · "+paper.title);
       entries.push(await read(ctx,paper,question+" "+terms,budget,prior.find(r=>r.key===paper.key)));
     }
@@ -193,19 +208,22 @@ async function run(ctx,session,{question,project,baseSnapshot,items,signal,onPro
     let output={papers:[]};
     if(papers.length){
       onProgress?.("比较 "+papers.length+" 篇 · 复用 "+retained.length+" 篇");
-      const text=JSON.stringify({question,terms,papers,retained:retained.map(({key,title,findings})=>({key,title,findings}))});
+      const text=JSON.stringify({question,terms,papers,retained:retained.map(({key,title,findings})=>({
+        key,title,findings:findings.map(({dimension,claim,condition,stance})=>({dimension,claim,condition,stance}))
+      }))});
       output=decode(await S.lab.generate(ctx,session,{system,text,signal}));
     }
     guard(signal);
     const rows=entries.map(entry=>entry.reuse || verify(entry,output));
-    for(const row of rows){
-      if(!row.version)continue;
+    for(const [index,row] of rows.entries()){
+      if(!row.version || entries[index].historical)continue;
       const pdf=sources(ctx,row.key).pdfs.find(p=>p.key===row.attachmentKey);
       if(await stamp(pdf)!==row.modified)throw Error("比较期间 PDF 已变化，请更新该篇。已保留原表。");
     }
     guard(signal);
     const snapshot={libraryID:lib(ctx),id:uid(),project,question,terms,created:Date.now(),previous:previous?.id,
       scope:scope.map(({key,attachmentKey})=>({key,attachmentKey})),rows,comparison:tidy(output.comparison),
+      historical:entries.filter(e=>e.historical).map(e=>e.reuse.key),
       changed:changed.map(e=>e.row.key),reused:retained.map(r=>r.key)};
     snapshots().unshift(snapshot);
     S.store.touch();

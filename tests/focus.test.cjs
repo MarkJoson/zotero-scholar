@@ -34,6 +34,7 @@ function fixture(){
 test("native positions follow SDT order across columns and pages, navigation has zero model calls",async()=>{
   const f=fixture();
   f.set(["left","right"],Array.from({length:22},(_,i)=>"row "+i));
+  f.open();
   const state=await f.call("status");
   assert.equal(state.number,1);
   assert.equal((await f.call("next")).current.text,"right");
@@ -44,6 +45,40 @@ test("native positions follow SDT order across columns and pages, navigation has
   assert.equal(f.generated.length,0);
   f.root.keydown({key:"Escape",preventDefault(){},stopPropagation(){}});
   assert.equal(f.closed,1);
+});
+test("I08 tool and button agree on the submitted passage without opening a panel",async()=>{
+  const f=fixture();
+  const source={pageIndex:0,text:"selected sentence",attachmentID:5,attachmentKey:"A"};
+  f.set(["first","second selected sentence","third"]);
+  f.S.lab.open=()=>assert.fail("tool must not open a panel");
+  const workspace={source,focusScope:{}};
+  const invoke=action=>f.S.focus.invoke(f.ctx,f.owner,{action},workspace);
+  const brief=invoke("brief");
+  f.ctx.selection={pageIndex:0,text:"third"};
+  assert.equal((await brief).current.id,"p1.2");
+  f.open();
+  assert.equal((await f.call("status")).current.id,"p1.3");
+  assert.equal((await invoke("save")).bookmark.id,"p1.2");
+  f.ctx.selection=source;
+  f.open();
+  assert.equal((await f.call("brief")).current.id,"p1.2");
+  assert.deepEqual(f.generated.map(r=>r.text),["second selected sentence"]);
+  assert.equal((await invoke("next")).current.id,"p1.3");
+  assert.equal((await invoke("save")).bookmark.id,"p1.3");
+  await assert.rejects(f.S.focus.invoke(f.ctx,f.owner,{action:"brief"},{source:{...source,attachmentKey:"B"}}),/附件/);
+});
+test("I08 ambiguous matches cannot dispatch or bookmark the first paragraph",async()=>{
+  const f=fixture();
+  f.set(["first","duplicate","duplicate"]);
+  const workspace={source:{text:"duplicate",pageIndex:0}};
+  const invoke=(action,id)=>f.S.focus.invoke(f.ctx,f.owner,{action,id},workspace);
+  const result=await invoke("brief");
+  assert.equal(result.current,null);
+  assert.deepEqual(result.candidates.map(r=>r.id),["p1.2","p1.3"]);
+  assert.equal((await invoke("save")).bookmark,undefined);
+  await invoke("pick","p1.3");
+  assert.equal((await invoke("save")).bookmark.id,"p1.3");
+  assert.equal(f.generated.length,0);
 });
 test("save and continue require explicit navigation, isolate libraries, keep a question on a corrected location",async()=>{
   const f=fixture();
