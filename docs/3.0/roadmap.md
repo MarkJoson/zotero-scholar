@@ -2,7 +2,7 @@
 
 [总览](README.md) · [架构](architecture.md) · [持久化](persistence.md) · [验收矩阵](acceptance.md)
 
-**当前开发构建为 3.0.1-dev.2，R1 仍在实施。** 下表保留 M0–M9 最初的目标和验收要求。历史构建与测试见[交付记录](release.md)。后续以 [R1–R5 改进计划](remediation.md) 为执行顺序，保留 I01–I09、V01–V14 的原验收要求。
+**当前构建为 3.0.5。** 见[本轮交付与遗留项](3.0.5.md)。下表保留最初目标。历史构建见[3.0.0 交付记录](release.md)，独立复审后的工作按 [R1–R5](remediation.md) 组织。
 
 ## 版本路线
 

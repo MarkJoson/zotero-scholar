@@ -551,7 +551,10 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 root = Path(__file__).resolve().parents[1]
 credentials = os.environ.get("SCHOLAR_TEST_CREDENTIALS") == "1"
 script = root/"tests"/("live-host.js" if live else "credentials-host.js" if credentials else "host-smoke.js")
-if os.environ.get("SCHOLAR_TEST_RESEARCH"):
+editions = os.environ.get("SCHOLAR_TEST_EDITIONS")
+if editions:
+    script = root/"tests"/"editions-host.js"
+elif os.environ.get("SCHOLAR_TEST_RESEARCH"):
     script = root/"tests"/"research-host.js"
 if os.environ.get("SCHOLAR_TEST_CORE"):
     script = root/"tests"/"core-host.js"
@@ -560,7 +563,12 @@ if os.environ.get("SCHOLAR_TEST_INTERACTION"):
 subprocess.run(["node","--check",script],check=True)
 work = Path(tempfile.mkdtemp(prefix="scholar-test-"))
 restart_research = os.environ.get("SCHOLAR_TEST_RESEARCH") == "restart"
-if restart_research:
+if editions:
+    for v in ("v1", "v2"):
+        for extname in ("json", "pdf"):
+            name = f"{v}.{extname}"
+            shutil.copyfile(Path(editions)/name, work/name)
+elif restart_research:
     (work/"restart-research").touch()
 print(work, flush=True)
 paper_tex = rb"""\documentclass{article}
@@ -717,7 +725,7 @@ with (work/"log").open("w") as log:
             os.killpg(p.pid,signal.SIGTERM)
             p.wait(timeout=10)
 
-if restart_research:
+if restart_research or editions:
     for name in ("checks","result"):
         (work/name).rename(work/(name+"-before"))
     with (work/"log-reopen").open("w") as log:
