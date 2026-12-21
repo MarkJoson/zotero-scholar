@@ -4,6 +4,8 @@
 
 **[构建并安装 Scholar 2.1.0](#build)　[研究工具与实测](docs/2.1.0/README.md)　[任务、版本与模板](docs/1.5.0/README.md)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
 
+**[Scholar 3.0 重构计划](docs/3.0/README.md)** · [2.1 架构审计](docs/3.0/audit.md) · [功能缺口](docs/3.0/coverage.md) · [版本路线](docs/3.0/roadmap.md) · [验收矩阵](docs/3.0/acceptance.md)。3.0 处于设计阶段，当前构建版本仍为 2.1.0。
+
 <a id="build"></a>
 ## 构建与安装
 
@@ -175,6 +177,7 @@ OpenCode 仅由插件托管。首次使用自动下载并校验固定版本，�
 
 | 阅读顺序 | 用途 |
 |---|---|
+| [3.0 目标架构](docs/3.0/architecture.md) · [存储与升级](docs/3.0/persistence.md) | TypeScript 模块依赖、独立任务、执行协议、增量持久化与回退 |
 | [版本路线 1.5.2–2.1](docs/roadmap/README.md) · [分版验收](docs/roadmap/acceptance.md) | [自动修复范围](docs/roadmap/repair.md)与[专注阅读至持续研究的实测记录](docs/2.1.0/README.md) |
 | [任务与计划设计](docs/task-plan/README.md) | 固定任务区、Agent 协作、多轮修订与旧任务迁移 |
 | [1.2–1.5 原定路线](docs/task-plan/roadmap.md) · [原验收清单](docs/task-plan/acceptance.md) | 旧版本规划，实际交付与验证范围见 [1.5.0 记录](docs/1.5.0/README.md) |
