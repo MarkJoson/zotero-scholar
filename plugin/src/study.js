@@ -92,20 +92,6 @@ async function ask(job,system,data,role,session,signal=job.signal,turn,blockIds,
   check(job);
   return result;
 }
-// Recheck each source and result pair independently: matching array length
-// and IDs cannot catch text transferred across a protected reference.
-S.suspectTranslation=(source,text)=>{
-  const months="January February March April May June July August September October November December".split(" ");
-  const date=new RegExp("\\b("+months.join("|")+") (?=\\d{1,2},? \\d{4}\\b)","g");
-  const digits=s=>(s.normalize("NFKC").replace(/−/g,"-")
-    .replace(date,(_,name)=>(months.indexOf(name)+1)+" ")
-    .match(/(?:(?<![a-z0-9])[+±-][ \t]*)?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?(?:[ \t]*%)?/gi)||[])
-    .map(n=>n.toLowerCase().replace(/\s/g,"")).sort().join("|");
-  return digits(source)!==digits(text) ||
-    (source.length>80 && text.length<0.14*source.length) ||
-    (source.length<35 && text.length>Math.max(30,1.3*source.length)) ||
-    ((source.match(/[a-zA-Z]{2,}/g)||[]).length>=8 && !/[一-龥]/.test(text));
-};
 async function identify(job,pdf){
   const stamp=await pdf.attachmentModificationTime;
   ensure(stamp,"PDF 未下载或文件不可用。");

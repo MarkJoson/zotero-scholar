@@ -1380,10 +1380,6 @@ def problems(log, origins, targets):
             )
 
 
-def is_blocking(report):
-    return any(i.get("severity") == "error" for i in report["issues"])
-
-
 def baseline_stem(selected_main):
     # Alternate entry points share the archive but not their pagination or numbering.
     if selected_main:

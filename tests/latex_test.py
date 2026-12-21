@@ -300,6 +300,10 @@ Body text.
             engine.translated_numbers("August 9, 2022"),
             engine.translated_numbers("2022 年 8 月 9 日"),
         )
+        self.assertNotEqual(
+            engine.translated_numbers("August 9, 2022"),
+            engine.translated_numbers("2022 年 7 月 9 日"),
+        )
         source = "The robot can walk at speeds of up to 1.2 meters per second."
         segments = [(self.root / "main.tex", 0, len(source), "a", source)]
 
@@ -418,15 +422,22 @@ Body text.
             [i["severity"] for i in review([short, sentence])], ["error", "error"]
         )
         separate = review([short, names, sentence])
-        self.assertFalse(engine.is_blocking({"issues": separate}))
+        self.assertTrue(separate)
+        self.assertTrue(all(i["severity"] == "warning" and not i.get("confirmed")
+                            for i in separate))
         affiliations = "Department of Science and Engineering at the University of Technology, " * 5
-        self.assertFalse(engine.is_blocking({"issues": review([affiliations])}))
+        affiliation_issues = review([affiliations])
+        self.assertTrue(affiliation_issues)
+        self.assertTrue(all(i["severity"] == "warning" and not i.get("confirmed")
+                            for i in affiliation_issues))
         warnings = review([long], ["真实机器人实验"])
         self.assertEqual([i["kind"] for i in warnings], ["short_translation", "numeric_change"])
-        self.assertFalse(engine.is_blocking({"issues": warnings}))
+        self.assertTrue(all(i["severity"] == "warning" and not i.get("confirmed")
+                            for i in warnings))
         swapped = review(["The score rose from 12 to 19."], ["得分从 19 升至 12。"])
         self.assertEqual([i["kind"] for i in swapped], ["numeric_order"])
-        self.assertFalse(engine.is_blocking({"issues": swapped}))
+        self.assertTrue(all(i["severity"] == "warning" and not i.get("confirmed")
+                            for i in swapped))
         self.assertFalse(review(["From 12 to 19."], ["从 12 到 19。"]))
         self.assertFalse(review(["Apply 30 N from 8 to 11 seconds."], ["从 8 到 11 秒施加 30 N。"]))
 

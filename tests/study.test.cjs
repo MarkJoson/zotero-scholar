@@ -1,14 +1,39 @@
-const test=require("node:test"),assert=require("node:assert/strict");
+const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 const S={};
-new Function("Scholar",require("node:fs").readFileSync("plugin/src/study.js","utf8"))(S);
-test('LaTeX translation retries missing prose and displaced numeric fragments',()=>{
- const text="The robot can run at speeds of up to 3.2 meters per second.";
- assert.equal(S.suspectTranslation(text,text),true);
- assert.equal(S.suspectTranslation(text,"机器人跑速可达每秒 2.3 米。"),true);
- assert.equal(S.suspectTranslation(text,"机器人跑速可达每秒 3.2 米。"),false);
- assert.equal(S.suspectTranslation("Cassie","Cassie"),false);
- assert.equal(S.suspectTranslation("August 9, 2022","2022 年 8 月 9 日"),false);
- assert.equal(S.suspectTranslation("August 9, 2022","2022 年 7 月 9 日"),true);
+for(const file of ["study","translator","repair-policy"])
+ new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
+test("translation backfill keeps readable drafts with changed numbers and dates",async()=>{
+ const rows=[
+  {id:"speed",text:"The robot can run at speeds of up to 3.2 meters per second."},
+  {id:"date",text:"August 9, 2022"},
+  {id:"name",text:"Cassie"},
+ ];
+ const translated={
+  speed:"机器人跑速可达每秒 2.3 米。",
+  date:"2022 年 7 月 9 日",
+  name:"Cassie",
+ };
+ const controller=new AbortController();
+ const job={
+  win:{AbortController},signal:controller.signal,opts:{mode:"tex"},
+  config:{translationConcurrency:4,fullURL:"https://mock.invalid/v1"},update(){},
+ };
+ const calls=[];
+ const output=await S.translateRows(job,rows,null,null,async(_job,_system,items)=>{
+  calls.push(items.map(({id})=>id));
+  return JSON.stringify(items.map(({id})=>({id,text:translated[rows[Number(id)-1].id]})));
+ });
+ assert.equal(calls.length,1);
+ for(const {id} of rows)assert.equal(output.get(id),translated[id]);
+});
+test("numeric and wording warnings are readable and do not trigger repair",()=>{
+ const plan=S.repairPlan({pdfReady:true,issues:[
+  {kind:"numeric_change",severity:"warning"},
+  {kind:"numeric_order",severity:"warning"},
+  {kind:"short_translation",severity:"warning"},
+ ]});
+ assert.equal(plan.start,false);
+ assert.deepEqual(plan.targets,[]);
 });
 test('decodeRows reorders fenced JSON by exact id',()=>{
  const exp=[{id:'a',text:'x'},{id:'b',text:'y'}];

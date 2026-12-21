@@ -3,20 +3,11 @@ const assert=require("node:assert/strict");
 const fs=require("node:fs");
 const path=require("node:path");
 
-// Exercise the extension's actual loading order. No profile, HTTP or UI.
+// Exercise the production entry, replacing only external worker resources.
+const bundle=require("../packaging/application.cjs")();
 async function startup(){
-  const Services={scriptloader:{loadSubScriptWithOptions(file){
-    new Function("Scholar",fs.readFileSync(file,"utf8"))(Scholar);
-    if(file.endsWith("/host.js")){
-      Scholar.store.init=async()=>{};
-      Scholar.start=()=>{};
-    }
-  }}};
-  const {Scholar,startup}=new Function("Services","PathUtils","Zotero","ChromeUtils",
-    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}},{importESModule:()=>({Sqlite:{shutdown:{addBlocker(){},removeBlocker(){}},openConnection:()=>({execute(){return [];},executeTransaction:fn=>fn(),close(){}})}})});
-  Scholar.core=require("./core.cjs");
-  await startup({id:"test",rootURI:"plugin/"});
-  return Scholar;
+  const app=new Function((await bundle)+"\nreturn ScholarApplication;")();
+  return app.compose({id:"test"});
 }
 const names=tools=>tools.map(tool=>tool.name);
 
@@ -117,7 +108,7 @@ test("V14 quit during initial SQLite read closes once without mounting UI",async
   };
   const Sqlite={shutdown:client,openConnection:()=>opening};
   const host=new Function("ChromeUtils","Services","PathUtils","Zotero",
-    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup,shutdown};")(
+    "const ScholarApplication={compose(){}};"+fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup,shutdown};")(
     {importESModule:()=>({Sqlite})},{scriptloader:{loadSubScriptWithOptions(){}}},path,{Profile:{dir:"."}});
   let journal;
   Object.assign(host.Scholar,{core:require("./core.cjs"),start(){started++;},

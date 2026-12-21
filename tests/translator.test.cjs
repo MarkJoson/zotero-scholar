@@ -136,10 +136,14 @@ test("stop during backoff does not dispatch another request or poison the next j
   assert.equal(j.translation.retries,0);
   assert.equal((await S.translateRows(task(),rows(5),null,null,(j,s,x)=>translate(x))).size,5);
 });
-test("numeric changes are rechecked, including signed values and units",()=>{
-  for(const [a,b] of [["−3.5","3.5"],["±0.2","+0.2"],["5%","5"],["1e-3","1e+3"]])
-    assert.ok(S.suspectTranslation(a,b));
-  assert.equal(S.suspectTranslation("−2.5 %","-2.5%"),false);
+test("numeric changes alone never trigger a paid retry",async()=>{
+  const input=["−3.5","±0.2","5%","1e-3","−2.5 %"].map((text,i)=>({id:String(i+1),text}));
+  const output=["3.5","+0.2","5","1e+3","-2.5%"];
+  const j=task(1);
+  const result=await S.translateRows(j,input,null,null,async(_,system,rows)=>
+    JSON.stringify(rows.map(({id})=>({id,text:output[Number(id)-1]}))));
+  assert.deepEqual([...result.values()],output);
+  assert.equal(j.translation.requests,1);
 });
 test("a bad item cannot discard other batches; restart sends only that item",async()=>{
   const input=rows(55),cache=disk(),a=task(1);
@@ -239,7 +243,7 @@ test("F02 priority, abort and pause while queued never reserve a slot",async()=>
 test("F05 preflight uses the actual TeX block cache, duplicate headings and transport batching",async()=>{
   const cache=disk(),segments=rows(32);
   segments[31].text=segments[0].text;
-  S.translationEstimate=async()=>({cache,segments});
+  S.editions={preflight:async()=>({cache,segments})};
   const before=await S.capacity.estimate();
   assert.equal(before.requests,4);
   const job=task();
