@@ -1,6 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 function load(...modules){
-  const S={changeTools:[],toolLabels:{}};
+  const S={core:require("./core.cjs"),changeTools:[],toolLabels:{}};
   for(const name of modules)
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,{version:"10"});
   return S;

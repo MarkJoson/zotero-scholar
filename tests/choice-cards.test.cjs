@@ -132,3 +132,139 @@ test("V10 duplicate review goes to the host and read-only libraries never create
   assert.deepEqual(calls,["D1"]);
   assert.deepEqual(writes,[]);
 });
+
+function journalFixture(){
+  const f=fixture(),{S,Zotero,papers,session,folders}=f;
+  let id=0;
+  Zotero.Utilities={randomString:()=>"op"+(++id),generateObjectKey:()=>"K"+(++id)};
+  Zotero.Libraries.get=()=>({name:"文库",editable:true});
+  Zotero.Collection=class{async save(){this.id=folders.length+1;folders.push(this);}};
+  Zotero.Collections.getByLibraryAndKey=(library,key)=>folders.find(c=>c.libraryID===library && c.key===key);
+  for(const item of papers){
+    item.version=1;
+    item.removeTag=v=>item.tags.delete(v);
+    item.removeFromCollection=id=>item.folders.delete(id);
+    item.save=async()=>{item.version++;f.writes.push(item.key);};
+  }
+  const entries=new Map();
+  const {Intents}=require("./core.cjs");
+  const ledger={lookup:async id=>structuredClone(entries.get(id))};
+  let snapshot;
+  S.store.allSessions=()=>[session];
+  S.store.flush=async()=>{snapshot=structuredClone(session.messages);};
+  const load=()=>{
+    S.store.intents=new Intents(ledger,async({entry})=>{
+      f.before?.(entry);
+      entries.set(entry.intent.id,structuredClone(entry));
+      f.after?.(entry);
+    });
+  };
+  load();
+  f.restart=async()=>{
+    load();
+    session.messages=structuredClone(snapshot);
+    for(const {choice} of session.messages)if(choice?.status==="running")choice.status="error";
+    await S.recoverCatalog();
+    return session.messages.at(-1);
+  };
+  return Object.assign(f,{entries});
+}
+
+test("catalog begin failure leaves the host untouched and existing tags have no inverse",async()=>{
+  const f=journalFixture();
+  f.before=()=>{throw Error("no disk");};
+  await f.submit(f.open("tag"),"X");
+  assert.deepEqual(f.writes,[]);
+  assert.equal(f.entries.size,0);
+  f.before=null;
+  f.papers[0].tags.add("X");
+  await f.submit(f.open("tag"),"X");
+  const [existing,added]=[...f.entries.values()];
+  assert.equal(existing.receipt.unchanged,true);
+  assert.equal(added.receipt.stamp.version,2);
+  assert.deepEqual(f.session.messages.at(-1).choice.undo.rows.map(row=>row.key),["B"]);
+});
+
+test("catalog interrupted apply and undo recover without repeating either host action",async()=>{
+  const f=journalFixture(),{S,session,ctx,open,submit,writes}=f;
+  f.before=entry=>{if(entry.receipt)throw Error("finish failed");};
+  await submit(open("tag"),"X");
+  assert.deepEqual(writes,["A"]);
+  f.before=null;
+  const message=await f.restart();
+  assert.deepEqual(message.choice.undo.rows.map(row=>row.key),["A"]);
+  assert.deepEqual(writes,["A"]);
+  await submit(open("tag",{retry:message,value:"X"}),"X");
+  assert.deepEqual(writes,["A","B"]);
+  assert.deepEqual(message.choice.undo.rows.map(row=>row.key),["A","B"]);
+  f.papers[1].tags.add("手工标签");
+  S.choiceCards.reviewUndo(ctx,session,message);
+  f.before=entry=>{if(entry.receipt)throw Error("finish failed");};
+  await submit(session.choicePlan);
+  assert.deepEqual(writes,["A","B","A"]);
+  f.before=null;
+  const recovered=await f.restart();
+  assert.deepEqual(recovered.choice.undo.rows.map(row=>row.key),["B"]);
+  S.choiceCards.reviewUndo(ctx,session,recovered);
+  await submit(session.choicePlan);
+  assert.deepEqual(writes,["A","B","A"]);
+  assert.ok(f.papers[1].tags.has("X"));
+});
+
+test("catalog restart finds a committed collection by reserved key and projects completed additions",async()=>{
+  const f=journalFixture(),{folders,open,submit,writes}=f;
+  const create=open("folder",{value:"新分类"});
+  create.create=true;
+  f.after=entry=>{if(entry.receipt)throw Error("projection interrupted");};
+  await submit(create,"新分类");
+  assert.equal(folders.length,5);
+  const message=await f.restart();
+  assert.equal(message.choice.folder,5);
+  assert.deepEqual(writes,[]);
+  const retry=open("folder",{retry:message,value:message.choice.value});
+  await submit(retry,"新分类",retry.options.find(o=>o.id===5));
+  assert.deepEqual(writes,["A"]);
+  f.after=null;
+  const recovered=await f.restart();
+  assert.deepEqual(recovered.choice.undo.rows.map(row=>row.key),["A"]);
+  const last=open("folder",{retry:recovered,value:recovered.choice.value});
+  await submit(last,"新分类",last.options.find(o=>o.id===5));
+  assert.deepEqual(writes,["A","B"]);
+  assert.equal(folders.length,5);
+});
+
+test("catalog reconciliation keeps unrelated edits out of the undo receipt",async()=>{
+  const f=journalFixture();
+  f.before=entry=>{if(entry.receipt)throw Error("finish failed");};
+  const plan=f.open("tag");
+  plan.selected.delete("B");
+  await f.submit(plan,"X");
+  f.before=null;
+  f.papers[0].tags.add("手改");
+  const m=await f.restart();
+  assert.equal(m.choice.undo,undefined);
+  await f.submit(f.open("tag",{retry:m,targets:[{key:"A",title:"论文 A"}]}),"X");
+  assert.equal(m.choice.undo,undefined);
+  assert.deepEqual(f.writes,["A"]);
+});
+
+test("catalog proposal retries after host disconnect keep the original owner and never grant undo to a fork",async()=>{
+  const f=journalFixture(),{Zotero,session,S,ctx,submit,open,writes}=f;
+  const proposal={id:"P",kind:"tag",value:"X",targets:[{key:"A",title:"论文 A"}]};
+  session.messages.push({proposal});
+  Zotero.DB.executeTransaction=async fn=>{await fn();throw Error("lost acknowledgement");};
+  await submit(open("tag",{proposalId:"P"}),"X");
+  assert.deepEqual(writes,["A"]);
+  assert.ok(f.papers[0].tags.has("X"));
+  Zotero.DB.executeTransaction=fn=>fn();
+  await submit(open("tag",{proposalId:"P"}),"X");
+  assert.deepEqual(writes,["A"]);
+  assert.equal(session.messages.length,2);
+  const m=session.messages.at(-1);
+  assert.equal(m.choice.undo.operation.owner.proposalId,"P");
+  const copy=structuredClone(m);
+  const fork={id:"fork",messages:[copy]};
+  S.choiceCards.reviewUndo(ctx,fork,copy);
+  await S.choiceCards.submit(ctx,fork,{plan:fork.choicePlan});
+  assert.deepEqual(writes,["A"]);
+});

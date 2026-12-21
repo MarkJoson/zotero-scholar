@@ -166,5 +166,15 @@
     }
     return {text:body.textContent,annotationKeys:keys,tags:note.getTags().map(t=>t.tag)};
   }
-  S.migrationNotes={plan,apply,undo,children,read};
+  // Restored copies can still point at our annotations after the in-memory
+  // handles for undoing those notes have gone away.
+  function referenced(target){
+    const keys=new Set();
+    for(const note of children(target.parentItem)){
+      if(!note.relatedItems.includes(target.key))continue;
+      for(const ref of references(parser(note),target))if(ref.key)keys.add(ref.key);
+    }
+    return keys;
+  }
+  S.migrationNotes={plan,apply,undo,children,read,referenced};
 })(Scholar);

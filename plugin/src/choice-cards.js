@@ -17,17 +17,33 @@ function shell(doc,title,icon,cls="zs-choice-card"){
 const labels={count:"统计文库",search:"检索文库",online:"搜索 arXiv",tag:"添加标签",folder:"加入分类"};
 const active=new Map();
 const latest=(session,scope)=>session.messages.findLast(m=>m.study?.kind===scope || scope==="full" && m.editionRef);
-function open(ctx,session,{kind,proposal,command,value="",message,number,targets,retry}){
+function open(ctx,session,{kind,proposal,proposalId,command,value="",message,number,targets,retry}){
+  if(proposalId){
+    proposal=session.messages.find(m=>m.proposal?.id===proposalId)?.proposal;
+    if(!proposal)throw Error("原提案已移除。");
+    if(proposal.done || session.choicePlan?.proposal===proposal)return;
+    kind=proposal.kind;
+  }
   if(session.archived)return;
+  if(proposal?.operationId){
+    retry=session.messages.find(m=>m.choice?.operation?.id===proposal.operationId);
+  }
+  if(retry){
+    const operation=retry.choice?.operation;
+    if(retry.study?.forkOwner || operation && operation.owner.sessionId!==session.id)throw Error("请返回原任务会话。");
+    if(retry.choice?.status==="running")return;
+  }
   if(kind==="duplicates")return S.openDuplicates(ctx);
   const libraryID=ctx.libraryID || ctx.parent.libraryID;
-  const plan={kind,proposal,libraryID,command,message,number,retry,value:proposal?.value || value,title:command?.name || labels[kind]};
+  const plan={kind,proposal,libraryID,command,message,number,retry,
+    value:retry?.choice?.value || proposal?.value || value,title:command?.name || labels[kind]};
   if(kind==="tag" || kind==="folder"){
     plan.targets=proposal?.targets || targets || S.targets(ctx);
     plan.selected=new Set(plan.targets.map(t=>t.key));
     if(kind==="folder"){
       plan.options=S.importDestinations(libraryID).slice(1);
       const previous=retry?.choice?.folder;
+      if(!previous && retry?.choice?.create)plan.create=true;
       const found=plan.options.filter(c=>previous?c.id===previous && c.path===plan.value:c.name===plan.value);
       if(found.length===1)plan.folder=found[0].id;
     }
@@ -187,7 +203,7 @@ async function submit(ctx,session,{plan,value,folder}){
 async function run(ctx,session,plan,value,folder){
   const {kind,libraryID,title,proposal}=plan;
   const targets=plan.targets?.filter(t=>plan.selected.has(t.key));
-  const prevUndo=plan.retry?.choice?.undo;
+  const previous=plan.retry?.choice,prevUndo=previous?.undo;
   const choice={kind,title,value:folder?.path || value,folder:folder?.id,status:"running"};
   if(prevUndo && prevUndo.value===value && (kind==="tag" || prevUndo.folder===folder?.id))choice.undo=prevUndo;
   if(targets)choice.targets=targets.map(t=>t.key);
@@ -197,7 +213,7 @@ async function run(ctx,session,plan,value,folder){
   const message=plan.retry || {local:true,role:"assistant",text:targets?"写入中…":kind==="count"?"统计中…":"检索中…",choice};
   if(plan.retry){message.choice=choice;message.text="写入中…";}
   if(targets && S.plans){
-    message.study={id:plan.retry?.study.id || Zotero.Utilities.randomString(18),title,library:libraryID,kind:"library",status:"进行中",
+    message.study={id:plan.retry?.study?.id || Zotero.Utilities.randomString(18),title,library:libraryID,kind:"library",status:"进行中",
       startedAt:Date.now(),instruction:value,targets:choice.targets};
   }
   if(!plan.retry)session.messages.push(message);
@@ -206,6 +222,15 @@ async function run(ctx,session,plan,value,folder){
   active.set(choice,{owner:session.id,control});
   S.store.touch();S.refreshStudySessions();
   try{
+    if(targets && S.store.intents){
+      const same=previous?.kind===kind && (kind==="tag"?previous.value===value:
+        folder?previous.folder===folder.id:previous.create && previous.value===value);
+      choice.operation=same && previous.operation || {id:Zotero.Utilities.randomString(18),
+        owner:{sessionId:session.id,taskId:message.study?.id,proposalId:proposal?.id}};
+      if(plan.create)choice.create=true;
+      if(proposal)proposal.operationId=choice.operation.id;
+      await S.store.flush();
+    }
     const onReceipt=async undo=>{
       const rows=new Map((choice.undo?.rows || []).map(row=>[row.key,row]));
       for(const row of undo.rows)rows.set(row.key,row);
@@ -217,14 +242,16 @@ async function run(ctx,session,plan,value,folder){
       S.store.touch();
       await S.store.flush?.();
     };
-    const data=targets?await S.applyCatalog(libraryID,{kind,targets,value,folder:folder?.id,create:plan.create,onReceipt}):
+    const data=targets?await S.applyCatalog(libraryID,{kind,targets,value,folder:folder?.id,create:plan.create,
+      operation:choice.operation,onReceipt}):
       await S.runCatalog({win:ctx.win,libraryID},{kind,value},[],control.signal);
     message.text=[data.text,...(data.skipped||[]).map(s=>s.title+"："+s.reason)].filter(Boolean).join("\n");
     if(message.study && data.skipped?.length)message.study.skipped=data.skipped.map(r=>r.key);
     if(data.results)message.results=data.results;
     if(data.updated)choice.updated=data.updated;
     choice.status="done";
-    if(proposal)proposal.done=data.text;
+    const source=proposal || (choice.operation && session.messages.find(m=>m.proposal?.operationId===choice.operation.id)?.proposal);
+    if(source)source.done=data.text;
   }catch(e){
     choice.status="error";message.text=control.signal.aborted?"检索已停止":e.message;
   }finally{
@@ -242,10 +269,20 @@ async function undoSubmit(ctx,session,plan){
   const undo=plan.undoRef,origin=plan.origin,libraryID=ctx.libraryID || ctx.parent.libraryID;
   if(session.choicePlan!==plan || session.archived || session.status==="running" || active.has(plan) || [...active.values()].some(e=>e.owner===session.id))return;
   if(!session.messages.includes(origin) || origin?.choice?.undo!==undo || undo.libraryID!==libraryID || !plan.selected.size)return;
+  if(origin.study?.forkOwner || undo.operation && (undo.operation.owner.sessionId!==session.id ||
+      undo.operation.owner.taskId!==origin.study?.id))return;
   const entry={owner:session.id,control:new ctx.win.AbortController()};
   active.set(plan,entry);
   try{
-    const data=await S.undoCatalog(libraryID,undo,[...plan.selected]);
+    const keys=[...plan.selected];
+    if(S.store.intents){
+      undo.operation ||= {id:Zotero.Utilities.randomString(18),owner:{sessionId:session.id,taskId:origin.study?.id}};
+      undo.pending=keys;
+      S.store.touch();
+      await S.store.flush();
+    }
+    const data=await S.undoCatalog(libraryID,undo,keys);
+    delete undo.pending;
     const skipped=(data.skipped||[]).map(s=>s.title+"："+s.reason).join("；");
     origin.text=[origin.text,data.text,skipped && "未撤销："+skipped].filter(Boolean).join("\n");
     const updated=new Set(data.updated||[]),rows=undo.rows.filter(r=>!updated.has(r.key));

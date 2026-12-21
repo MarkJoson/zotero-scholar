@@ -100,8 +100,8 @@ S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,mirror
   const endpoint=JSON.stringify([remote.id,remote.url,remote.model,remote.protocol]);
   if(!mirror && job.provider!==endpoint)job.remoteId=null;
   if(!mirror)job.provider=endpoint;
-  const session=mirror || {title:"Scholar · "+name,backend:"opencode",effort:job.thread.effort,remoteId:job.remoteId};
-  const turn=mirror?null:{steps:[],text:""};
+  const session=mirror || {title:"Scholar · "+name,backend:"opencode",effort:job.thread.effort,remoteId:job.remoteId,remoteKeys:job.remoteKeys};
+  const turn=mirror?null:{steps:[],text:"",contextUsage:{keys:job.onContextInput?.keys || []}};
   if(turn){
     (message.study.activity ||= []).push(turn);
     job.activeTurn=turn;
@@ -126,13 +126,17 @@ S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,mirror
     job.update(name+" · 连接 OpenCode");
     const result=await S.agentRuntime.run({win,config,session,signal,timeoutLabel:name+" ",usageOwner:job.thread,
       usageScope:S.usage?.attribution(message?.study,agent==="repair"),
-      steer:{session:job.thread,mirror,agent,label,jobId:job.id},
+      onContextInput:job.onContextInput,steer:{session:job.thread,mirror,agent,label,jobId:job.id},
       events:S.events?.recorder({job,target:turn || (()=>job.stream?.current || message?.study),
         agent,goal:goal || request.goal || request.followUp || request.instruction || request.request || label || name,
         refresh:turn && job.notify?()=>job.notify():undefined}),
       research:{tools,invoke},
       messages:[{role:"system",content:prompt},{role:"user",content:JSON.stringify({...request,pending})}],
-      onDelta(){},onRemote(id){job.remoteId=session.remoteId=id;job.trackRemote?.(id);},
+      onDelta(){},onRemote(id,keys){
+        job.remoteId=session.remoteId=id;
+        session.remoteKeys=keys;
+        job.trackRemote?.(id,keys);
+      },
       onPhase(phase){if(!workspace.busy?.())job.update(name+" · "+phase);},
       onProgress(frame){
         if(turn){

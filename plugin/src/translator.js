@@ -333,7 +333,17 @@ async function dispatch(job,rows,units,cache,ask,blocks){
   if(blocks)await restoreBlocks(cache,plans,output,job.signal);
   else await restore(cache,plans,rows,tex,output,job.signal);
   check(job.signal);
-  const misses=plans.filter(p=>p.ids.some(id=>!output.has(id)));
+  const task=job.message?.study;
+  const ledger=task && job.thread && cache && S.store?.intents;
+  const scope=ledger && await cache.key([job.config.fullEndpointId,job.opts.translationHint],blocks?"tex-run-1":"pdf-run-1");
+  const missing=new Set(rows.filter(r=>!output.has(r.id)).map(r=>r.id));
+  const outstanding=async()=>ledger?S.core.translationCalls(await ledger.pending("model"),job.thread.id,task.id,scope,missing):new Map();
+  const previous=missing.size?await outstanding():new Map();
+  // The retry prompt concerns missing work. Uncertain billing stays in usage.
+  if(task)delete task.unconfirmedTranslation;
+  const held=id=>!job.opts.retryUnknown && previous.has(id);
+  const deferred=[...missing].filter(held).length;
+  const misses=plans.filter(p=>p.ids.some(id=>missing.has(id) && !held(id)));
   const pending=blocks?blockBatches(misses):misses;
   const total=blocks?pending.length:plans.length;
   const guidance=S.guidance?.batch(job,"translator");
@@ -374,10 +384,11 @@ async function dispatch(job,rows,units,cache,ask,blocks){
     stats.limit=service.limit;
     stats.until=service.until;
     const phase=stats.done===stats.total?"翻译完成":service.until>Date.now()?"服务限流，等待重试":"正在翻译";
-    if(!stats.total)job.update("全部译文已从缓存恢复",1);
+    if(!stats.total)job.update(deferred?"核对未确认的翻译请求":"全部译文已从缓存恢复",deferred?0:1);
     else job.update(phase+" · "+stats.done+" / "+stats.total+" 批",stats.done/stats.total);
   }
-  async function request(payload,system,kind){
+  let saved=output.size;
+  async function request(payload,system,kind,blockIds,decode){
     if(job.opts.instruction)system+="\n用户术语和风格要求（保持原输出格式）\n"+job.opts.instruction;
     for(let attempt=0;;attempt++){
       check(signal);
@@ -391,7 +402,35 @@ async function dispatch(job,rows,units,cache,ask,blocks){
           if(attempt)stats.retries++;
           else stats[kind]++;
           show();
-          try{return await ask(job,finalSystem,payload,"full",null,signal);}
+          // Capture guidance at dispatch. Later instructions for a different
+          // batch must not prevent saving this response to its original cache.
+          const cacheable=cache && !guidance?.guided;
+          const retries=[...new Set(blockIds.flatMap(id=>previous.get(id) || []))];
+          let decoded;
+          async function checkpoint(raw){
+            decoded=decode(raw);
+            if(!cacheable || !decoded.entries.length)return;
+            const keys=[];
+            try{
+              for(const {key,value,ids} of decoded.entries){
+                await cache.write(key,value);
+                keys.push(key);
+                saved+=ids.length;
+              }
+            }catch(error){
+              job.warning="部分译文未能写入缓存。当前译稿仍可使用，重启后可能需要补译。";
+              globalThis.Zotero?.logError?.(error);
+            }
+            return keys;
+          }
+          try{
+            const raw=await ask(job,finalSystem,payload,"full",null,signal,undefined,blockIds,
+              {scope,retryOf:retries.length?retries:undefined,checkpoint});
+            // Custom transports can also return plain text without metering.
+            if(!decoded)await checkpoint(raw);
+            check(signal);
+            return decoded;
+          }
           catch(e){
             if(e.status===429){
               count("HTTP 429");
@@ -415,101 +454,87 @@ async function dispatch(job,rows,units,cache,ask,blocks){
       }
     }
   }
-  let saved=output.size;
-  async function acceptBlock(plan,text){
-    check(signal);
-    text=plan.math.restore(text);
-    if(!text)count("正文块无有效返回");
-    else if(cache && !guidance?.guided){
-      await cache.write(plan.key,text);
-      saved+=plan.ids.length;
-    }
-    for(const id of plan.ids)output.set(id,text);
+  function decodeBlocks(group,raw){
+    const parts=group.length===1?[blockAnswer(raw)]:splitTranslation(raw,group.length);
+    const values=group.map((part,i)=>part.math.restore(parts?.[i] || ""));
+    const entries=group.flatMap(({key,ids},i)=>values[i]?[{key,ids,value:values[i]}]:[]);
+    return {values,entries,unaligned:parts?null:raw};
   }
   async function runBlockBatch(group){
-    const single=async(part,kind)=>acceptBlock(part,blockAnswer(await request(part.math.text,blockPrompt,kind)));
-    if(group.length===1)await single(group[0],"initial");
-    else{
-      let values;
-      try{
-        const payload=group.map(part=>part.math.text).join(paragraphBreak);
-        const raw=await request(payload,batchPrompt,"initial");
-        values=splitTranslation(raw,group.length);
-        if(!values){
-          // A response may already have been billed. Never fan it out
-          // into paid retries or shift a translation into the wrong span.
-          count("译文分段未保留，暂用原文");
-          // Retain the paid response for a later alignment decision. Do not
-          // assign unreliable positions or cache these as successful spans.
-          if(typeof raw==="string" && raw.trim()){
-            const cfg=job.config;
-            const candidate=S.events?.redact(raw,[cfg?.fullKey,cfg?.apiKey,cfg?.managed?.apiKey]) ?? raw;
-            (job.unaligned ||= []).push({ids:group.map(part=>part.ids[0]),text:candidate.slice(0,80000)});
-          }
-          values=group.map(()=>"");
+    async function translate(parts,kind){
+      const payload=parts.map(p=>p.math.text).join(paragraphBreak);
+      const {values,unaligned}=await request(payload,parts.length===1?blockPrompt:batchPrompt,kind,
+        parts.flatMap(p=>p.ids),raw=>decodeBlocks(parts,raw));
+      if(unaligned!=null){
+        count("译文分段未保留，暂用原文");
+        // Keep the paid response for manual alignment. Do not shift paragraphs
+        // by position or split a successful answer into another paid request.
+        if(unaligned.trim()){
+          const cfg=job.config;
+          const candidate=S.events?.redact(unaligned,[cfg?.fullKey,cfg?.apiKey,cfg?.managed?.apiKey]) ?? unaligned;
+          (job.unaligned ||= []).push({ids:parts.map(p=>p.ids[0]),text:candidate.slice(0,80000)});
         }
-      }catch(e){
-        if(e.status!==413)throw e;
-        count("HTTP 413");
       }
-      // Only split a batch explicitly refused as too large (HTTP 413).
-      for(const [i,part] of group.entries()){
-        if(values)await acceptBlock(part,values[i]);
-        else await single(part,"splits");
+      for(const [i,part] of parts.entries()){
+        if(!values[i])count("正文块无有效返回");
+        for(const id of part.ids)output.set(id,values[i]);
       }
+    }
+    try{await translate(group,"initial");}
+    catch(e){
+      if(e.status!==413 || group.length===1)throw e;
+      count("HTTP 413");
+      for(const part of group)await translate([part],"splits");
     }
     stats.done++;stats.completed++;show();
   }
   async function run(plan){
-    const singles=unit=>unit.parts.filter(id=>!output.has(id)).map(id=>plain(source.get(id)));
-    const tasks=plan.group.flatMap(unit=>unit.parts.some(id=>output.has(id))?singles(unit):[unit]);
+    const singles=unit=>unit.parts.filter(id=>!output.has(id) && !held(id)).map(id=>plain(source.get(id)));
+    const tasks=plan.group.flatMap(unit=>unit.parts.some(id=>output.has(id) || held(id))?singles(unit):[unit]);
     const number=unit=>source.get(unit.parts[0]).number;
     const reasons=new Map();
-    async function checkpoint(){
-      if(cache && !guidance?.guided)await cache.write(plan.key,plan.ids.filter(id=>output.has(id)).map(id=>({id,text:output.get(id)})));
-    }
     async function translate(group,supplement,split=false){
       if(!group.length)return [];
       check(signal);
       const payload=group.map(u=>({id:number(u),text:u.text}));
       const direct=supplement && group.length===1 && group[0].parts.length===1;
       const kind=split?"splits":supplement?"supplements":"initial";
-      let raw;
-      try{raw=await request(payload,direct?singlePrompt:supplement?supplementPrompt:prompt,kind);}
+      function decode(raw){
+        const parsed=parse(raw);
+        if(direct && !parsed.length)parsed.push({id:payload[0].id,text:directText(raw)});
+        const {values,errors}=indexAnswers(parsed,tex);
+        const accepted=new Map(),rejected=[];
+        for(const unit of group){
+          const id=number(unit),chunks=unpack(unit,values.get(id),tex);
+          const reason=errors.get(id) || (!values.has(id)?(parsed.length?"缺少对应编号":"未返回可用的译文"):
+            !chunks?"公式或引用占位符不完整":"");
+          if(reason)rejected.push({unit,reason,split:!supplement && !chunks && !errors.has(id) && values.has(id) && unit.parts.length>1});
+          else unit.parts.forEach((key,i)=>accepted.set(key,chunks[i]));
+        }
+        // Persist the union so a later partial supplement never drops a
+        // successful row from the same cache file.
+        const entries=[];
+        if(accepted.size){
+          const value=plan.ids.filter(id=>accepted.has(id) || output.has(id)).map(id=>({id,text:accepted.get(id) ?? output.get(id)}));
+          entries.push({key:plan.key,value,ids:[...accepted.keys()]});
+        }
+        return {entries,accepted,rejected};
+      }
+      let result;
+      try{result=await request(payload,direct?singlePrompt:supplement?supplementPrompt:prompt,kind,group.flatMap(unit=>unit.parts),decode);}
       catch(e){
         if(e.status!==413 || group.length===1 && group[0].parts.length===1)throw e;
-        // A provider may have a smaller payload budget than our estimate.
         count("HTTP 413");
         const items=group.length===1?singles(group[0]):group;
         const mid=Math.ceil(items.length/2);
         return [...await translate(items.slice(0,mid),supplement,true),...await translate(items.slice(mid),supplement,true)];
       }
-      check(signal);
-      const parsed=parse(raw);
-      if(direct && !parsed.length)parsed.push({id:payload[0].id,text:directText(raw)});
-      const {values,errors}=indexAnswers(parsed,tex);
-      const retry=[];
-      let changed=false;
-      for(const unit of group){
-        const id=number(unit);
-        const chunks=unpack(unit,values.get(id),tex);
-        const reason=errors.get(id) || (!values.has(id)?(parsed.length?"缺少对应编号":"未返回可用的译文"):
-          !chunks?"公式或引用占位符不完整":"");
-        // A valid mapping is final. Numeric, length and language checks
-        // are local diagnostics in latex.py, never a trigger for translation requests.
-        if(reason){
-          reasons.set(id,reason);
-          count(reason);
-          if(!supplement && !chunks && !errors.has(id) && values.has(id) && unit.parts.length>1)
-            retry.push(...singles(unit));
-          else retry.push(unit);
-          continue;
-        }
-        unit.parts.forEach((key,i)=>output.set(key,chunks[i]));
-        changed=true;
-      }
-      if(changed)await checkpoint();
-      return retry;
+      for(const [id,text] of result.accepted)output.set(id,text);
+      return result.rejected.flatMap(({unit,reason,split})=>{
+        reasons.set(number(unit),reason);
+        count(reason);
+        return split?singles(unit):[unit];
+      });
     }
     const missing=await translate(tasks,false);
     // One targeted pass only. Remove broken inline boundaries by asking for
@@ -546,7 +571,14 @@ async function dispatch(job,rows,units,cache,ask,blocks){
     show();
     await Promise.all(Array.from({length:Math.min(pending.length,limit)},worker));
     check(job.signal);
-    if(failure)throw failure;
+    if(failure){
+      if(ledger && (await outstanding()).size)task.unconfirmedTranslation=true;
+      throw failure;
+    }
+    if(deferred){
+      task.unconfirmedTranslation=true;
+      throw Error(deferred+" 个译段上次请求的结果未知，已保留其他译文。请重试缺失译文。");
+    }
     if(blocks && ![...output.values()].some(Boolean))throw Error("翻译服务未返回可用的正文，请检查接入点和模型。");
     if(unresolved.length)throw Error(unresolved[0]+"还有 "+unresolved.length+" 个片段需要续译。");
     if(output.size!==rows.length)throw Error("译文未完整回填，请从缓存续译。");
@@ -554,7 +586,7 @@ async function dispatch(job,rows,units,cache,ask,blocks){
   }finally{
     guidance?.close();
     stats.finished=Date.now();
-    stats.saved=blocks?saved:output.size;
+    stats.saved=saved;
     job.signal.removeEventListener("abort",stop);
     if(!--service.users)providers.delete(url);
   }

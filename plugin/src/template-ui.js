@@ -129,7 +129,7 @@ function open(ctx,session,message){
       if(target.source && target.source===target.target)throw Error("请选择不同的来源和目标附件。");
       const now=ctx.libraryID?(session.papers?.length?S.papers.resolve(ctx,session):S.targets(ctx)):[ctx.parent];
       if(list.map(p=>p.key).join()!==now.map(p=>p.key).join())throw Error("所选文献已变化，请返回后重新选择。");
-      const result=await S.plans.create(ctx,session,{template:template.id,instructions:prompt.value.trim(),target,requestId});
+      const result=await S.plans.create(ctx,session,{template:template.id,version:template.version,instructions:prompt.value.trim(),target,requestId},{selected:list});
       if(result?.error)throw Error(result.error);
       close();
     },"play",true);

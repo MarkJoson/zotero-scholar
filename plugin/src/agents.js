@@ -7,6 +7,11 @@ const registry=new Map(),commands=new Map(),tasks=new Map(),active=new Map();
 // one caller. Implementation details and replay policies never go over MCP.
 const tools=new Map(),groups=new Map();
 const delegatingTools=new Set(["task_create","translation_start","repair_start","margin_start","migration_preview","task_continue","task_control"]);
+const submissions=new Set(["task_create","translation_start","margin_start","migration_preview","task_continue"]);
+S.readingPage=ctx=>{
+  const reader=ctx.reader?._internalReader;
+  return (reader?._lastView || reader?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
+};
 const adaptedTools=new WeakMap();
 function adaptDelegatingTool(tool){
   if(!tool || !delegatingTools.has(String(tool.name).replace(/^scholar_/,"")))return tool;
@@ -17,7 +22,7 @@ function adaptDelegatingTool(tool){
     if(!schema || typeof schema!=="object")continue;
     const properties=schema.properties && typeof schema.properties==="object"?schema.properties:{};
     if(Object.hasOwn(properties,"followUp"))continue;
-    adapted={...adapted,[key]:{...schema,properties:{...properties,followUp:{
+    adapted={...adapted,[key]:{...schema,properties:{...properties,...(submissions.has(tool.name)?{requestId:{type:"string"}}:{}),followUp:{
       type:"boolean",
       description:"仅当多步目标需要子任务完成后依据结果继续推进时设为 true"
     }}}};
@@ -60,6 +65,10 @@ function register(agent){
 function invoke(id,operation,scope,input){
   const agent=registry.get(id);
   if(!agent || !Object.hasOwn(agent.actions,operation))throw Error("未知的 Agent 操作");
+  if(submissions.has(operation) && !scope.ctx?.operation && S.plans?.bindTool){
+    const bound=S.plans.bindTool(operation,scope,input);
+    if(bound)return S.plans.submitTool(bound);
+  }
   return agent.actions[operation](scope,input);
 }
 function publish(session,agent,text,extra={}){
@@ -89,9 +98,16 @@ function bindTools(group,dispatch){
     const execute=dispatch || entry?.dispatch;
     if(!entry || !execute)throw Error("未注册的工具 "+name);
     const once=typeof entry.once==="function"?entry.once(args):entry.once;
-    if(!once)return execute(name,scope,args);
-    const key=JSON.stringify([name,args],(_,v)=>v && typeof v==="object" && !Array.isArray(v)
-      ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+    if(!once || args.requestId && submissions.has(name))return execute(name,scope,args);
+    if(submissions.has(name) && S.plans?.bindTool){
+      const input=S.plans.bindTool(name,scope,args);
+      if(input){
+        const key=S.core.signature([input.origin,input.bound]);
+        if(!pending.has(key))pending.set(key,Zotero.Utilities.randomString(18));
+        return S.plans.submitTool(input,pending.get(key));
+      }
+    }
+    const key=S.core.signature([name,args]);
     if(pending.has(key)){
       const result=await pending.get(key);
       return {...result,reused:true,message:"同一轮已提交过该操作，未重复执行。"};
@@ -103,20 +119,24 @@ function bindTools(group,dispatch){
 }
 // Only pass public messages from this paper's task, never runtime objects,
 // unrelated library conversations or tool payloads.
-function history(session,anchor){
+function history(session,anchor,keys,used){
   if(!session || !anchor)return [];
   const start=session.messages.indexOf(anchor);
   if(start<0)return [];
   return session.messages.slice(start+1).filter(m=>!m.study && !m.guide && m.local && (m.agent || m.to) && !m.partial && !m.failed &&
-    m.text && (!m.parentTask || m.parentTask===anchor.study?.id))
-    .slice(-6).map(m=>({from:m.role==="user"?"user":m.agent || "reader",text:m.text.slice(0,750)}));
+    m.text && (!m.parentTask || m.parentTask===anchor.study?.id) && (!S.memory || S.memory.canReplay(m,keys)))
+    .slice(-6).map(m=>{
+      if(m.role!=="user")used?.push(...(m.contextUsage?.keys || m.memoryKeys || []));
+      return {from:m.role==="user"?"user":m.agent || "reader",text:m.text.slice(0,750)};
+    });
 }
 // Split a model's streamed snapshots at each delegation, so a child reply
 // appears between its caller's request and the caller's follow-up.
 function stream(job,agent,mirror){
   const parts=[];
   function open(){
-    const m=publish(job.thread,agent,"",{parentTask:job.id,steps:[],trace:[],partial:true});
+    const m=publish(job.thread,agent,"",{parentTask:job.id,steps:[],trace:[],partial:true,
+      contextUsage:{keys:job.onContextInput?.keys || []}});
     mirror.messages.push(m);
     parts.push(m);
   }
@@ -172,6 +192,7 @@ function perform(ctx,session,name,arg="",message){
 }
 function runCommand(ctx,session,command,arg,text,keepDraft,message){
   if(command.forward)return invoke(command.agent,command.action,{ctx,session},arg);
+  const origin=session.id;
   if(!keepDraft)session.draft="";
   if(command.openSession){
     session=command.openSession(ctx,session,arg);
@@ -191,7 +212,8 @@ function runCommand(ctx,session,command,arg,text,keepDraft,message){
         active.set(session,task);
         session.status="running";S.refreshStudySessions();
       }
-      const result=await invoke(command.agent,command.action,{ctx,session,message,reply,signal:task?.controller.signal},arg);
+      const scope={ctx,session,message,reply,origin,signal:task?.controller.signal};
+      const result=await invoke(command.agent,command.action,scope,arg);
       if(typeof result==="string")reply(result);
     }catch(error){reply(task?.controller.signal.aborted?"已停止":error.message,{failed:true});}
     finally{

@@ -67,7 +67,7 @@ function setup(shared=false){
   const apply=c=>S.migrationNotes.apply(c,src,dst,links);
   const embedded=p=>encodeURIComponent(JSON.stringify({attachmentURI:Zotero.URI.getItemURI(p),annotationKey:"OLD",
     position:{pageIndex:3},citationItem:{locator:"iv"}}));
-  return {src,dst,note,images,editors,links,embedded,plan,apply,undo:S.migrationNotes.undo,link:S.pdfLink,Zotero};
+  return {src,dst,note,images,editors,links,embedded,plan,apply,referenced:S.migrationNotes.referenced,undo:S.migrationNotes.undo,link:S.pdfLink,Zotero};
 }
 
 test("跨条目保留文字、标签、Better Notes 链接，重定位批注并保留无法推断的旧页码",async()=>{
@@ -156,4 +156,14 @@ test("V10 Better Notes drafts block stale copies and rollback while editors are 
   editing=null;
   await f.undo(copy);
   assert.ok(copy.deleted);
+});
+
+test("撤销批注只保护仍有迁移笔记引用的目标键，识别嵌入引文和阅读器链接",async()=>{
+  const {src,dst,note,embedded,plan,apply,link,referenced,undo}=setup();
+  await note('<span data-annotation="'+embedded(src)+'">引用</span><a href="'+link(dst,2)+
+    '&amp;annotation=OTHER">同一目标</a><a href="'+link(src,2)+'&amp;annotation=SOURCE">源文件</a>');
+  const [card]=await plan(),copy=await apply(card);
+  assert.deepEqual([...referenced(dst)],["NEW","OTHER"]);
+  await undo(copy);
+  assert.equal(referenced(dst).size,0);
 });

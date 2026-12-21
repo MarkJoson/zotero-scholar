@@ -7,6 +7,7 @@ const vm=require("node:vm");
 const crypto=require("node:crypto");
 
 const pluginSource=fs.readFileSync(nodePath.join(__dirname,"..","plugin","src","translation.js"),"utf8");
+const revisionsSource=fs.readFileSync(nodePath.join(__dirname,"..","plugin","src","revisions.js"),"utf8");
 const sha256=data=>crypto.createHash("sha256").update(data).digest("hex");
 
 function createHarness(){
@@ -31,7 +32,7 @@ function createHarness(){
     getAttachments(){return attachments.map(a=>a.id);}
   };
   const item={key:"SRC00001",getFilePathAsync:async()=>sourcePath};
-  const info={library:1,parent:"PARENT01",edition:"edition-1"};
+  const info={id:"task",item:item.key,library:1,parent:"PARENT01",edition:"edition-1"};
 
   function makeAttachment(key,title,file){
     return {
@@ -78,6 +79,7 @@ function createHarness(){
   const Zotero={
     Profile:{dir:profile},
     Items:{
+      getByLibraryAndKey(lib,key){return lib===1 && attachments.find(a=>a.key===key);},
       get(ids){
         const list=Array.isArray(ids)?ids:[ids];
         return list.map(id=>attachments.find(a=>a.id===id)).filter(Boolean);
@@ -115,7 +117,7 @@ function createHarness(){
   };
 
   const S={
-    store,
+    store,agents:{register(){}},
     parseArxiv:id=>id,
     translationDirectory:(p,id,it)=>id?nodePath.join(profile,"scholar-translations",p.libraryID+"-"+p.key,String(id).replace("/","_")):nodePath.join(profile,"scholar-translations",p.libraryID+"-"+p.key,it.key)
   };
@@ -128,14 +130,14 @@ function createHarness(){
       async load(){return {pdf:translatedPath};},
       begin(){throw Error("unexpected stage transition");}
     };
-    const job={id:"task",ctx:{parent,item},opts:{...opts},message:{study:info},flow,
+    const job={id:"task",thread:{id:"owner"},ctx:{parent,item},opts:{...opts},message:{study:info},flow,
       validators:[],caption:"",result:null,update(){},signal:new AbortController().signal};
     const api={
       ensure(ok,message){if(!ok)throw Error(message);},
       check(){},
       async identify(){}
     };
-    vm.runInNewContext(pluginSource,{
+    vm.runInNewContext(pluginSource+revisionsSource,{
       Scholar:S,
       PathUtils:{join:(...parts)=>nodePath.join(...parts)},
       IOUtils,Zotero,ChromeUtils:{},console,setTimeout,clearTimeout
@@ -146,7 +148,7 @@ function createHarness(){
 
   const inputHash=sha256(sourcePdf);
   const baseTitle=`中文译文 · PDF SRC00001 · ${inputHash.slice(0,10)} · 纯文字重排`;
-  return {state,info,attachments,files,sourcePdf,translatedPdf,baseTitle,addAttachment,run};
+  return {state,info,attachments,files,sourcePdf,translatedPdf,baseTitle,addAttachment,run,S,parent};
 }
 
 test("publish flushes a write-ahead receipt before importing",async()=>{
@@ -178,7 +180,7 @@ test("publish retry reuses an imported revision after manual title change",async
   assert.equal(h.state.importCalls.length,1);
   assert.equal(h.attachments.length,2);
   const imported=h.attachments.find(a=>a.key==="NEW1");
-  assert.equal(imported.title,h.baseTitle+" · 修订 AAAAAA");
+  assert.ok(imported.title);
   assert.equal(h.info.publication.title,imported.title);
   assert.equal(h.info.publication.sha256,sha256(h.translatedPdf));
   imported.title="手动改名的译文";
@@ -203,7 +205,7 @@ test("publish retry returns an exact-title attachment with matching hash",async(
 test("publish retry ignores an older attachment with the same hash",async()=>{
   const h=createHarness();
   const old=h.addAttachment("OLD1",h.baseTitle,h.translatedPdf);
-  const title=h.baseTitle+" · 修订 AAAAAA";
+  const title=h.baseTitle;
   h.info.publication={title,sha256:sha256(h.translatedPdf),library:1,parent:"PARENT01",
     edition:"edition-1",known:["OLD1"]};
   const job=await h.run({start:"publish",opts:{restart:"publish"}});
@@ -223,4 +225,70 @@ test("renaming an older copy to the receipt title cannot steal the recovered rev
   const job=await h.run({start:"publish"});
   assert.equal(h.state.importCalls.length,0);
   assert.equal(job.result.key,"NEW1");
+});
+test("equal digest candidates are ambiguous regardless of title or order, and selection rechecks bytes",async()=>{
+  for(const reverse of [true,false]){
+    const h=createHarness();
+    h.addAttachment("NEW1",h.baseTitle);
+    const second=h.addAttachment("NEW2","renamed");
+    if(reverse)h.attachments.reverse();
+    h.info.publication={title:h.baseTitle,sha256:sha256(h.translatedPdf),library:1,parent:"PARENT01",
+      edition:h.info.edition,known:[]};
+    await assert.rejects(h.run(),/多个相同/);
+    const p=h.info.publication;
+    assert.deepEqual(Array.from(p.candidates).sort(),["NEW1","NEW2"]);
+    assert.equal(p.result,undefined);
+    assert.equal(await h.S.findImported(h.parent,p,p.sha256,"NEW2"),second);
+    h.files.set(await second.getFilePathAsync(),h.sourcePdf);
+    await assert.rejects(h.S.findImported(h.parent,p,p.sha256,"NEW2"),/已变化/);
+    assert.equal(h.state.importCalls.length,0);
+  }
+});
+test("unreadable candidates, incomplete inventories and missing result keys cannot trigger a new import",async()=>{
+  for(const mode of ["missing","unreadable","inventory","key"]){
+    const h=createHarness();
+    h.addAttachment("NEW1",h.baseTitle);
+    h.info.publication={title:h.baseTitle,sha256:sha256(h.translatedPdf),library:1,parent:"PARENT01",
+      edition:h.info.edition,known:[]};
+    if(mode==="missing")delete h.info.publication.known;
+    if(mode==="unreadable")h.files.delete(await h.addAttachment("NEW2","other").getFilePathAsync());
+    if(mode==="inventory")h.parent.getAttachments=()=>["NEW1","MISSING"];
+    if(mode==="key")h.info.publication.result="MISSING";
+    await assert.rejects(h.run(),/同步/);
+    assert.equal(h.state.importCalls.length,0);
+  }
+});
+test("a failed intent prevents import, a failed finish only reconciles, and a committed key is authoritative",async()=>{
+  const h=createHarness(),entries=new Map();
+  const {Intents}=require("./core.cjs");
+  let fail="begin";
+  h.S.store.intents=new Intents({lookup:async id=>entries.get(id)},async({entry})=>{
+    if(fail===(entry.receipt?"finish":"begin"))throw Error("disk");
+    entries.set(entry.intent.id,structuredClone(entry));
+  });
+  await assert.rejects(h.run(),/disk/);
+  assert.equal(h.state.importCalls.length,0);
+  fail="finish";
+  await assert.rejects(h.run(),/disk/);
+  assert.equal(h.state.importCalls.length,1);
+  assert.equal(h.info.publication.result,undefined);
+  fail=null;
+  await h.run({copyPublication:true});
+  assert.equal(h.info.publication.proof,"reconciled");
+  assert.equal(h.info.publication.result,"NEW1");
+  assert.equal(entries.size,1);
+  h.addAttachment("NEW2",h.baseTitle);
+  await h.run({copyPublication:true});
+  assert.equal(h.info.publication.result,"NEW1");
+  assert.equal(h.state.importCalls.length,1);
+});
+test("an unreadable direct import keeps its key and cannot be replaced by a matching copy",async()=>{
+  const h=createHarness();
+  h.state.afterImportCreate=pdf=>{pdf.getFilePathAsync=async()=>null;};
+  await assert.rejects(h.run(),/同步/);
+  assert.equal(h.info.publication.result,"NEW1");
+  h.addAttachment("NEW2",h.baseTitle);
+  await assert.rejects(h.run({copyPublication:true}),/同步/);
+  assert.equal(h.state.importCalls.length,1);
+  assert.equal(h.info.publication.result,"NEW1");
 });

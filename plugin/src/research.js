@@ -152,12 +152,12 @@
   S.agents.registerTools("reader",[catalog],(_,{runCatalog,signal},args)=>runCatalog(args,signal));
   S.agents.registerTools("reader",S.changeTools,(name,{planChange},args)=>planChange(name,args));
   S.readingTools=()=>S.agents.tools("reader");
-  S.researchTurn = (ctx,source,selected,collection,onTool,onProposal,session,events,readingScope)=>{
+  S.researchTurn = (ctx,source,selected,collection,onTool,onProposal,session,events,readingScope,getContext)=>{
     const library=!!ctx.libraryID;
     const id=ctx.libraryID || ctx.parent.libraryID;
     const current=library ? null : ctx.parent;
     const view=ctx.reader?._internalReader;
-    const page=(view?._lastView || view?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
+    const page=readingScope ? readingScope.page : (view?._lastView || view?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
     const path=current && pathOf(current,ctx.item);
     const refs=new Map(),reads=new Map(),proposals=new Set();
     const root=rootFor(id,selected || [],collection?.libraryID===id ? collection : null,refs,reads);
@@ -207,7 +207,7 @@
       const display=onTool(name,args);
       try{
         if(signal.aborted)throw Error("已停止");
-        const result=await binding.invoke(name,{...workspace,signal,progress:phase=>display?.({phase})},args);
+        const result=await binding.invoke(name,{...workspace,onContextInput:getContext?.(),signal,progress:phase=>display?.({phase})},args);
         if(signal.aborted)throw Error("已停止");
         if(!result.reused && result.paperKey && result.title && result.arxiv)
           onProposal({results:[{key:result.paperKey,title:result.title,meta:"在文库中定位 · "+result.arxiv}]});

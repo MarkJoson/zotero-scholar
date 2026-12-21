@@ -152,8 +152,8 @@ function ocFixture(handler,protocol="chat") {
     if(path.endsWith("/wait")) return new Response(null,{status:204})
     throw new Error("Unexpected path: "+path)
   }}
-  return {calls,run:(extra={})=>S.generate({...extra,win,session,config:{managed:{}},
-    signal:ctl.signal,messages:[{role:"user",content:"test"}]})}
+  return {S,calls,run:(extra={})=>S.generate({win,session,config:{managed:{}},
+    signal:ctl.signal,messages:[{role:"user",content:"test"}],...extra})}
 }
 
 test("OpenCode streams public updates, interleaves tools, and keeps reasoning and tool payloads out of messages",async()=>{
@@ -693,7 +693,7 @@ test("重启后保留会话和任务的 OpenCode 关联，分叉不接管原对�
   await store.init("memory")
   const key="1:PDF", {id}=store.create(key,"opencode")
   const session=store.liveProject(key).sessions[0]
-  Object.assign(session,{remoteIds:["ses_first","ses_retry"],remoteId:"ses_retry",
+  Object.assign(session,{remoteIds:["ses_first","ses_retry"],remoteId:"ses_retry",remoteKeys:["id1.1"],
     messages:[{role:"assistant",local:true,text:"迁移批注",study:{remoteIds:["ses_migration"]}},
       {role:"user",text:"question"},{role:"assistant",text:"answer"}]})
   store.touch()
@@ -701,6 +701,7 @@ test("重启后保留会话和任务的 OpenCode 关联，分叉不接管原对�
   await store.init("memory")
   const restored=store.allSessions()[0]
   assert.deepEqual([...restored.remoteIds],["ses_first","ses_retry"])
+  assert.deepEqual([...restored.remoteKeys],["id1.1"])
   assert.deepEqual([...restored.messages[0].study.remoteIds],["ses_migration"])
   const branch=store.fork(key,id,2)
   assert.equal(branch.remoteId,null)
@@ -845,4 +846,171 @@ test("更改固定文献后不向 OpenCode 重放此前的回答，重载保留�
   assert.equal(view.state().session.papers[0].key,"AAAAAAAA")
   assert.equal(view.state().session.papers.length,1)
   assert.equal(view.state().session.messages.length,6)
+})
+
+function memoryFixture(S){
+  const data={}
+  let n=0
+  S.lab={register:feature=>S.feature=feature,data:()=>data,mount(){}}
+  S.store ||= {touch(){}}
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/memory.js","utf8"))(S,
+    {Utilities:{randomString:()=>"id"+(++n)}})
+  return S.memory
+}
+
+test("直连在等待意图期间忘记会重建首问，工具执行期间忘记不会再派发",async()=>{
+  const S=load("settings","controller","models","usage")
+  const m=memoryFixture(S),session={id:"chat",backend:"chat",status:"idle",messages:[],title:"chat"}
+  const seen=[],states=[]
+  const ctx={key:"A",title:"paper",parent:{key:"P",libraryID:1},win:{AbortController,fetch:async(_,req)=>{
+    seen.push(req.body)
+    const call={id:"call",function:{name:"scholar_memory",arguments:'{"action":"list"}'}}
+    return Response.json({choices:[{finish_reason:"tool_calls",message:{tool_calls:[call]}}]})
+  }}}
+  const before=m.save(ctx,session,{scope:"paper",kind:"preference",text:"OLD_TOKEN"})
+  S.store.liveProject=()=>({sessions:[session],active:session.id})
+  S.store.intents={
+    async begin(){
+      if(!states.length)m.mutate(ctx,before,"forget")
+      return {state:"started"}
+    },
+    async finish(id,result){states.push(result.state)}
+  }
+  S.mount=()=>({render(){}})
+  S.config=()=>({baseURL:"https://test.invalid",model:"test"})
+  S.researchTurn=(...args)=>({description:"tools",tools:S.feature.tools,async invoke(name,input){
+    const row=m.save(ctx,session,{scope:"paper",kind:"preference",text:"NEW_TOKEN"})
+    const result=S.feature.invoke(ctx,session,input,{onContextInput:args.at(-1)()})
+    m.mutate(ctx,row,"forget")
+    return result
+  }})
+  const view=S.connect(ctx)
+  await view.act("send","first question")
+  assert.deepEqual(states,["unsent","returned","unsent"])
+  assert.equal(seen.length,1)
+  assert.match(seen[0],/first question/)
+  assert.doesNotMatch(seen[0],/OLD_TOKEN|NEW_TOKEN/)
+  assert.match(session.messages.at(-1).text,/记忆已改变/)
+})
+
+test("OpenCode 只中断使用失效记忆的房间，旧绑定重放筛选后的历史",async()=>{
+  const prompts=[],pending=new Map(),interrupts=[]
+  let count=0
+  function room(id){
+    return Response.json({data:{id,model:{providerID:"test",id:"mock"},outcome:"succeeded",
+      permissions:[{action:"*",resource:"*",effect:"deny"}]}})
+  }
+  const {S,run}=ocFixture((path,req)=>{
+    if(path==="/api/session")return room("ses_"+(++count))
+    const id=path.match(/ses_\w+/)?.[0]
+    if(!id)return
+    if(path.endsWith("/prompt")){
+      prompts.push([id,JSON.parse(req.body).text])
+      return Response.json({data:{id:"msg",type:"user",sessionID:id}})
+    }
+    if(path.endsWith("/interrupt"))interrupts.push(id)
+    if(path.endsWith("/wait") && prompts.length<=2)return new Promise(r=>pending.set(id,r))
+    if(path.endsWith("/message"))return Response.json({data:[
+      {type:"assistant",content:[{type:"text",text:"ok"}]},{type:"user",id:"msg"}]})
+    return room(id)
+  })
+  const m=memoryFixture(S)
+  const chat=key=>({ctx:{parent:{key,libraryID:1}},session:{backend:"opencode",messages:[
+    {role:"user",text:"initial question"},{role:"assistant",text:"UNKNOWN_ANSWER"}],remoteId:"ses_legacy"}})
+  const a=chat("A"),b=chat("B")
+  const row=m.save(a.ctx,a.session,{scope:"paper",kind:"preference",text:"PRIVATE_WORD"})
+  function ask({ctx,session},text){
+    session.messages.push({role:"user",text})
+    const messages=[{role:"system",content:"system"}]
+    const onContextInput=m.prepare(ctx,session,null,messages,{config:{}})
+    return run({session,messages,onContextInput,onRemote(id,keys){
+      Object.assign(session,{remoteId:id,remoteKeys:keys})
+    }})
+  }
+  const both=Promise.all([ask(a,"question A"),ask(b,"question B")])
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(pending.size,2)
+  const first=a.session.remoteId,second=b.session.remoteId
+  assert.ok(prompts.every(([id,text])=>id!=="ses_legacy" && text.includes("initial question") && !text.includes("UNKNOWN_ANSWER")))
+  assert.match(prompts.find(([id])=>id===first)[1],/PRIVATE_WORD/)
+  m.mutate(a.ctx,row,"forget")
+  assert.deepEqual(interrupts,[first])
+  assert.equal(a.session.remoteId,null)
+  assert.equal(b.session.remoteId,second)
+  for(const release of pending.values())release(new Response(null,{status:204}))
+  await both
+  await ask(a,"next A")
+  await ask(b,"next B")
+  assert.notEqual(prompts[2][0],first)
+  assert.doesNotMatch(prompts[2][1],/PRIVATE_WORD/)
+  assert.equal(prompts[3][0],second)
+  assert.doesNotMatch(prompts[3][1],/initial question/)
+})
+
+test("OpenCode 在记忆失效后撤销工具绑定，正在执行的工具结果不能回传",async()=>{
+  const tools=[{name:"memory"}]
+  const permissions=[{action:"*",resource:"*",effect:"deny"},{action:"scholar_memory",resource:"*",effect:"allow"}]
+  let waiting,finish,started,release
+  const wait=new Promise(resolve=>{waiting=resolve})
+  const tool=new Promise(resolve=>{started=resolve})
+  const {S,run,calls}=ocFixture(path=>{
+    if(path.endsWith("ses_fixture"))return Response.json({data:{id:"ses_fixture",permissions,
+      model:{providerID:"test",id:"mock"},outcome:"succeeded"}})
+    if(path.endsWith("/wait")){
+      waiting()
+      return new Promise(resolve=>{finish=resolve})
+    }
+    if(path.endsWith("/interrupt"))return new Response(null,{status:204})
+    if(path.endsWith("/message"))return Response.json({data:[
+      {type:"assistant",content:[{type:"text",text:"done"}]},{type:"user",id:"msg_user"}]})
+  })
+  const m=memoryFixture(S),session={backend:"opencode",remoteId:"ses_fixture",remoteKeys:[],messages:[]}
+  const ctx={parent:{key:"A",libraryID:1}}
+  new Function("Scholar",fs.readFileSync("plugin/src/mcp.js","utf8"))(S)
+  const router=S.toolRouter(tools)
+  S.withManaged=(_,__,___,send)=>send({router,ocURL:"http://127.0.0.1:41000",ocModel:"test/mock"})
+  const onContextInput=m.track(ctx,null)
+  const request=run({session,onContextInput,research:{tools,async invoke(){
+    const row=m.save(ctx,session,{scope:"paper",kind:"preference",text:"REVOKED"})
+    const result=S.feature.invoke(ctx,session,{action:"list"},{onContextInput})
+    started(row)
+    await new Promise(resolve=>{release=resolve})
+    return result
+  }}})
+  await wait
+  const reply=router.reply({id:1,method:"tools/call",params:{name:"memory",_meta:{"ai.opencode/sessionID":"ses_fixture"}}})
+  m.mutate(ctx,await tool,"forget")
+  release()
+  assert.equal((await reply).error.code,-32000)
+  assert.equal(session.remoteId,null)
+  assert.equal(calls.filter(p=>p.endsWith("/interrupt")).length,1)
+  finish(new Response(null,{status:204}))
+  await request
+})
+
+test("阅读器发起工具调用时按当前论文绑定翻译和旁注，不借用文库选择",async()=>{
+  const S=load("settings","agents","controller","store","plans")
+  S.core=require("./core.cjs")
+  S.toolLabels={}
+  new Function("Scholar",fs.readFileSync("plugin/src/plan-tools.js","utf8"))(S)
+  await S.store.init("memory")
+  S.mount=()=>({render(){}})
+  S.alert=(_,m)=>assert.fail(m)
+  S.config=()=>({baseURL:"https://test.invalid",model:"demo"})
+  S.targets=()=>assert.fail("reader should not query the library selection")
+  const bound=[]
+  S.researchTurn=(ctx,source,selected,collection,_onTool,_onProposal,session,_events,focusScope)=>{
+    const scope={ctx,source,selected,collection,session,focusScope}
+    for(const [name,args] of [["translation_start",{source:"pdf"}],["margin_start",{scope:"all"}]])
+      bound.push(S.plans.bindTool(name,scope,args).bound.target)
+    return {description:"reader"}
+  }
+  S.generate=async()=>"ok"
+  const view=S.connect({win:{AbortController},key:"1:ABC",title:"paper",parent:{libraryID:1,key:"ABC"},item:{key:"PDF"}})
+  await view.act("send","翻译当前 PDF")
+  assert.equal(bound.length,2)
+  assert.equal(bound[0].paperKey,"ABC")
+  assert.equal(bound[0].attachmentKey,"PDF")
+  assert.equal(bound[1].attachmentKey,"PDF")
+  await S.store.close()
 })

@@ -54,6 +54,8 @@ function create(job,prior){
 }
 function retry(scope){
   const {options,forkProject}=workflow.retry(scope);
+  // This permission applies only to this explicit retry, not later resumes.
+  options.retryUnknown=!!scope.retryUnknown || scope.resume!==true && options.restart==="translate";
   if(forkProject)options.projectId=Zotero.Utilities.randomString(18);
   Object.assign(scope.opts,options);
 }

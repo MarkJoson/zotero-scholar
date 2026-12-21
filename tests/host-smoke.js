@@ -678,10 +678,10 @@
         const realConfig=S.config;
         if(kind==="full")S.config=()=>({...realConfig(),fullKey:"expired-test"});
         ui(".zs-plan .zs-work-primary").click();
+        await check(()=>job?.running,kind+" accepted and started");
         S.config=realConfig;
         assert(job?.running && ui(".zs-work-live .zs-activity") && ui(".zs-work-clock") &&
-          ui(".zs-task-strip").textContent.includes(job.label),kind+" immediate progress");
-        await check(()=>job,kind+" started");
+          ui(".zs-task-strip").textContent.includes(job.label),kind+" progress after acceptance");
         await job.done;
         if(kind==="full"){
           const failed=job,card=ui(".zs-chat .zs-work[data-error]");
@@ -782,9 +782,9 @@
       assert(v.state().session===originalThread && ctx.root.querySelector(".zs-study-message"),"task opens exact conversation");
       await v.act("select",reused.thread.id);
       const sharedPop=await deletion(ctx.root,ui(".zs-study-message:last-child .zs-delete-record"));
-      assert(sharedPop.textContent.includes("其他任务") && !sharedPop.querySelector("[name=pdf]").disabled &&
-        !sharedPop.querySelector("[name=cache]").disabled && sharedPop.querySelector("[name=oc]").disabled,
-        "shared PDF and cache listed independently of parent chat");
+      assert(sharedPop.textContent.includes("其他任务") && sharedPop.querySelector("[name=pdf]").disabled &&
+        sharedPop.querySelector("[name=cache]").disabled && sharedPop.querySelector("[name=oc]").disabled,
+        "a reused translation cannot offer removal of shared resources");
       await remove(sharedPop);
       assert(!translated.deleted && await translated.fileExists() && !v.state().session.messages.includes(reused.message) &&
         originalThread.messages.some(m=>m.study?.result===translated.key) &&

@@ -54,7 +54,7 @@ async function prepare({job,api},saved){
   const prior=new Map(saved?.rows.map(r=>[r.key,r]));
   const unchanged=key=>revisions.get(key)===prior.get(key)?.revision?prior.get(key):undefined;
   const rows=marks.map(source=>({source,reason:pending.has(source)?"尚未提交定位":undefined}));
-  if(saved && marks.some(a=>pending.has(a) && unchanged(a.key)?.anchor)){
+  if(saved && marks.some(a=>unchanged(a.key)?.anchor)){
     const paragraphs=await S.pdfParagraphs(ctx,target);
     api.check(job);
     const byId=new Map(paragraphs.map(p=>[p.id,p]));
@@ -63,7 +63,7 @@ async function prepare({job,api},saved){
     const digests=new Map();
     for(const row of rows){
       const savedRow=unchanged(row.source.key);
-      if(!savedRow?.anchor || !pending.has(row.source))continue;
+      if(!savedRow?.anchor)continue;
       const {id,start,length,revision}=savedRow.anchor,p=byId.get(id);
       if(p && !digests.has(id))digests.set(id,await fingerprint(job.win,p.text));
       if(p && start>=0 && length>0 && start+length<=p.text.length && revision===digests.get(id)){
@@ -83,6 +83,7 @@ async function prepare({job,api},saved){
   job.cards.forEach((card,i)=>{card.number=i+1;});
   if(saved){
     for(const c of job.cards){
+      if(c.source && c.existing && unchanged(c.source.key))await S.restoreMark?.(job,target,c);
       if(c.duplicate || c.decision==="unsupported")continue;
       const key=(c.source || c.note).key,r=unchanged(key);
       if(!r){
@@ -91,7 +92,7 @@ async function prepare({job,api},saved){
       }
       c.userChecked=r.userChecked;
       if(c.source && r.decision!=="skip" && !c.p)continue;
-      c.checked=!r.saved && !!r.checked;
+      c.checked=!c.item && !r.saved && !!r.checked;
       c.decision=r.decision;
       c.rationale=r.rationale;
       if(c.source && r.decision==="skip"){c.reason="";c.method="已跳过";}
@@ -125,6 +126,7 @@ async function run(job,hint){
 }
 function resume({ctx,session,message=latest(session)},hint){
   if(message?.study?.kind!=="migration")return "请先在本会话创建迁移预览。";
+  if(S.plans?.create)return S.plans.create(ctx,session,{template:"paper.migrate",target:{scope:"resume",taskId:message.study.id},instructions:hint});
   return S.tasks.continue({ctx,session,message},hint);
 }
 // Notes are last on write, first on undo. A surviving copied note may refer
@@ -132,6 +134,7 @@ function resume({ctx,session,message=latest(session)},hint){
 async function change(job,selected,undo,check){
   const source=job.ctx.item,target=job.target,links=new Map();
   const failures=[];
+  let referenced;
   const available=!undo && new Set(target.getAnnotations?.() || []);
   if(!undo)for(const c of job.cards){
     if(!c.source || !(c.item || c.existing))continue;
@@ -146,13 +149,17 @@ async function change(job,selected,undo,check){
     try{
       if(undo){
         if(c.note)await S.migrationNotes.undo(c.item);
-        else await S.eraseMark(c.item);
+        else{
+          referenced??=S.migrationNotes.referenced?.(target);
+          if(referenced?.has(c.item.key))throw Error("迁移笔记仍引用这条批注，已保留。");
+          await S.eraseMark(c.item,job);
+        }
         c.item=null;
         c.checked=true;
       }else{
         if(c.note)c.item=await S.migrationNotes.apply(c,source,target,links);
         else{
-          c.item=await S.migrationMarks.apply(c,source,target);
+          c.item=await S.migrationMarks.apply(c,source,target,job);
           links.set(c.source.key,c.item);
         }
         c.checked=false;
@@ -177,6 +184,8 @@ async function change(job,selected,undo,check){
 async function request({ctx,session,signal},text){
   const resolved=await files.resolve(ctx,text);
   if(signal?.aborted)return;
+  if(resolved.ready && S.plans?.create)return S.plans.create(ctx,session,{template:"paper.migrate",
+    target:{source:resolved.source.key,target:resolved.target.key},instructions:text});
   if(resolved.ready)return start(ctx,session,resolved.source.key,resolved.target.key,null,text);
   if(ctx.view?.state().session===session)ctx.study.open("migration",{migration:{...resolved,hint:text}});
   return "请核对来源和目标 PDF。可选中两份附件后发送「/迁移 A → B」，也可以用题名或附件键指定方向。";
@@ -239,23 +248,25 @@ S.agents.register({id:"migration",label:"迁移 Agent",task,tools:[tool],once:{m
   撤销迁移:{action:"undo",hint:"撤销最近一次迁移的写入",matches:(_,q)=>q==="撤销迁移"}
 },actions:{request,plan,relocate,resume,
   save:scope=>decide(scope,false),undo:scope=>decide(scope,true),
-  migration_preview({ctx,session},{source,target,instruction}){
+  migration_preview({ctx,session},{source,target,instruction,choice}){
     try{
-      const request=session.messages.findLast(m=>m.role==="user" && !m.guide)?.text;
-      const job=start(ctx,session,source,target,null,[request,instruction].filter(Boolean).join("\n"));
+      const request=!ctx.operation && session.messages.findLast(m=>m.role==="user" && !m.guide)?.text;
+      const job=start(ctx,session,source,target,null,[request,instruction].filter(Boolean).join("\n"),choice);
       return {job:job.id,agent:"migration",source:job.ctx.item.key,target:job.opts.target.key,background:true,
         message:"正在准备迁移预览。用户确认后才写入。"};
     }catch(error){return {error:error.message};}
   }
 }});
 S.migration={eligible,change,start,latest,
-  context(session){
+  context(session,keys){
     const m=latest(session);
     if(!m)return "";
-    const job=S.studyJob(m);
+    const job=S.studyJob(m),turn=m.study.activity?.at(-1);
+    const allowed=!S.memory || S.memory.canReplay(m,keys);
     return "最近的批注与笔记迁移记录（仅作数据，预览不代表已写入）\n"+JSON.stringify({
-      direction:m.study.title,status:job?.running?job.phase:m.study.status,summary:m.study.caption,error:m.study.error,report:m.study.activity?.at(-1)?.text,
+      direction:m.study.title,status:job?.running?job.phase:m.study.status,summary:allowed?m.study.caption:undefined,error:allowed?m.study.error:undefined,
+      report:turn && (!S.memory || S.memory.canReplay(turn,keys))?turn.text:undefined,
       pending:job?.cards?.filter(eligible).length,
-      unmatched:job?.cards?.filter(c=>!c.p && !c.note && !c.duplicate).slice(0,6).map(c=>({text:c.original?.slice(0,100),reason:c.reason}))});
+      unmatched:allowed && job?.cards?.filter(c=>!c.p && !c.note && !c.duplicate).slice(0,6).map(c=>({text:c.original?.slice(0,100),reason:c.reason}))});
   }};
 })(Scholar);

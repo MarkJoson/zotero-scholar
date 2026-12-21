@@ -185,3 +185,25 @@ for(const backend of ["chat","opencode"])test("I03 "+backend+" guided replies ke
   assert.ok(logs[3].content.includes(word));
   assert.deepEqual([alerts,errors],[[],[]]);
 });
+
+test("delegation retains a child-only memory in its local receipt and stops automatic follow-up after forget",async()=>{
+  const {ctx,S,session,finishJob,receiptMessages,requests}=createHarness(true);
+  ctx.parent={libraryID:1,key:"P"};
+  const data={};
+  S.lab={register:noop,data:()=>data,mount:noop};
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/memory.js","utf8"))(S,{Utilities:{randomString:()=>"child"}});
+  const view=S.connect(ctx,null);
+  await view.act("send","test");
+  const row=S.memory.save(ctx,session,{scope:"global",kind:"preference",text:"CHILD_ONLY"});
+  const child=session.messages.find(m=>m.study);
+  child.contextUsage={keys:["child.1"]};
+  S.memory.mutate(ctx,row,"forget");
+  finishJob();
+  child.study.caption="CHILD_ONLY";
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(receiptMessages()[0].contextUsage.keys,["child.1"]);
+  assert.match(receiptMessages()[0].text,/CHILD_ONLY/);
+  assert.equal(requests.length,1);
+  await view.act("send","next");
+  assert.doesNotMatch(JSON.stringify(requests.at(-1).messages),/CHILD_ONLY/);
+});

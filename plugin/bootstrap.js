@@ -14,8 +14,16 @@ async function startup({ id, rootURI, version }) {
   // The host can begin quitting while the initial database read is still
   // pending, before it has registered our extension shutdown callback.
   let closing;
-  const ready=Scholar.core.openJournal(()=>Sqlite.openConnection({path})).then(db=>
-    Scholar.store.init(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json"),db));
+  const ready=Scholar.core.openJournal(()=>Sqlite.openConnection({path})).then(async db=>{
+    await Scholar.store.init(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json"),db);
+    // Reconcile previous host writes before a window can submit a retry.
+    // Never let one unavailable library disable the rest of the plugin.
+    for(const recover of [Scholar.recoverCatalog,Scholar.recoverMarks,Scholar.recoverTrash]){
+      if(closing)break;
+      try{await recover?.();}
+      catch(error){Zotero.logError?.(error);}
+    }
+  });
   const close=()=>closing ||= ready.catch(()=>{}).then(()=>Scholar.store.close());
   Sqlite.shutdown.addBlocker("Scholar: finish pending writes",close);
   Scholar.closeStore=async()=>{

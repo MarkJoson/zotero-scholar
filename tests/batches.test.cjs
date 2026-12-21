@@ -16,7 +16,7 @@ function fixture(data={},projects=new Map()){
   const S={core:require("./core.cjs"),lab:{data:()=>data,register:d=>S.feature=d},config:()=>({managed:true}),
     targets:()=>selection,arxivID:p=>p.arxiv,capacity:{estimate:async()=>({requests:5,cached:2,basis:"sample"}),
       prioritize:key=>priorities.push(key)},
-    store:{touch(){},async flush(){},entries:()=>projects.entries(),liveProject:project,
+    store:{allSessions:()=>Array.from(projects.values()).flatMap(p=>p.sessions),touch(){},async flush(){},entries:()=>projects.entries(),liveProject:project,
       createLive(key,backend,effort,activate){
         const t={id:id(),backend,effort,messages:[]};
         const p=project(key);p.sessions.push(t);if(activate)p.active=t.id;return t;
@@ -51,6 +51,8 @@ function fixture(data={},projects=new Map()){
       if(kind==="margin"){margins.push(job);job.finish();}else jobs.push(job);
       return job;
     }};
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/translation.js","utf8"))(S,Zotero);
+  require("./operation-store.cjs")(S,ctx);
   new Function("Scholar","Zotero",code)(S,Zotero);
   return {S,b:S.batches,ctx,origin,items,selection,jobs,controls,priorities,margins,projects,data,Zotero};
 }
@@ -160,6 +162,7 @@ test("concurrent submissions reserve before flush and storage failure releases t
   await tick();
   assert.equal(b.snapshot(ctx)[0].rows[0].status,"已取消");
   const next=b.submit(ctx,origin,draft);
+  await tick();
   assert.throws(()=>b.control(ctx,g,g.rows[0],"resume"),/已有任务/);
   release();await next;
   assert.equal(jobs.length,2);
@@ -334,4 +337,106 @@ test("V07 abort before admission consumes no run, human decisions yield and reac
   await Promise.all(jobs.map(j=>j.done));
   await tick();
   assert.equal(S.feature.badge(ctx),0);
+});
+test("startup projects pending and committed deliveries outside batches without advancing interrupted repair",async()=>{
+  const {S,b,ctx,selection}=fixture();
+  const thread=S.store.createLive(ctx.key,"chat","default",true);
+  const entries=new Map();
+  const info=(i,stage="publish")=>{
+    const study={kind:"full",library:1,id:"task"+i,parent:selection[i].key,stage,status:"已中断",edition:"edition"+i,
+      revisions:[{edition:"edition"+i,number:1}],stages:[{key:stage,state:"failed"}]};
+    const p={edition:study.edition,library:1,parent:study.parent,sha256:"digest",operation:"publish"+i,known:[]};
+    thread.messages.push({study});
+    entries.set(p.operation,{intent:S.publicationIntent(thread,study,p)});
+    return study;
+  };
+  const waiting=info(0),repair=info(1,"repair"),done=info(2),empty=info(3);
+  repair.revisions[0].publication=entries.get("publish1").intent.payload;
+  done.publication=entries.get("publish2").intent.payload;
+  entries.get("publish2").receipt={proof:"imported",result:"PDF2",sha256:"digest"};
+  const writes=[];
+  S.store.intents=new S.core.Intents({
+    lookup:async id=>entries.get(id),
+    pending:async()=>[...entries.values()].filter(e=>!e.receipt).map(e=>e.intent)
+  },async({entry})=>{writes.push(entry.intent.id);entries.set(entry.intent.id,entry);});
+  S.findImported=async(parent,p)=>p.edition===empty.edition?null:{key:p.result || "PDF"+parent.key.at(-1)};
+  await b.start();
+  assert.equal(waiting.result,"PDF0");
+  assert.equal(waiting.publication.proof,"reconciled");
+  assert.equal(done.result,"PDF2");
+  assert.equal(done.publication.proof,"imported");
+  assert.equal(repair.stage,"repair");
+  assert.equal(repair.status,"已中断");
+  assert.equal(repair.result,undefined);
+  assert.equal(repair.revisions[0].result,"PDF1");
+  assert.equal(empty.result,undefined);
+  assert.equal(empty.status,"已中断");
+  assert.deepEqual(writes,["publish0","publish1"]);
+});
+test("cancelled batch publications can finish the ledger without completing the task",async()=>{
+  const {S,b,ctx,data,selection}=fixture(),session=S.store.createLive(ctx.key,"chat","default",true);
+  const info={kind:"full",library:1,id:"cancelled",parent:selection[0].key,stage:"publish",edition:"ED",status:"已中断"};
+  const row={key:info.parent,library:1,job:info.id,arxiv:"2301.00000v1",session:session.id,state:"cancelled"};
+  data.groups=[{rows:[row]}];
+  session.messages.push({study:info});
+  const p={edition:info.edition,library:1,parent:info.parent,sha256:"sha",operation:"op",known:[]};
+  const intent=S.publicationIntent(session,info,p);
+  let receipt;
+  S.store.intents=new S.core.Intents({lookup:async()=>({intent}),pending:async()=>[intent]},
+    async({entry})=>{receipt=entry.receipt;});
+  S.findImported=async()=>({key:"FOUND"});
+  await b.start();
+  assert.equal(receipt.result,"FOUND");
+  assert.equal(row.state,"cancelled");
+  assert.equal(info.result,undefined);
+  assert.equal(info.status,"已中断");
+});
+
+test("O1 ordered targets, skipped items and execution flags determine the batch receipt",async()=>{
+  const {S,b,ctx,origin,jobs,selection}=fixture();
+  const rows=selection.slice(0,2);
+  const draft=await b.estimate(ctx,rows);
+  draft.skipped=["unknown"];
+  const opts={request:"fixed",instruction:"test",margin:true};
+  const group=await b.submit(ctx,origin,draft,opts);
+  draft.rows[0].title="different";
+  draft.rows[0].estimate={requests:200};
+  assert.equal(await b.submit(ctx,origin,draft,{...opts,note:false}),group);
+  await assert.rejects(b.submit(ctx,origin,draft,{...opts,margin:false}),/不同/);
+  await assert.rejects(b.submit(ctx,origin,{...draft,skipped:[]},opts),/不同/);
+  await assert.rejects(b.submit(ctx,origin,{...draft,rows:[...draft.rows].reverse()},opts),/不同/);
+  await assert.rejects(b.submit(ctx,origin,await b.estimate(ctx,selection.slice(2,4)),opts),/不同/);
+  assert.equal(jobs.length,2);
+  let release;
+  S.store.flush=()=>new Promise(resolve=>release=resolve);
+  const submit=()=>S.feature.invoke(ctx,origin,{action:"submit",request:"same"},{selected:selection.slice(2,3)});
+  const first=submit(),retry=submit();
+  await tick();
+  assert.equal(jobs.length,2);
+  release();
+  const one=await first,two=await retry;
+  assert.equal(one.batch,two.batch);
+  assert.equal(two.reused,true);
+  assert.equal(jobs.length,3);
+});
+test("an interrupted new publication on a reuse task recovers its own key and ignores copied receipts",async()=>{
+  const {S,b,ctx,selection}=fixture(),session=S.store.createLive(ctx.key,"chat","default",true);
+  const info={kind:"full",library:1,id:"remix",parent:selection[0].key,stage:"publish",edition:"NEW",status:"已中断",reusedFrom:"source"};
+  const p={edition:"NEW",library:1,parent:info.parent,sha256:"digest",operation:"publish-id",known:[]};
+  info.revisions=[{edition:"COPY",reused:true,publication:{...p,edition:"COPY",operation:"other"}},
+    {edition:"NEW",publication:p}];
+  session.messages.push({study:info});
+  const intent=S.publicationIntent(session,info,p);
+  const writes=[],lookups=[];
+  S.store.intents=new S.core.Intents({lookup:async id=>{lookups.push(id);return {intent};},pending:async()=>[intent]},
+    async({entry})=>writes.push(entry.receipt));
+  S.findImported=async()=>({key:"NEWPDF"});
+  await b.start();
+  assert.equal(info.status,"已完成");
+  assert.equal(info.result,"NEWPDF");
+  assert.equal(info.revisions[1].result,"NEWPDF");
+  assert.equal(info.revisions[0].result,undefined);
+  assert.ok(lookups.every(id=>id==="publish-id"));
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].result,"NEWPDF");
 });

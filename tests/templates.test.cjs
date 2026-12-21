@@ -24,10 +24,11 @@ function fixture(){
       return "总结完成";
     }}
   };
-  for(const src of ["agents","events","plans","templates","template-ui"])
+  for(const src of ["agents","events","tasks","plans","templates","template-ui","plan-tools"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+src+".js","utf8"))(S,Zotero);
   const ctx={libraryID:1,key:"ITEM0001",win:{AbortController}};
   const session={id:"s",messages:[],backend:"chat"};
+  require("./operation-store.cjs")(S,ctx);
   sessions.push(session);
   return {S,T:S.templates,storage,calls,ctx,session};
 }
@@ -43,8 +44,8 @@ test("X01 template snapshots carry definitions but no borrowed attachment, crede
   const saved=T.save(t);
   assert.doesNotMatch(JSON.stringify(storage),/private text|fake-token|prior|OLDITEM1|write/);
   const opts={template:saved.id,instructions:"只在本轮生效",requestId:"ui1"};
-  const first=T.create(ctx,session,opts);
-  const copy=T.create(ctx,session,opts);
+  const first=await T.create(ctx,session,opts);
+  const copy=await T.create(ctx,session,opts);
   assert.equal(first.job,copy.job);
   await first.done;
   assert.equal(session.messages[0].study.status,"已完成");
@@ -55,7 +56,7 @@ test("X01 template snapshots carry definitions but no borrowed attachment, crede
   assert.doesNotMatch(JSON.stringify(draft),/ITEM0001|body|只在本轮生效|fake-token/);
   const another=T.save(draft);
   ctx.key="ITEM0002";
-  await T.create(ctx,session,{template:another.id}).done;
+  await (await T.create(ctx,session,{template:another.id})).done;
   assert.equal(calls[2].args.path,"papers/ITEM0002/meta.json");
   assert.doesNotMatch(calls[3].prompt,/ITEM0001|只在本轮生效/);
   assert.match(calls[3].prompt,/ITEM0002/);
@@ -66,7 +67,7 @@ test("X02 existing task resumes its snapshot after template update or deletion",
   base.phases.unshift({id:"check",executor:"user",title:"核实"});
   base.phases[1].dependsOn=["check"];
   const saved=T.save(base);
-  await T.create(ctx,session,{template:saved.id}).done;
+  await (await T.create(ctx,session,{template:saved.id})).done;
   const m=session.messages[0];
   assert.equal(m.study.status,"待确认");
   saved.phases[1].tool="ls";
@@ -88,7 +89,7 @@ test("X02 missing tool stops the dependent step, editing plan recovers",async()=
   const base=setup();
   base.phases[0].tool="grep";base.phases[0].instruction="关键词";
   const saved=T.save(base);
-  await T.create(ctx,session,{template:saved.id}).done;
+  await (await T.create(ctx,session,{template:saved.id})).done;
   const m=session.messages[0];
   assert.match(m.study.error,/grep/);
   assert.deepEqual(S.plans.get(session,m).phases.map(p=>p.state),["waiting","pending"]);
@@ -107,7 +108,7 @@ test("custom phases are validated and execute in dependency order",async()=>{
   const reversed=setup();
   reversed.phases.reverse();
   const saved=T.save(reversed);
-  await T.create(ctx,session,{template:saved.id}).done;
+  await (await T.create(ctx,session,{template:saved.id})).done;
   assert.deepEqual(calls.map(c=>c.name),["read","agent"]);
 });
 test("pause does not commit late agent response and second resume joins the same run",async()=>{
@@ -115,7 +116,7 @@ test("pause does not commit late agent response and second resume joins the same
   const task=T.save({title:"审稿",phases:[{id:"one",executor:"agent",title:"核对"}]});
   let complete;
   S.agentRuntime.run=()=>new Promise(resolve=>{complete=resolve;});
-  const receipt=T.create(ctx,session,{template:task.id});
+  const receipt=await T.create(ctx,session,{template:task.id});
   const m=session.messages[0];
   assert.ok(T.active(m));
   assert.ok(T.busy(session.id));
@@ -139,7 +140,7 @@ test("X02 task snapshot and plan survive restart using real store even if the te
   const t=setup();
   t.phases[0].executor="user";
   const saved=T.save(t),s=S.store.compose(ctx.key,"chat");
-  const {job,done}=T.create(ctx,s,{template:saved.id,requestId:"req1"});
+  const {job,done}=await T.create(ctx,s,{template:saved.id,requestId:"req1"});
   await done;
   const replacement=setup();
   const changed=T.save({...saved,phases:replacement.phases});
@@ -153,7 +154,7 @@ test("X02 task snapshot and plan survive restart using real store even if the te
   assert.equal(p.phases[0].executor,"user");
   assert.equal(p.phases[0].state,"waiting");
   assert.equal(T.list()[0].version,2);
-  assert.equal(T.create(ctx,loaded,{template:saved.id,requestId:"req1"}).reused,true);
+  assert.equal((await T.create(ctx,loaded,{template:saved.id,requestId:"req1"})).reused,true);
   S.plans.edit(loaded,m,p.version,{action:"complete",id:"step1"});
   await S.plans.control(ctx,loaded,m,"resume").done;
   assert.equal(m.study.status,"已完成");
@@ -182,15 +183,14 @@ test("a saved translation calls the native workflow once with the new paper and 
   };
   S.studyJob=()=>null;
   const trigger=()=>T.create(ctx,session,{template:t.id,requestId:"req2"});
-  const {done}=trigger();
-  trigger();await done;
+  const [{done}]=await Promise.all([trigger(),trigger()]);
+  await done;
   assert.equal(started,1);
   assert.equal(session.messages[1].study.status,"已完成");
 });
 
 test("model and UI manage the same versioned templates and run through the same plan tool",async()=>{
   const {S,T,ctx,session,calls}=fixture();
-  new Function("Scholar",fs.readFileSync("plugin/src/plan-tools.js","utf8"))(S);
   const scope={ctx,session};
   const templates=args=>S.agents.delegate("template",scope,args);
   const saved=await templates({action:"save",...setup()});
@@ -211,7 +211,6 @@ test("model and UI manage the same versioned templates and run through the same 
 
 test("template editor creates, runs and removes a reusable plan from the sidebar",async()=>{
   const {S,T,ctx,session,calls}=fixture();
-  new Function("Scholar",fs.readFileSync("plugin/src/plan-tools.js","utf8"))(S);
   class Element{
     constructor(tag,text=""){this.tag=tag;this.textContent=text;this.children=[];}
     append(...args){
@@ -294,7 +293,7 @@ test("native steps keep their positions and dependencies while discarding runtim
     return {job:"child",background:true};
   };
   S.studyJob=()=>null;
-  await T.create(ctx,session,{template:saved.id}).done;
+  await (await T.create(ctx,session,{template:saved.id})).done;
   assert.equal(session.messages[1].study.status,"已完成");
   first.tool="paper.translate";
   assert.throws(()=>T.save(saved),/不能嵌套/);
@@ -306,7 +305,6 @@ test("native steps keep their positions and dependencies while discarding runtim
 
 test("copying a native plan restores its added tool between translate and compile, only once",async()=>{
   const {S,T,ctx,session,calls}=fixture();
-  new Function("Scholar",fs.readFileSync("plugin/src/plan-tools.js","utf8"))(S);
   const old={study:{id:"source",kind:"full",mode:"tex",library:1,parent:"FIRSTDOC"}};
   session.messages.push(old);
   const original=S.plans.get(session,old);
@@ -335,4 +333,31 @@ test("copying a native plan restores its added tool between translate and compil
   const result=await receipt.done;
   assert.equal(result.error,undefined);
   assert.deepEqual(calls.map(c=>c.args.path),["papers/NEXTDOC1/meta.json"]);
+});
+
+test("O2 a failed template acceptance dispatches nothing, retries use one original snapshot",async()=>{
+  const {S,T,ctx,session,calls}=fixture();
+  const t=T.save(setup()),args={template:t.id,requestId:"accept"};
+  const submit=()=>S.plans.create(ctx,session,args);
+  S.store.flush=async()=>{throw Error("disk");};
+  await assert.rejects(submit(),/disk/);
+  assert.equal(session.messages.length,0);
+  assert.equal(S.store.plans().size,0);
+  assert.equal(calls.length,0);
+  let release;
+  S.store.flush=()=>new Promise(resolve=>release=resolve);
+  const one=submit(),two=submit();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls.length,0);
+  release();
+  const [a,b]=await Promise.all([one,two]);
+  assert.equal(a.operationId,b.operationId);
+  assert.equal(b.reused,true);
+  await a.done;
+  T.save({...t,title:"update"});
+  assert.equal((await submit()).job,a.job);
+  await assert.rejects(S.plans.create(ctx,session,{...args,version:2}),/不同/);
+  ctx.key="ITEM0002";
+  await assert.rejects(submit(),/不同/);
+  assert.equal(calls.length,2);
 });

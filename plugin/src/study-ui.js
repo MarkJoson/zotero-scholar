@@ -311,10 +311,11 @@ S.studyDock=ctx=>{
       const instruction=requirements(box,"迁移要求",initial?.hint);
       body.append(box,el("small","","OpenCode 自主查阅批注、笔记和两份 PDF，选择迁移位置。按需发送给所选模型。可逐项核对、撤销，原件保留。"));
       action("交换方向","migration",()=>fill(to.value,from.value));
-      const submit=action("开始匹配","migration",()=>{
-        S.migration.start(ctx,currentSession,from.value,to.value,null,instruction.value.trim(),"迁移批注和笔记 · 保留原件");
+      const submit=action("开始匹配","migration",async()=>{
+        await S.plans.create(ctx,currentSession,{template:"paper.migrate",instructions:instruction.value.trim(),
+          target:{source:from.value,target:to.value,choice:"迁移批注和笔记 · 保留原件"}});
         clearPlan();
-      },true);
+      },true,"正在提交");
       function sync(){
         from.title=from.selectedOptions[0]?.textContent || "";
         to.title=to.selectedOptions[0]?.textContent || "";
@@ -384,16 +385,18 @@ S.studyDock=ctx=>{
         if(value==="local" && (!local || session!==currentSession || !picker.isConnected))return;
         const opts={instruction:instruction.value.trim(),repair:value==="tex" && !!repair?.checked,
           choice:picker.selectedOptions[0].textContent+(value==="tex" && repair?(repair.checked?" · 自动修复":" · 不自动修复"):""),
-          scope:value,pageIndex:value==="selected"?selection.pageIndex:page-1,selection,
           mode:value,arxiv:kind==="full" && value!=="current"?arxiv:null};
         const forContext=initial?{...ctx,parent,title:parent.getField("title")}:ctx;
         if(selected)Object.assign(opts,{mode:"current",arxiv:null});
         if(local){
           Object.assign(opts,{mode:"tex",arxiv:null,repair:!!repair?.checked,choice:"本地 TeX · "+local.name});
         }else if(ocr && value!=="tex")opts.ocr=ocr.checked;
+        const {instruction:instructions,...options}=opts;
+        const target=kind==="full"?{...options,paperKey:parent.key}:{scope:value,choice:opts.choice};
+        await S.plans.create({...forContext,item:local?.item || selected || forContext.item},session,
+          {template:kind==="full"?"paper.translate":"paper.margin",instructions,target},{panel:true,page,source:selection});
         clearPlan();
-        S.startStudy({...forContext,item:local?.item || selected || forContext.item,session},kind,opts);
-      },true);
+      },true,"正在提交");
     }
     function review(job){
       if(job.receipt)actions.append(el("span","zs-work-receipt",job.receipt));
@@ -650,11 +653,14 @@ S.studyDock=ctx=>{
         body.append(report);
       }
       const text={source:"继续准备",translate:"继续翻译",compile:"继续编译",repair:"继续修复",publish:"继续入库"}[stage];
-      action(text || "继续","arrow",()=>retryAt(stage,{resume:true}),true);
+      if(stage==="translate" && info.unconfirmedTranslation){
+        body.append(el("small","","上次请求的结果或费用无法确认。重试会先读缓存，只重发缺失部分，可能再次计费。"));
+        action("重试缺失译文","refresh",()=>retryAt(stage,{resume:true,retryUnknown:true}),true);
+      }else action(text || "继续","arrow",()=>retryAt(stage,{resume:true}),true);
       return;
     }
     if(!job){
-      for(const line of [info.caption,info.error,info.repairError,info.layoutNote,info.summary])
+      for(const line of [info.caption,info.error,info.repairError,info.layoutNote,info.summary,info.warning])
         if(line)body.append(el("div","zs-diagnosis",line));
       const result=info.result && Zotero.Items.getByLibraryAndKey(info.library,info.result);
       if(result && !result.deleted)balanceOption();

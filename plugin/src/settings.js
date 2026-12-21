@@ -157,6 +157,7 @@
           model:route.model,apiKey:secret,missingKey:!!ep.keyUsed && !secret};
         continue;
       }
+      cfg[role+"EndpointId"]=ep?.id;
       cfg[url]=ep?.url || "";
       cfg[model]=ep ? route.model : "";
       cfg[key]=secret;

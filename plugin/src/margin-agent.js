@@ -68,7 +68,7 @@ function preview(rows){
     return Array.from(drafts,([id,c])=>({id,comment:c.options.comment,checked:c.checked,
       userChecked:c.userChecked,saved:!!(c.item || c.duplicate)}));
   }
-  function restore(saved,pdf){
+  async function restore(saved,pdf,job){
     const index=S.markIndex(pdf);
     for(const row of saved){
       const result=propose(row);
@@ -77,14 +77,17 @@ function preview(rows){
       c.checked=row.checked;
       c.userChecked=row.userChecked;
       if(!c.options.comment)continue;
-      // Native markings can change without changing the attachment stamp.
-      // Restored items belong to Zotero and never grant a new right to undo.
+      // A matching anchor alone cannot grant permission to undo.
       try{
         S.previewMark(pdf,c.p,c.options,index);
         if(row.saved)c.checked=false;
       }catch(error){
         c.checked=false;
-        if(error.code==="DUPLICATE")c.duplicate=true;
+        if(error.code==="DUPLICATE"){
+          c.duplicate=true;
+          c.existing=error.existing;
+          await S.restoreMark?.(job,pdf,c);
+        }
         else c.error=error.message;
       }
     }
@@ -152,7 +155,7 @@ async function prepare({job,api},saved){
   api.check(job);
   if(saved){
     api.ensure(rows.length===saved.count && view.revision===saved.revision,"原段落已变化，请重新生成。");
-    view.restore(saved.drafts,pdf);
+    await view.restore(saved.drafts,pdf,job);
     view.retry=saved.retry;
     view.refresh(job);
   }
@@ -174,11 +177,12 @@ const task={kind:"margin",label:"段落旁注",role:"chat",
     return run(job,hint?.trim() || (job.authRole==="oc"?"继续处理未完成段落，并复核已有候选。":""));
   }
 };
-function resume({ctx,session,message=session.messages.findLast(m=>m.study?.kind==="margin")},hint){
+function resume({ctx,session,origin,message=session.messages.findLast(m=>m.study?.kind==="margin")},hint){
+  if(S.plans?.create)return S.plans.create(ctx,session,{template:"paper.margin",target:{scope:"resume",taskId:message?.study.id},instructions:hint},{origin});
   if(message?.study?.kind!=="margin")return "请先在本会话生成旁注预览。";
   return S.tasks.continue({ctx,session,message},hint);
 }
-function start({ctx,session,source,page},{scope,instruction}){
+function start({ctx,session,source,page},{scope,instruction,choice}){
   if(scope==="resume"){
     const job=resume({ctx,session},instruction);
     return typeof job==="string"?{error:job}:{agent:"margin",job:job.id,background:true};
@@ -186,18 +190,19 @@ function start({ctx,session,source,page},{scope,instruction}){
   if(!ctx.item)return {error:"请在阅读器中打开目标 PDF。"};
   if(!["selected","page","all"].includes(scope))return {error:"请指定 selected、page、all 或 resume。"};
   if(scope==="selected" && !source)return {error:"请先选择正文。"};
-  const pageIndex=scope==="selected"?source.pageIndex:page-1;
+  if(source && scope==="selected" && source.attachmentKey!==ctx.item.key)return {error:"选段与当前附件不符。"};
+  const pageIndex=scope==="selected"?source.pageIndex:scope==="page"?page-1:undefined;
   if(scope==="page" && !(pageIndex>=0))return {error:"尚未加载当前页。"};
-  const job=S.startStudy({...ctx,session},"margin",{scope,selection:source,pageIndex,instruction});
+  const job=S.startStudy({...ctx,session},"margin",{scope,selection:source,pageIndex,instruction,choice});
   return {agent:"margin",job:job.id,background:true};
 }
 S.agents.register({id:"margin",label:"旁注 Agent",task,tools:[startTool],once:{margin_start:true},commands:{
   旁注:{action:"start",hint:"选段、当前页或全文，可附加要求"},
   继续旁注:{action:"resume",hint:"修订本次预览，例如只改第 2 段",matches:(_,q)=>/^继续旁注/.test(q)}
-},actions:{resume,margin_start:start,start({ctx,session},text){
-  const reader=ctx.reader?._internalReader;
-  const page=(reader?._lastView || reader?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
+},actions:{resume,margin_start:start,start({ctx,session,origin},text){
+  const page=S.readingPage(ctx);
   const scope=text.startsWith("全文")?"all":text.startsWith("选段") || ctx.selection && !text.startsWith("当前页")?"selected":"page";
+  if(S.plans?.create)return S.plans.create(ctx,session,{template:"paper.margin",target:{scope},instructions:text},{origin,page,source:ctx.selection});
   const result=start({ctx,session,source:ctx.selection,page},{scope,instruction:text});
   return result.error;
 }}});

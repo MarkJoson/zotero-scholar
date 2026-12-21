@@ -41,7 +41,9 @@ function active(ctx,collection=current(ctx)){
   });
 }
 const questions=(ctx,collection)=>active(ctx,collection).filter(r=>r.kind==="question");
+const watchers=new Set();
 function changed(){
+  for(const validate of watchers)validate();
   S.store.touch();
   S.refreshStudySessions?.();
 }
@@ -77,24 +79,43 @@ function visible(m){
   return !m.study && m.text && !m.failed && !m.partial &&
     (!m.local || m.guide && m.to==="reader" && ["follow","tool"].includes(m.guide.state));
 }
-const lastUsage=session=>session.messages.findLast(m=>m.contextUsage)?.contextUsage;
+const lastUsage=session=>session.messages.findLast(m=>m.contextUsage?.sources)?.contextUsage;
 const stamp=row=>row.id+"."+row.version;
-function valid(ctx,collection,usage){
-  const current=new Set(active(ctx,collection).map(stamp));
-  return !usage?.keys?.some(k=>!current.has(k));
+const activeKeys=(ctx,collection)=>new Set(active(ctx,collection).map(stamp));
+function canReplay(message,keys=new Set()){
+  if(message.role==="user")return true;
+  const refs=message.contextUsage?.keys ?? message.memoryKeys;
+  return Array.isArray(refs) && refs.every(k=>keys.has(k));
 }
-function transcript(raw,memories){
-  const keys=new Set(memories.map(stamp));
-  // Old responses may echo a now forgotten preference. Keep those turns in
-  // the UI but omit them from automatic replay and extractive summaries.
-  let previous;
-  return raw.map((m,i)=>({m,i})).filter(({m,i})=>{
-    // 2.x did not stamp a reply following a guidance-only prompt. Its
-    // prompt was an extension of the preceding request in the same turn.
-    if(m.contextUsage)previous=m.contextUsage;
-    const provenance=m.contextUsage || (m.role==="assistant" && raw[i-1]?.guide?.state==="follow" && previous);
-    return visible(m) && !provenance?.keys?.some(k=>!keys.has(k));
-  });
+function valid(ctx,collection,usage){
+  return canReplay({contextUsage:usage},activeKeys(ctx,collection));
+}
+function transcript(raw,keys){
+  return raw.map((m,i)=>({m,i})).filter(({m})=>visible(m) && canReplay(m,keys));
+}
+// A prompt may acquire new sources through tools and delegated guidance.
+// Share its key list with the outgoing answer and the room binding.
+function track(ctx,collection,keys=[],record=()=>{},session){
+  record.keys=keys;
+  record.add=refs=>{
+    for(const k of refs || [])if(!keys.includes(k))keys.push(k);
+  };
+  record.accepts=refs=>valid(ctx,collection,{keys:refs});
+  record.check=()=>{
+    if(!keys.length || record.accepts(keys))return;
+    if(session?.remoteId && !record.accepts(session.remoteKeys))detach(session);
+    throw Object.assign(Error("研究记忆已改变，已停止沿用原提示。请重新发送。"),{memoryChanged:true});
+  };
+  record.watch=stop=>{
+    const validate=()=>{
+      if(record.accepts(keys))return;
+      watchers.delete(validate);
+      stop();
+    };
+    watchers.add(validate);
+    return ()=>watchers.delete(validate);
+  };
+  return record;
 }
 function excerpt({m,i}){
   const source=m.source?.pageIndex!=null?" · 第 "+(m.source.pageIndex+1)+" 页":"";
@@ -126,6 +147,7 @@ function detach(session){
   const ids=session.remoteIds ||= [];
   if(!ids.includes(session.remoteId))ids.push(session.remoteId);
   session.remoteId=null;
+  delete session.remoteKeys;
 }
 function setCompression(session,enabled){
   if(session.status==="running")throw Error("请等当前回复结束后再调整。");
@@ -136,13 +158,12 @@ function setCompression(session,enabled){
   detach(session);
   changed();
 }
-function prepare(ctx,session,collection,messages,{scope=session,config=S.config(),answer}={}){
+function prepare(ctx,session,collection,messages,{scope=session,config=S.config(),answer,extra=[]}={}){
   const records=active(ctx,collection),keys=records.map(stamp);
-  const rows=transcript(scope.messages,records);
-  const prior=scope.messages.findLast(m=>m.memoryControl || m.contextUsage);
+  const rows=transcript(scope.messages,new Set(keys));
+  const prior=scope.messages.findLast(m=>m!==answer && (m.memoryControl || m.contextUsage?.sources));
   const last=prior?.contextUsage;
   const {model,limit}=modelInfo(session,config);
-  const extra=messages.slice(1+scope.messages.filter(visible).length);
   const base=messages[0];
   const parts=[];
   if(records.length)parts.push("用户明确保存的研究记忆，仅供参考。优先顺序为本轮要求、论文、当前分类、全局。假设与问题未经证实。\n"+
@@ -177,22 +198,19 @@ function prepare(ctx,session,collection,messages,{scope=session,config=S.config(
     messages.push({role:m.role,content:m.text+quote});
   }
   messages.push(...extra);
-  if((last?.cut || 0)!==cut || JSON.stringify(last?.keys || [])!==JSON.stringify(keys) ||
+  if((last?.cut || 0)!==cut || session.remoteId && !valid(ctx,collection,{keys:session.remoteKeys}) ||
      controls || pressure && !cut)detach(session);
   let info={keys,model,limit,input:null,cut,history:session.backend==="opencode" && session.remoteId?
     null:Math.max(0,messages.length-2),summary,
-    sources:[ctx.libraryID?"文库":"论文",rows.at(-1)?.m.source && "选段",collection?.libraryID===library(ctx) && collection.name,
+    sources:[ctx.libraryID?"文库":"论文",rows.at(-1)?.m.source && "选段",collection && collection.libraryID===library(ctx) && collection.name,
       ...new Set(records.map(r=>scopes[r.scope]+"记忆")),tasks.length && "任务"].filter(Boolean)};
   if(answer)answer.contextUsage=info;
   S.store.touch();
   function record(input){info.input=Number.isSafeInteger(input) && input>0?input:null;}
-  record.check=()=>{
-    if(valid(ctx,collection,info))return;
-    detach(session);
-    throw Error("研究记忆已改变，已停止沿用原提示。请重新发送。");
-  };
+  track(ctx,collection,keys,record,session);
   record.follow=next=>{
-    info={...info,input:null,history:info.history===null?null:info.history+2};
+    info.keys=[...keys];
+    info={...info,keys,input:null,history:info.history===null?null:info.history+2};
     next.contextUsage=info;
   };
   return record;
@@ -270,9 +288,9 @@ function mount({ctx,root,el,button,session,ask,options={}}){
   }
   function showContext(){
     const raw=scopeOf(owner);
-    const last=raw.findLast(m=>m.memoryControl || m.contextUsage);
+    const last=raw.findLast(m=>m.memoryControl || m.contextUsage?.sources);
     const info=last?.contextUsage;
-    const preview=last?.memoryControl==="compact"?digest(transcript(raw,active(ctx,collection))):
+    const preview=last?.memoryControl==="compact"?digest(transcript(raw,activeKeys(ctx,collection))):
       last?.memoryControl==="restore"?"下一轮恢复完整对话。":info?.summary;
     digestView.style.whiteSpace="pre-wrap";
     digestView.textContent=preview || "尚未压缩。原始消息始终保留在本地，可继续回看。";
@@ -320,10 +338,15 @@ const tools=[{name:"memory",description:"list 查看当前研究记忆，read �
   }}}];
 function invoke(ctx,session,args,workspace={}){
   const collection=Object.hasOwn(workspace,"collection")?workspace.collection:current(ctx);
-  if(args.action==="list")return {records:active(ctx,collection)};
+  if(args.action==="list"){
+    const records=active(ctx,collection);
+    workspace.onContextInput?.add(records.map(stamp));
+    return {records};
+  }
   if(args.action==="read"){
-    const row=transcript(scopeOf(session),active(ctx,collection)).find(({i})=>i===args.number-1)?.m;
+    const row=transcript(scopeOf(session),activeKeys(ctx,collection)).find(({i})=>i===args.number-1)?.m;
     if(!Number.isSafeInteger(args.number) || !row)throw Error("未找到当前范围可用的原消息。");
+    if(row.role!=="user")workspace.onContextInput?.add(row.contextUsage?.keys ?? row.memoryKeys);
     return {role:row.role,text:row.text,source:row.source,citations:row.citations};
   }
   if(args.action==="show" || args.action==="propose"){
@@ -338,6 +361,6 @@ function invoke(ctx,session,args,workspace={}){
   }
   throw Error("未知的记忆操作。");
 }
-S.memory={prepare,describe,save,mutate,list,active,questions,setCompression,valid};
+S.memory={prepare,describe,save,mutate,list,active,questions,setCompression,valid,canReplay,activeKeys,track,detach};
 S.lab.register({id:"memory",title:"研究记忆",icon:"explain",mount,tools,invoke});
 })(Scholar);

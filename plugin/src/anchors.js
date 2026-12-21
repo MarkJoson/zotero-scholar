@@ -174,7 +174,7 @@
     return {rects,start};
   }
 
-  const own=new WeakMap(),busy=new Set();
+  const own=new WeakMap(),busy=new Map();
   const stamp=a=>JSON.stringify([a.parentID,a.annotationType,a.annotationPosition,a.annotationText,
     a.annotationColor,a.annotationComment,a.annotationSortIndex,a.annotationPageLabel,a.getTags(),a.dateModified]);
   const writable=pdf=>pdf?.isPDFAttachment() && !pdf.deleted && !pdf.parentItem?.deleted && pdf.isEditable();
@@ -257,18 +257,130 @@
   }
   S.markIndex=markIndex;
   S.previewMark=previewMark;
-  S.writeMark=async(pdf,row,options)=>{
-    const data=previewMark(pdf,row,options);
-    const pos=data.position;
-    const key=[pdf.id,pos.scholarOrigin || [pos.pageIndex,JSON.stringify(pos.scholarAnchor || pos.rects)]].join("/");
-    if(busy.has(key))duplicate();
-    busy.add(key);
-    try{
-      const item=await Zotero.Annotations.saveFromJSON(pdf,{key:Zotero.Utilities.generateObjectKey(),...data});
-      own.set(item,stamp(item));
-      return item;
-    }finally{busy.delete(key);}
+  const cryptoWindow=()=>Zotero.getMainWindow?.() || (globalThis.crypto?.subtle && globalThis.TextEncoder && globalThis);
+  const digest=value=>S.studyAPI.fingerprint(cryptoWindow(),JSON.stringify(value));
+  const find=(library,key)=>Zotero.Items.getByLibraryAndKey(library,key);
+  // Zotero trims and normalizes annotation strings before storing them.
+  const normalized=s=>String(s || "").trim().normalize();
+  const content=data=>digest([data.type,normalized(data.text),normalized(data.comment),data.color,normalized(data.pageLabel),
+    data.sortIndex,data.position,tagNames(data.tags).map(normalized)]);
+  const actual=a=>content({type:a.annotationType,text:a.annotationText,comment:a.annotationComment,
+    color:a.annotationColor,pageLabel:a.annotationPageLabel,sortIndex:a.annotationSortIndex,
+    position:JSON.parse(a.annotationPosition),tags:a.getTags()});
+  function guard(job){
+    if(job?.signal?.aborted || job?.message?.study?.forkOwner || job?.thread?.archived ||
+        job?.thread?.messages && !job.thread.messages.includes(job.message))
+      throw Error("任务已停止或不在原会话。");
+  }
+  const ownerOf=(job,kind)=>({sessionId:job?.thread?.id,taskId:job?.id,purpose:kind});
+  // A row keeps its ID across retries and restarts. Only a committed undo
+  // permits another creation for the same proposal.
+  async function slot(job,pdf,row,options){
+    const owner=ownerOf(job,options.kind),db=S.store.intents;
+    const proposal=await digest([options.origin || row.id,options.type,options.text,options.comment,
+      options.color,tagNames(options.tags || [])]);
+    let id="mark/"+JSON.stringify([owner,job?.message?.study?.startedAt,pdf.libraryID,pdf.key,proposal]);
+    let entry=await db.lookup(id);
+    while(entry?.receipt && (await db.lookup(id+"/undo"))?.receipt){
+      id+="/next";
+      entry=await db.lookup(id);
+    }
+    return {id,owner,entry};
+  }
+  function conflict(){throw Error("批注已修改、删除或不可写，已保留现有内容。");}
+  async function record(intent,item,receipt){
+    const p=intent.payload,pdf=find(p.library,p.pdf);
+    if(!pdf || pdf.deleted || pdf.parentID!==p.parent || !item || item.deleted ||
+        item.key!==p.key || item.parentID!==pdf.id || item!==find(p.library,p.key))conflict();
+    if(p.source){
+      const source=find(p.library,p.source);
+      const mark=find(p.library,p.original);
+      if(!source || source.deleted || !mark || mark.deleted || mark.parentID!==source.id ||
+          await digest(S.migrationMarks.stamp(mark))!==p.sourceDigest)conflict();
+    }
+    const before=stamp(item);
+    if(await actual(item)!==p.expected)conflict();
+    const version=await digest(before);
+    if(before!==stamp(item))conflict();
+    const saved=receipt || await S.store.intents.finish(intent.id,{key:p.key,version});
+    if(saved.key!==p.key || saved.version!==version || before!==stamp(item))conflict();
+    own.set(item,{intent,receipt:saved,before});
+    return item;
+  }
+  S.recoverMarks=async()=>{
+    const db=S.store.intents;
+    if(!db)return;
+    // Early startup can precede the first main window. The same check
+    // runs again when the user restores a preview or retries a row.
+    const pending=cryptoWindow()?await db.pending("mark"):[];
+    for(const intent of pending){
+      const {library,key}=intent.payload;
+      try{
+        const item=find(library,key);
+        if(item)await record(intent,item);
+      }catch(error){Zotero.logError?.(error);}
+    }
+    for(const {id,payload:{library,key,pdf}} of await db.pending("erase-mark")){
+      try{
+        if(find(library,pdf) && !find(library,key))await db.finish(id,{key,erased:true});
+      }catch(error){Zotero.logError?.(error);}
+    }
   };
+  S.restoreMark=async(job,pdf,card)=>{
+    if(!S.store?.intents || !card.existing || !job.id || job.message.study.forkOwner)return;
+    const {entry}=await slot(job,pdf,card.p,card.options);
+    if(!entry || entry.intent.payload.key!==card.existing.key)return;
+    try{
+      card.item=await record(entry.intent,card.existing,entry.receipt);
+      delete card.existing;
+      delete card.duplicate;
+      delete card.reason;
+    }catch(error){card.error=error.message;}
+  };
+  function serial(key,run){
+    const previous=busy.get(key);
+    const current=previous?previous.then(run,run):run();
+    busy.set(key,current);
+    return current.finally(()=>{if(busy.get(key)===current)busy.delete(key);});
+  }
+  S.writeMark=(pdf,row,options,job)=>serial([pdf.id,options.origin || row.id].join("/"),async()=>{
+    guard(job);
+    const db=S.store?.intents;
+    if(!db){
+      const data=previewMark(pdf,row,options);
+      const item=await Zotero.Annotations.saveFromJSON(pdf,{key:Zotero.Utilities.generateObjectKey(),...data});
+      own.set(item,{before:stamp(item)});
+      return item;
+    }
+    const {id,owner,entry}=await slot(job,pdf,row,options);
+    const library=pdf.libraryID;
+    if(entry){
+      const existing=find(library,entry.intent.payload.key);
+      if(existing){
+        if(entry.receipt)duplicate(await record(entry.intent,existing,entry.receipt));
+        return record(entry.intent,existing);
+      }
+      if(entry.receipt)conflict();
+    }
+    const data=previewMark(pdf,row,options);
+    const expected=await content(data);
+    const payload={library,pdf:pdf.key,parent:pdf.parentID,expected,
+      key:entry?.intent.payload.key || Zotero.Utilities.generateObjectKey()};
+    if(options.source)Object.assign(payload,{source:options.source,original:options.original,
+      sourceDigest:await digest(options.sourceStamp)});
+    const inputDigest=await digest([library,pdf.key,pdf.parentID,expected,payload.sourceDigest]);
+    if(find(library,payload.key))conflict();
+    const {intent,receipt}=await db.begin({id,owner,kind:"mark",inputDigest,payload});
+    if(receipt)conflict();
+    // saveFromJSON updates an existing item by key. Recheck after the
+    // journal commit, immediately before Zotero's native saveTx.
+    guard(job);
+    options.verify?.();
+    if(find(library,payload.pdf)!==pdf || pdf.parentID!==payload.parent || find(library,intent.payload.key) ||
+        JSON.stringify(previewMark(pdf,row,options))!==JSON.stringify(data))conflict();
+    const item=await Zotero.Annotations.saveFromJSON(pdf,{key:intent.payload.key,...data});
+    return record(intent,item);
+  });
 
   function stickyRect(view,anchor,taken,obstacles){
     const [left,bottom,right,top]=view,boxes=[];
@@ -283,13 +395,38 @@
     const free=boxes.filter(b=>clear(b,taken));
     return free.find(b=>clear(b,obstacles)) || free[0] || boxes[0];
   }
-  S.eraseMark=async item=>{
-    if(!own.has(item) || item.deleted || !item.isEditable() || !writable(item.parentItem)
-        || own.get(item)!==stamp(item))
-      throw new Error("批注已修改、删除或不可写，已保留现有内容。");
+  S.eraseMark=(item,job)=>serial(item,async()=>{
+    guard(job);
+    const state=own.get(item);
+    if(!state)conflict();
+    const {intent,receipt,before}=state,db=S.store?.intents;
+    if(intent){
+      const saved=await db.lookup(intent.id);
+      const owner=ownerOf(job,job?.kind || intent.owner.purpose);
+      if(saved?.receipt?.version!==receipt.version || saved.receipt.key!==receipt.key ||
+          JSON.stringify(saved.intent.owner)!==JSON.stringify(owner))conflict();
+      const {library,key,pdf}=intent.payload;
+      const id=intent.id+"/undo";
+      const prior=find(library,key);
+      if(prior){
+        if(prior!==item || item.deleted || before!==stamp(item))conflict();
+      }else if(!await db.lookup(id))conflict();
+      const undo=await db.begin({id,kind:"erase-mark",owner:intent.owner,inputDigest:receipt.version,
+        payload:{library,key,pdf,write:intent.id}});
+      const current=find(library,key);
+      if(!current && undo.state!=="started"){
+        await db.finish(id,{key,erased:true});
+        own.delete(item);
+        return;
+      }
+      if(current!==item || undo.receipt)conflict();
+    }
+    guard(job);
+    if(item.deleted || !item.isEditable() || !writable(item.parentItem) || before!==stamp(item))conflict();
     await item.eraseTx();
+    if(intent)await db.finish(intent.id+"/undo",{key:receipt.key,erased:true});
     own.delete(item);
-  };
+  });
 
   // Fit the summary in the page's outer gutters. Never draw over another
   // text block to force a fit. Use a native sticky note on cramped pages.

@@ -171,3 +171,122 @@ test("bare direct continuation resumes a failed revision at the right batch with
   assert.equal(calls,5);
   assert.ok(job.cards.every(c=>c.options.comment==="English"));
 });
+
+async function planFixture(){
+  const {S,ctx,pdf}=setup({direct:true});
+  let serial=0,data;
+  const Zotero={Utilities:{randomString:()=>"task"+(++serial)},Items:{getByLibraryAndKey:()=>pdf}};
+  const io={exists:async()=>!!data,readUTF8:async()=>data,writeUTF8:async(_,d)=>{data=d;}};
+  S.core=require("./core.cjs");
+  for(const name of ["store","agents","study","alignment","margin-agent","tasks","plans","plan-tools"])
+    new Function("Scholar","Zotero","IOUtils",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,Zotero,io);
+  await S.store.init("store");
+  const session=ctx.session=S.store.createLive(ctx.key,"chat");
+  const submit=(requestId,scope,instructions,reading={})=>S.plans.create(ctx,ctx.session,
+    {template:"paper.margin",target:{scope},requestId,instructions},reading);
+  const prompts=[];
+  S.generate=async({messages})=>{
+    prompts.push(messages[0].content);
+    return JSON.stringify(JSON.parse(messages[1].content).map(({id})=>({id,text:"draft"})));
+  };
+  return {S,ctx,session,submit,prompts,io,serialized:()=>JSON.parse(data)};
+}
+test("O2 A starts once, B waits for A's preview, and replaying A after a normal save never sends again",async()=>{
+  const {S,ctx,session,submit,prompts,serialized}=await planFixture();
+  let release,started;
+  const waiting=new Promise(resolve=>started=resolve),generate=S.generate;
+  S.generate=async opts=>{
+    if(!prompts.length){started();await new Promise(resolve=>release=resolve);}
+    return generate(opts);
+  };
+  const a=await submit("A","all","first");
+  await waiting;
+  const b=await submit("B","resume","second");
+  assert.equal(b.status,"排队中");
+  assert.equal(b.job,a.job);
+  assert.notEqual(b.operationId,a.operationId);
+  const retry=await submit("A","all","first");
+  assert.equal(retry.operationId,a.operationId);
+  assert.equal(retry.reused,true);
+  assert.equal(session.messages.filter(m=>m.study).length,1);
+  assert.doesNotMatch(JSON.stringify(serialized().operations),/first|second/);
+  release();await b.done;
+  assert.equal(prompts.length,2);
+  assert.match(prompts[0],/first/);
+  assert.match(prompts[1],/最新要求 second/);
+  session.draft="note";S.store.touch();await S.store.flush();
+  await S.store.init("store");
+  ctx.session=S.store.allSessions()[0];
+  assert.equal((await submit("A","all","first")).operationId,a.operationId);
+  assert.equal((await submit("B","resume","second")).operationId,b.operationId);
+  assert.equal(prompts.length,2);
+  await S.store.close();
+});
+test("O1 only the effective page and passage affect margin retries, failed commits never launch",async()=>{
+  const {S,ctx,session,submit,prompts,io}=await planFixture();
+  const write=io.writeUTF8;
+  io.writeUTF8=async()=>{throw Error("offline");};
+  await assert.rejects(submit("page","page","same",{page:1}),/offline/);
+  assert.equal(prompts.length,0);
+  assert.equal(session.messages.length,0);
+  assert.equal(S.store.plans().size,0);
+  io.writeUTF8=write;
+  await (await submit("page","page","same",{page:1})).done;
+  await assert.rejects(submit("page","page","same",{page:2}),/不同/);
+  const source=ctx.selection={attachmentKey:"PDF",attachmentID:101,text:"Paragraph 1",pageIndex:0};
+  const first=submit("quote","selected","same");
+  source.text="Paragraph 2";
+  await (await first).done;
+  await assert.rejects(submit("quote","selected","same"),/不同/);
+  const all=await submit("all","all","same",{page:1});
+  await all.done;
+  ctx.selection=null;
+  assert.equal((await submit("all","all","same",{page:2})).reused,true);
+  assert.equal(prompts.length,3);
+  await S.store.close();
+});
+test("O2 an in-flight revision and the next instruction each run once across tool entry points",async()=>{
+  const {S,ctx,session,submit,prompts}=await planFixture();
+  const initial=await submit("initial","all","draft");
+  await initial.done;
+  const turn=S.agents.bindTools("reader"),scope={ctx,session};
+  let release,started;
+  const waiting=new Promise(resolve=>started=resolve),generate=S.generate;
+  S.generate=async opts=>{
+    if(prompts.length===1){started();await new Promise(resolve=>release=resolve);}
+    return generate(opts);
+  };
+  const revise=(requestId,instruction)=>turn.invoke("margin_start",scope,{scope:"resume",instruction,requestId});
+  const a=await revise("A","revise-A");
+  await waiting;
+  const b=await submit("B","resume","revise-B");
+  const same=await turn.invoke("task_create",scope,{template:"paper.margin",instructions:"revise-A",target:{scope:"resume"},requestId:"A"});
+  assert.equal(same.operationId,a.operationId);
+  assert.equal(same.reused,true);
+  assert.equal(b.job,initial.job);
+  assert.equal(prompts.length,1);
+  release();await b.done;
+  assert.deepEqual(prompts.slice(1).map(p=>p.split("最新要求 ").at(-1)),["revise-A","revise-B"]);
+  assert.equal(session.messages.filter(m=>m.study).length,1);
+  await S.store.close();
+});
+test("O2 reopening with a queued revision waits for explicit continuation, then drains in order",async()=>{
+  const {S,ctx,session,submit,prompts}=await planFixture();
+  S.markIndex=()=>({});
+  S.previewMark=()=>({});
+  const draft=await submit("initial","all","draft");
+  await draft.done;
+  const message=session.messages.find(m=>m.study);
+  const operationId='operation/["previous","B"]';
+  await S.store.acceptOperation(operationId,{fingerprint:"accepted",value:{operationId,taskId:draft.job}},()=>{
+    message.study.pendingCommands=[{id:operationId,hint:"before-restart"}];
+  });
+  await S.store.init("store");
+  ctx.session=S.store.allSessions()[0];
+  assert.equal(prompts.length,1);
+  const next=await submit("C","resume","after-restart");
+  await next.done;
+  assert.deepEqual(prompts.slice(1).map(p=>p.split("最新要求 ").at(-1)),["before-restart","after-restart"]);
+  assert.deepEqual(ctx.session.messages[0].study.pendingCommands,[]);
+  await S.store.close();
+});

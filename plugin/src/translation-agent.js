@@ -9,7 +9,10 @@ S.untranslatedIds=report=>(report?.issues || []).filter(i=>i.kind==="missing_sou
 S.newTranslationSession=(ctx,origin,label)=>{
   const project=S.store.liveProject(ctx.key);
   const current=project.sessions.find(s=>s.id===project.active) || project.composer;
-  const session=S.store.createLive(ctx.key,origin.backend,origin.effort,current===origin);
+  const args=[ctx.key,origin.backend,origin.effort,current===origin];
+  const session=ctx.operation
+    ? (ctx.operation.newSession=S.store.stageSession(...args)).session
+    : S.store.createLive(...args);
   const suffix=" · "+label.slice(0,56);
   const titles=new Set(project.sessions.map(s=>s.title));
   session.title="全文翻译"+suffix;
@@ -99,7 +102,7 @@ async function draft({job,edition,signal,session,from},{id,instruction=""}){
   const cfg=job.config;
   if(!cfg.fullURL || !cfg.fullModel)throw Error("请在设置中选择全文翻译接入点和模型。");
   const turn=A.publish(session,"translator","正在补译第 "+row.number+" 段…",
-    {parentTask:job.id,from,partial:true});
+    {parentTask:job.id,from,partial:true,contextUsage:{keys:job.onContextInput?.keys || []}});
   job.stream?.handoff(turn);
   try{
     const math=id.startsWith("b-")?S.mathPlan(row.source):null;
@@ -199,6 +202,8 @@ function commandSession(ctx,origin,arg){
 }
 async function start(scope,arg){
   const arxiv=arg && !["全文","PDF"].includes(arg)?arg:undefined;
+  if(S.plans?.create)return S.plans.create(scope.ctx,scope.session,{template:"paper.translate",
+    target:{arxiv,source:arg==="PDF"?"pdf":"arxiv"}},{...scope,translationSession:scope.session});
   return (await launch({...scope,translationSession:scope.session,collection:S.selectedCollection?.(scope.ctx.win)},
     {arxiv,source:arg==="PDF"?"pdf":"arxiv"})).job;
 }
@@ -211,8 +216,9 @@ function recompile(ctx,info,hint,localOnly=false,balance=false,source){
       (m.editionRef?.forkOwner && m.editionRef.id===info.id)))throw Error("请回到原会话修订。");
   if(revisionOf && S.studyBusy?.(revisionOf))throw Error("请等待当前轮次结束。");
   const base=source || S.revisions?.adopted(info) || info;
-  const handoff=ctx.handoff || revisionOf && A.history(session,revisionOf);
-  return S.startStudy({...ctx,session,handoff,parent:parentOf(info),item:info.arxiv?ctx.item:{key:info.item},title:info.title},"full",
+  const memoryKeys=[...(ctx.memoryKeys || [])];
+  const handoff=revisionOf && A.history(session,revisionOf,S.memory?.activeKeys(ctx),memoryKeys);
+  return S.startStudy({...ctx,session,handoff,memoryKeys,parent:parentOf(info),item:info.arxiv?ctx.item:{key:info.item},title:info.title},"full",
     {arxiv:info.arxiv,mode:"tex",main:base.main,repair:true,saved:true,hint,localOnly,balance,fromProject:base.projectId||info.id,
       baseEdition:base.edition,revisionOf,newRevision:!!revisionOf,instruction:info.instruction,translationHint:info.translationHint});
 }
@@ -279,7 +285,7 @@ A.register({id:"translator",label:"全文翻译",task,once:{translation_start:tr
     const {ctx,session,signal}=scope;
     const info=selectedEdition(session,args,ctx);
     const edition=await loadEdition(info,ctx.win,signal);
-    return draft({job:{win:ctx.win,signal,config:S.config(),id:info.id,thread:session},edition,signal,session,from:"reader"},args);
+    return draft({job:{win:ctx.win,signal,config:S.config(),id:info.id,thread:session,onContextInput:scope.onContextInput},edition,signal,session,from:"reader"},args);
   }
 }});
 const repairTool={name:"repair_start",description:"用户明确要求修复当前会话已有 LaTeX 译稿时，委托修复 Agent 复用该版译稿试排。instruction 说明具体目标。仅查阅时用 translation_read。不重复启动。",
@@ -295,7 +301,8 @@ A.register({id:"repair",once:{repair_start:true},label:"修复 Agent · OpenCode
     const job=A.invoke("repair","start",scope,instruction);
     return {job:job.id,agent:"repair",background:true,arxiv:info.arxiv};
   },
-  start({ctx,session},hint){
+  start({ctx,session,onContextInput},hint){
+    if(onContextInput)ctx={...ctx,memoryKeys:onContextInput.keys};
     const info=receipt(session);
     if(info?.mode!=="tex")return "请先用 /翻译 生成 LaTeX 译稿。";
     if(info.repairError && latest(session)?.study && !S.studyBusy(latest(session)))
@@ -308,7 +315,7 @@ A.register({id:"repair",once:{repair_start:true},label:"修复 Agent · OpenCode
     }
     if(info.stage==="source" && !info.edition && latest(session)?.study)
       return S.retryStudy(ctx,session,latest(session),"source",{resume:true,hint,repair:true});
-    return recompile({...ctx,session,handoff:A.history(session,latest(session))},info,hint || "检查排版并修复问题");
+    return recompile({...ctx,session},info,hint || "检查排版并修复问题");
   },
   review:({job,session},input)=>S.repairWithTools(job,session,input)
 }});

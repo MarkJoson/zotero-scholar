@@ -1,3 +1,4 @@
+import type { Edit } from "./intents"
 import type { Tables } from "./sqlite"
 
 type Fields = Record<string,unknown>
@@ -118,13 +119,34 @@ export class Records {
     return {state,changed:this.legacy!==digest}
   }
   async read(){return decode(await this.db.read())}
-  async save(state:Snapshot){
+  async save(state:Snapshot,edits:readonly Edit[]=[]){
     const next=encode(state,this.legacy)
     const remove=[...this.rows.keys()].filter(k=>!next.has(k))
     const changed=new Map([...next].filter(([k,v])=>this.rows.get(k)!==v))
-    await this.db.commit(changed,remove)
+    await this.db.commit(changed,remove,edits)
     this.rows=next
     return changed.size+remove.length
+  }
+  hasOwner(sessionId:string, taskId?:string){
+    return this.rows.has(key("session",sessionId)) && (!taskId || this.rows.has(key("task",sessionId,taskId)))
+  }
+  // Parallel completions only update the two accounting projections. Do
+  // not encode unrelated messages or change a newer task's active phase.
+  async saveUsage(sessionId:string, usage:unknown, task:Fields|undefined, edit:Edit){
+    const changed:Rows=new Map()
+    const sessionKey=key("session",sessionId)
+    const row=get<{info:Fields}>(this.rows,sessionKey)
+    row.info.usage=usage
+    changed.set(sessionKey,JSON.stringify(row))
+    if(task && typeof task.id==="string"){
+      const k=key("task",sessionId,task.id)
+      const data=get<Fields>(this.rows,k)
+      data.costs=task.costs
+      data.repairUsage=task.repairUsage
+      changed.set(k,JSON.stringify(data))
+    }
+    await this.db.commit(changed,[],[edit])
+    for(const [k,v] of changed)this.rows.set(k,v)
   }
   async drafts(updates:Draft[]){
     const changed:Rows=new Map()

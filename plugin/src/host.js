@@ -159,7 +159,7 @@
     for (const [label,action] of [["追问",""],["翻译","translate"],["解释","explain"],["概括","summarize"],["旁注","margin"],["专注","focus"]]) {
       const entry=button(doc,label,() => {
         const ctx = S.panel(reader);
-        ctx.selection = { text:ann.text.trim(), pageIndex, attachmentID:ctx.item.id, attachmentKey:ctx.item.key };
+        ctx.selection = { text:ann.text.trim(), pageIndex, rects:ann.position.rects, attachmentID:ctx.item.id, attachmentKey:ctx.item.key };
         ctx.view.render();
         if(action==="focus")S.lab.open(ctx,"focus");
         else if (action) ctx.view.act(action);

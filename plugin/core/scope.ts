@@ -18,11 +18,16 @@ interface Paper {
 interface Passage {
   text: string
   pageIndex: number
+  paragraphId?: string
+  start?: number
+  end?: number
+  rects?: readonly (readonly number[])[]
   attachmentID: number
   attachmentKey: string
 }
 
 interface ReadingInput {
+  page?: number
   libraryID: number
   parentKey?: string
   attachmentKey?: string
@@ -42,12 +47,14 @@ export function captureReadingScope(input: ReadingInput) {
     : null
   const passage = source ? Object.freeze({
     text: source.text, pageIndex: source.pageIndex,
+    paragraphId:source.paragraphId, start:source.start, end:source.end,
+    rects:source.rects && Object.freeze(source.rects.map(row=>Object.freeze([...row]))),
     attachmentID: source.attachmentID, attachmentKey: source.attachmentKey
   }) : null
   const papers = (selected ?? []).map(({key, title, attachmentKey, noPDF}) =>
     Object.freeze({key, title, attachmentKey, noPDF}))
   return Object.freeze({
-    libraryID, parentKey, attachmentKey, collection: folder,
+    libraryID, parentKey, attachmentKey, page:input.page, collection: folder,
     source: passage, selected: Object.freeze(papers)
   })
 }

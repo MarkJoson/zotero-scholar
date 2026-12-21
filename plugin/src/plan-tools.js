@@ -3,54 +3,132 @@
 const pending=new S.core.Operations(),string={type:"string"};
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
 const launch={name:"task_create",description:"按模板提交任务一次。paper.translate 可传 arxiv 或 paperKey，paper.migrate 指定 source 和 target 附件键，paper.margin 传 scope，library.organize 以 kind=tag 或 folder 生成预览。自定义模板先查 plan templates。操作与 UI 共用，不重复调用专项工具。",
-  inputSchema:object({template:string,instructions:string,requestId:string,
-    target:object({paperKey:string,arxiv:string,source:string,target:string,scope:string,kind:string,value:string})},["template"])};
+  inputSchema:object({template:string,instructions:string,requestId:string,version:{type:"integer"},
+    target:object({paperKey:string,arxiv:string,source:string,target:string,scope:string,taskId:string,kind:string,value:string})},["template"])};
 const planTool={name:"plan",description:"查模板 templates，或按 job 查任务 get、events。修改计划需用返回的 version。add 增加用户、工具或 Agent 步骤，complete 以 reason 提交判断依据。用户确认与工具回执由实际操作提供。自定义任务用 task_control resume 继续，内置任务已结束时用 task_control runExtra 执行新增步骤。",
   inputSchema:object({action:{type:"string",enum:["templates","get","events","add","move","update","skip","remove","complete","reopen"]},
     job:string,version:{type:"integer"},id:string,title:string,reason:string,instruction:string,after:string,parentId:string,
     executor:{type:"string",enum:["user","tool","agent"]},tool:{type:"string",enum:["ls","read","grep","catalog"]},
     dependsOn:{type:"array",items:string},since:{type:"integer",minimum:0}},["action"])};
 const publicReceipt=({done,...info})=>info;
-function existing(request){
-  for(const s of S.store.allSessions()){
-    const m=s.messages.find(m=>m.study?.requestId===request && !m.study.forkOwner);
-    if(m)return {fingerprint:m.study.fingerprint,value:{job:m.study.id,status:m.study.status,reused:true,...(m.study.kind==="full"?{translationSession:s.id}:{})}};
-  }
+const copy=data=>JSON.parse(JSON.stringify(data));
+const tools={"paper.translate":"translation_start","paper.migrate":"migration_preview","paper.margin":"margin_start"};
+const templates=Object.fromEntries(Object.entries(tools).map(([key,name])=>[name,key]));
+const latest=(session,kind)=>session.messages.findLast(m=>m.study?.kind===kind);
+function bind(ctx,session,args,scope={}){
+  const {template,requestId}=args,raw=args.target || {},captured=scope.focusScope;
+  if(raw.mode && !scope.panel)throw Error("请在翻译面板中选择翻译方式。");
+  const custom=template.startsWith("custom.");
+  const libraryID=captured?.libraryID || ctx.libraryID || ctx.parent.libraryID;
+  const parentKey=captured?.parentKey ?? ctx.parent?.key,attachmentKey=captured?.attachmentKey ?? ctx.item?.key;
+  const selected=raw.paperKey || raw.arxiv && !custom?[]:scope.selected ?? (ctx.libraryID?captured?.selected ??
+    (custom && session.papers?.length?S.papers.resolve(ctx,session):S.targets(ctx)):[{key:parentKey,title:ctx.title}]);
+  const read=(key,get)=>Object.hasOwn(scope,key)?scope[key]:captured && Object.hasOwn(captured,key)?captured[key]:get();
+  const reading=S.core.captureReadingScope({libraryID,parentKey,attachmentKey,selected,
+    source:raw.scope==="selected"?read("source",()=>ctx.selection):null,
+    page:raw.scope==="page"?read("page",()=>S.readingPage(ctx)):undefined,
+    collection:template==="paper.translate"?read("collection",()=>S.selectedCollection?.(ctx.win)):null});
+  const taskId=raw.scope==="resume"?(scope.message || latest(session,template==="paper.margin"?"margin":"migration"))?.study.id:undefined;
+  const customTarget=custom && S.templates.capture(ctx,session,raw,reading.selected);
+  const bound=S.core.bindRequest(template,{...reading,taskId,customTarget},copy(args));
+  const saved=custom && S.templates.list().find(t=>t.id===template);
+  const host={...ctx,memoryKeys:scope.onContextInput?.keys?.slice(),memoryCollection:scope.collection};
+  const origin=scope.origin ?? session.id;
+  return {host,session,scope,reading,saved,bound,requestId,origin};
 }
-async function start(ctx,session,args,scope,request,fingerprint){
-  const {template,target={},instructions}=args;
-  if(template.startsWith("custom."))return S.templates.create(ctx,session,{...args,fingerprint},scope);
-  if(template==="library.organize"){
-    if(!["tag","folder"].includes(target.kind))throw Error("请选择添加标签或加入分类。");
-    const item=target.paperKey && Zotero.Items.getByLibraryAndKey(ctx.libraryID || ctx.parent.libraryID,target.paperKey);
-    if(target.paperKey && (!item || item.deleted || !item.isRegularItem()))throw Error("未找到目标文献。");
-    const targets=item?[{key:item.key,title:item.getField("title")}]:scope.selected?.length?scope.selected:
-      ctx.parent?[{key:ctx.parent.key,title:ctx.parent.getField("title")}]:S.targets(ctx);
-    S.choiceCards.open(ctx,session,{kind:target.kind,proposal:undefined,value:target.value || "",targets});
-    return {pending:true,status:"待确认",message:"请核对所选文献。"};
+function organize(ctx,session,{target,params},reading){
+  if(!["tag","folder"].includes(params.kind))throw Error("请选择添加标签或加入分类。");
+  const targets=target.keys.map(key=>{
+    const row=reading.selected.find(p=>p.key===key);
+    if(row)return row;
+    const item=Zotero.Items.getByLibraryAndKey(target.library,key);
+    if(!item || item.deleted || !item.isRegularItem())throw Error("未找到目标文献。");
+    return {key,title:item.getField("title")};
+  });
+  const id=Zotero.Utilities.randomString(18),proposal={id,kind:params.kind,value:params.value,targets};
+  const message={role:"assistant",local:true,text:"请核对所选文献。",proposal};
+  ctx.operation.value.proposalId=id;
+  Object.assign(ctx.operation,{
+    apply(){
+      if(session.pending)S.store.promote(ctx.key,session);
+      session.messages.push(message);
+    },
+    rollback(){
+      const i=session.messages.indexOf(message);
+      if(i>=0)session.messages.splice(i,1);
+    }
+  });
+}
+async function stage(input,operation){
+  const {host,session,scope,reading,saved,bound}=input;
+  const {kind,target,params}=bound;
+  const ctx={...host,operation,planOverlay:params.overlay};
+  if(kind.startsWith("custom."))return S.templates.stage(ctx,session,saved,target,params);
+  if(kind==="library.organize")return organize(ctx,session,bound,reading);
+  if(Object.hasOwn(target,"taskId")){
+    const message=session.messages.find(m=>m.study?.id===target.taskId && m.study?.kind===(kind==="paper.margin"?"margin":"migration"));
+    if(!message)throw Error("请先在本会话生成预览。");
+    operation.value.taskId=target.taskId;
+    S.tasks.enqueue({ctx,session,message},params.instructions);
+    return;
   }
-  const tools={"paper.translate":"translation_start","paper.migrate":"migration_preview","paper.margin":"margin_start"};
-  if(!Object.hasOwn(tools,template))throw Error("未知任务模板");
-  const reader=ctx.reader?._internalReader;
-  const page=(reader?._lastView || reader?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
-  const result=await S.agents.delegate(tools[template],{source:ctx.selection,page,collection:S.selectedCollection?.(ctx.win),
-    ...scope,ctx:{...ctx,planOverlay:args.overlay,planRequest:request,planFingerprint:fingerprint},session},{...target,instruction:instructions});
-  if(result.error)return result;
-  const owner=result.translationSession?S.store.allSessions().find(s=>s.id===result.translationSession):session;
-  const message=owner?.messages.find(m=>m.study?.id===result.job);
-  if(message){
-    if(request){Object.assign(message.study,{requestId:request,fingerprint});S.store.touch();}
-    result.done=S.studyJob(message)?.done;
+  if(target.attachmentKey && target.attachmentKey!==ctx.item?.key)throw Error("请回到原附件提交任务。");
+  if(scope.panel && kind==="paper.translate"){
+    const {mode,repair,ocr,choice,instructions}=params;
+    const job=S.startStudy({...ctx,session},"full",{mode,repair,ocr,choice,arxiv:target.arxiv,instruction:instructions});
+    Object.assign(operation.value,{taskId:job.id,translationSession:job.owner});
+    return;
   }
-  return result;
+  const args={...target,...params,instruction:params.instructions};
+  const result=await S.agents.delegate(tools[kind],{...scope,ctx,session,selected:reading.selected,
+    source:reading.source,page:reading.page,collection:reading.collection},args);
+  if(result.error)throw Error(result.error);
+  operation.result=result;
+  operation.value.taskId=result.job;
+  if(result.translationSession)operation.value.translationSession=result.translationSession;
+}
+function replay(ctx,session,receipt,operation){
+  if(receipt.proposalId){
+    const proposal=session.messages.find(m=>m.proposal?.id===receipt.proposalId)?.proposal;
+    if(!proposal)return {...receipt,status:"原提案已移除",error:"原提案已移除。"};
+    S.choiceCards.open(ctx,session,receipt);
+    return {...receipt,pending:!proposal.done,status:proposal.done || "待确认",message:proposal.done || "请核对所选文献。"};
+  }
+  const owner=receipt.translationSession?S.store.allSessions().find(s=>s.id===receipt.translationSession):session;
+  const message=owner?.messages.find(m=>m.study?.id===receipt.taskId && !m.study.forkOwner);
+  if(!message)return {...receipt,status:"任务已移除",error:"原任务已移除。"};
+  const info=message.study,live=S.studyJob?.(message),queued=info.pendingCommands?.some(c=>c.id===receipt.operationId);
+  return {...operation?.result,...receipt,job:receipt.taskId,agent:message.agent,background:true,
+    status:queued?"排队中":info.status,done:operation?.done || live?.done};
+}
+async function submit(input,requestId=input.requestId || Zotero.Utilities.randomString(18)){
+  const {host:ctx,session,bound,origin}=input;
+  if(session.archived)throw Error("请先恢复会话。");
+  let operation;
+  const receipt=await pending.submit({origin,requestId,...bound},{
+    store:S.store,digest:text=>S.studyAPI.fingerprint(ctx.win,text),
+    async prepare(operationId){
+      operation={value:{operationId}};
+      await stage(input,operation);
+      return operation;
+    }
+  });
+  return replay(ctx,session,receipt,operation);
 }
 function create(ctx,session,args,scope={}){
-  if(session.archived)throw Error("请先恢复会话。");
-  const request=args.requestId && session.id+"/"+args.requestId;
-  if(!request)return start(ctx,session,args,scope);
-  const {template,target,instructions,overlay}=args;
-  const fingerprint=S.core.signature({template,target,instructions,overlay});
-  return pending.run(request,fingerprint,()=>existing(request),()=>start(ctx,session,args,scope,request,fingerprint));
+  return submit(bind(ctx,session,args,scope));
+}
+function bindTool(name,scope,args){
+  if(name==="task_create")return bind(scope.ctx,scope.session,args,scope);
+  const {instruction,requestId,followUp,...target}=args;
+  let template=templates[name];
+  if(name==="task_continue"){
+    const kind=scope.session.messages.find(m=>m.study?.id===args.job)?.study.kind;
+    if(!["margin","migration"].includes(kind) || !instruction?.trim())return;
+    template=kind==="margin"?"paper.margin":"paper.migrate";
+    Object.assign(target,{scope:"resume",taskId:args.job});
+  }
+  if(template)return bind(scope.ctx,scope.session,{template,target,instructions:instruction,requestId},scope);
 }
 function inspect(scope,{job,action,version,since=0,...args}){
   if(action==="templates")return {templates:[...Object.values(S.plans.builtin).map(([id,title])=>({id,title})),
@@ -75,8 +153,8 @@ function inspect(scope,{job,action,version,since=0,...args}){
     runs:p.runs.length,revisions:p.revisions.map(({number,adopted,result})=>({number,adopted,
       result:result && S.revisions?.attachment?S.revisions.attachment(message.study,{result})?.key:result}))};
 }
-const copy=data=>JSON.parse(JSON.stringify(data));
-S.plans.create=create;
+if(S.templates)S.templates.create=create;
+Object.assign(S.plans,{create,bindTool,submitTool:async(input,id)=>publicReceipt(await submit(input,id))});
 Object.assign(S.toolLabels,{plan:"查看与调整计划",task_create:"创建任务"});
 S.agents.register({id:"planner",label:"任务计划",tools:[planTool,launch],once:{task_create:true},actions:{
   plan:inspect,async task_create(scope,args){return publicReceipt(await create(scope.ctx,scope.session,args,scope));}

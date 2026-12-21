@@ -70,8 +70,8 @@ test("C02: scope precedence regardless of insertion order, selected collection o
 test("C03: compression is reversible, preserves evidence and ongoing tasks, never writes a fact",()=>{
   const {ctx,m,session,S,send}=fixture();
   session.messages.push({role:"user",text:"first question"},
-    {role:"assistant",text:"uncertain answer",citations:{"[ABCDEFGH:4]":{pageIndex:3}}},
-    {role:"user",text:"correction"}, {role:"assistant",text:"revised"},
+    {role:"assistant",text:"uncertain answer",contextUsage:{keys:[]},citations:{"[ABCDEFGH:4]":{pageIndex:3}}},
+    {role:"user",text:"correction"}, {role:"assistant",text:"revised",contextUsage:{keys:[]}},
     {role:"assistant",text:"",study:{id:"job1",status:"进行中",title:"后台翻译"}});
   m.setCompression(session,true);
   const {history,info}=send("continue");
@@ -126,4 +126,64 @@ test("a forgotten preference invalidates an in-flight guidance prompt before a s
   m.mutate(ctx,record,"forget");
   assert.throws(()=>count.check(),/记忆已改变/);
   assert.equal(session.remoteId,null);
+});
+
+test("legacy answers need explicit provenance even after guidance and compression keeps the original numbers",()=>{
+  const {S,ctx,session,save,m,send}=fixture();
+  const row=save("global","legacy");
+  const keys=[row.id+".1"];
+  session.messages.push({role:"user",text:"keep"},
+    {role:"assistant",text:"sourced",memoryKeys:keys},
+    {role:"user",text:"guide",local:true,guide:{state:"follow"},to:"reader"},
+    {role:"assistant",text:"unknown"},
+    {role:"assistant",text:"safe",contextUsage:{keys:[]}});
+  const read=number=>S.feature.invoke(ctx,session,{action:"read",number});
+  assert.equal(read(2).text,"sourced");
+  assert.throws(()=>read(4),/当前范围/);
+  m.mutate(ctx,row,"forget");
+  m.setCompression(session,true);
+  const {history,info}=send("next");
+  assert.doesNotMatch(JSON.stringify(history),/unknown|sourced/);
+  assert.match(info.summary,/#3 用户 guide/);
+  assert.match(info.summary,/#5 助手推断 safe/);
+  assert.throws(()=>read(2),/当前范围/);
+  m.setCompression(session,false);
+  assert.doesNotMatch(JSON.stringify(send("restore").history),/unknown|sourced/);
+  assert.equal(session.messages[3].text,"unknown");
+});
+
+test("tool reads extend provenance only for the current reply and invalidate that prompt",()=>{
+  const {S,ctx,session,save,m,send}=fixture();
+  const {answer,count}=send("first"),follow={};
+  count.follow(follow);
+  const row=save("paper","newly-read");
+  const result=S.feature.invoke(ctx,session,{action:"list"},{onContextInput:count});
+  assert.equal(result.records[0].text,row.text);
+  assert.deepEqual(answer.contextUsage.keys,[]);
+  assert.deepEqual(follow.contextUsage.keys,[row.id+".1"]);
+  m.mutate(ctx,row,"pause");
+  assert.throws(count.check,/记忆已改变/);
+});
+
+test("repair handoff, task read and migration report omit stale prose while retaining status",()=>{
+  const {S,ctx,session,save,m}=fixture();
+  S.toolLabels={};
+  for(const file of ["agents","alignment","tasks","migration-agent","task-results"])
+    new Function("Scholar",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S);
+  const row=save("global","STALE_X17"),keys=[row.id+".1"];
+  const task={role:"assistant",study:{kind:"full",id:"f",status:"complete"},contextUsage:{keys:[]}};
+  const migration={role:"assistant",study:{kind:"migration",id:"g",status:"complete",
+    activity:[{text:"STALE_X17",contextUsage:{keys}}]}};
+  session.messages.push(task,{role:"assistant",local:true,agent:"repair",text:"STALE_X17",parentTask:"f",contextUsage:{keys}},
+    {role:"assistant",local:true,agent:"repair",text:"public",parentTask:"f",contextUsage:{keys:[]}},migration);
+  assert.match(S.translationContext(session,m.activeKeys(ctx)),/STALE_X17/);
+  m.mutate(ctx,row,"forget");
+  const now=m.activeKeys(ctx);
+  assert.doesNotMatch(S.translationContext(session,now),/STALE_X17/);
+  assert.match(S.translationContext(session,now),/public/);
+  assert.doesNotMatch(S.migration.context(session,now),/STALE_X17/);
+  const inspect=job=>S.agents.delegate("task_read",{ctx,session},{job});
+  assert.equal(inspect("g").report,undefined);
+  assert.equal(inspect("g").status,"complete");
+  assert.equal(inspect("f").report,"public");
 });

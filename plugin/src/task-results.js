@@ -19,15 +19,27 @@ function locate(scope,id){
   if(!id || messages(session).some(m=>m.study.id===id))return session;
   return S.projects?.linked(scope).find(l=>l.message.study.id===id)?.thread || session;
 }
-function summary(m){
+function summary(m,allowed=true){
   const t=m.study,live=S.studyJob(m);
-  return {job:t.id,kind:t.kind,title:t.title,agent:m.agent,source:t.item,target:t.target,arxiv:t.arxiv,
-    status:live?S.tasks.taskStatus(live):t.status,phase:live?.phase || t.phase,parent:t.parent,
+  const status={job:t.id,kind:t.kind,title:t.title,agent:m.agent,source:t.item,target:t.target,arxiv:t.arxiv,
+    status:live?S.tasks.taskStatus(live):t.status,parent:t.parent};
+  if(!allowed)return status;
+  return {...status,phase:live?.phase || t.phase,
     main:t.main || t.sourceMain,mainReason:t.mainReason,download:t.download,sourceReport:t.sourceReport,mainChoices:t.main?undefined:t.mainChoices,result:S.tasks?.resultKey?S.tasks.resultKey(t):t.result,caption:live?.caption || t.caption,stage:t.stage,
     stages:t.stages?.map(({key,state,summary})=>({key,state,summary})),
     diagnostic:t.diagnostic,project:t.mode==="tex"?{job:t.id,roots:["src","logs","build"]}:undefined,
     canRestore:!live && !!S.tasks?.canRestore?.(m),
     canResume:!!S.tasks?.canResume?.(m)};
+}
+function replay(scope,message){
+  if(!S.memory)return true;
+  const keys=message.contextUsage?.keys ?? message.memoryKeys;
+  if(scope.onContextInput){
+    if(!scope.onContextInput.accepts(keys))return false;
+    scope.onContextInput.add(keys);
+    return true;
+  }
+  return S.memory.canReplay(message,scope.ctx?S.memory.activeKeys(scope.ctx,scope.collection):new Set());
 }
 function inspect(scope,{job,number,offset,limit}={}){
   const session=locate(scope,job);
@@ -35,7 +47,7 @@ function inspect(scope,{job,number,offset,limit}={}){
   if(!job)for(const link of S.projects?.linked(scope) || [])all.push(link.message);
   if(!job){
     const page=S.pdfText.page(all,offset,limit);
-    return {...page,rows:page.rows.map(summary)};
+    return {...page,rows:page.rows.map(m=>summary(m,replay(scope,m)))};
   }
   const m=all.find(m=>m.study.id===job);
   if(!m)return {error:"本会话找不到这个任务，请先用 task_read 确认编号。"};
@@ -43,21 +55,23 @@ function inspect(scope,{job,number,offset,limit}={}){
   if(!live && scope.ctx && S.tasks?.canRestore?.(m)){
     const task=S.tasks.restore({...scope,session,message:m});
     if(typeof task==="string")return {error:task};
-    return task.done.then(()=>task.error?{...summary(m),error:task.error}:inspect({session},{job,number,offset,limit}));
+    return task.done.then(()=>task.error?{...summary(m),error:task.error}:inspect({...scope,session},{job,number,offset,limit}));
   }
-  const rows=live && S.agents.task(t.kind)?.entries?.(live) || [];
+  const allowed=replay(scope,m);
+  const rows=allowed && live && S.agents.task(t.kind)?.entries?.(live) || [];
   const activity=t.activity?.at(-1);
-  const latestReply=session.messages.findLast(v=>v.parentTask===job && v.role==="assistant" && v.text);
-  return {...summary(m),warning:live?.warning || t.warning,failure:live?.error || t.error || t.repairError || t.previousFailure,
-    summary:t.summary,report:activity?.text || latestReply?.text,receiptOnly:!live,
+  const report=activity?.text && replay(scope,activity)?activity.text:
+    session.messages.findLast(v=>v.parentTask===job && v.role==="assistant" && v.text && replay(scope,v))?.text;
+  return {...summary(m,allowed),...(allowed && {warning:live?.warning || t.warning,
+    failure:live?.error || t.error || t.repairError || t.previousFailure,summary:t.summary}),report,receiptOnly:!live,
     ...S.pdfText.page(number==null?rows:rows.filter(r=>r.number===number),offset,limit)};
 }
-function resume({ctx,session},{job,instruction}){
+function resume({ctx,session,onContextInput},{job,instruction}){
   const message=messages(session).find(m=>m.study.id===job);
   if(!message || !instruction?.trim())return {error:"请指定本会话的任务编号和修订要求。"};
   const info=summary(message);
   const live=S.studyJob(message);
-  if(live?.running && S.tasks.control)return S.tasks.control(live,"guide",instruction);
+  if(live?.running && S.tasks.control)return S.tasks.control(live,"guide",instruction,onContextInput?.keys);
   if(info.kind==="full")return {error:"翻译任务请用 task_control 继续。"};
   if(!info.canResume)return {error:"该任务当前不能续接。运行时可用引导，重启后需重建预览。"};
   const task=S.tasks.continue({ctx,session,message},instruction);
@@ -71,11 +85,12 @@ function services(){
     openCode:cfg.managed?.model || null,openCodeMissingKey:!!cfg.managed?.missingKey};
 }
 async function handle(scope,{job,action,instruction,stage,main,numbers,checked}){
-  const {ctx,signal}=scope,session=locate(scope,job);
+  const {signal}=scope,session=locate(scope,job);
+  const ctx=instruction && scope.onContextInput?{...scope.ctx,memoryKeys:scope.onContextInput.keys}:scope.ctx;
   if(signal?.aborted)throw Error("已停止");
   if(action==="reconnect")return S.recycleManaged();
   if(action==="diagnose" && !job){
-    const recentFailures=session.messages.flatMap(m=>m.toolEvents || [])
+    const recentFailures=session.messages.filter(m=>m.toolEvents && replay(scope,m)).flatMap(m=>m.toolEvents)
       .filter(e=>e.status==="error").slice(-5).map(e=>({tool:e.tool,reason:e.summary}));
     return {plugin:S.version,zotero:Zotero.version,runtime:S.runtime.status(),managed:S.managedStatus(),service:services(),
       cache:await S.arxiv.inspect(),recentFailures,
@@ -114,10 +129,12 @@ async function handle(scope,{job,action,instruction,stage,main,numbers,checked})
       try{workspace=await S.projects.invoke({...scope,session},"project",{job,action:"list",path:"logs"});}
       catch(e){workspace={error:e.message};}
     }
-    return {...inspect({session},{job,limit:5}),cache,workspace,
+    return {...await inspect({...scope,session},{job,limit:5}),cache,workspace,
       service:services(),
       requests:t && {total:t.requests,retries:t.retries,causes:t.causes,cached:t.cached,saved:t.saved},
-      repairError:live?.repairError || info.repairError,summary:info.summary || S.tasks.digest(live?.report)};
+      ...(info.unconfirmedTranslation && {unconfirmedTranslation:true,
+        retryHint:"继续会跳过结果未知的译段。用户明确重试时可用 retry 补齐缺失译文，可能再次计费。"}),
+      ...(replay(scope,message) && {repairError:live?.repairError || info.repairError,summary:info.summary || S.tasks.digest(live?.report)})};
   }
   const source=info.stage==="source" && !info.edition && info.mode==="tex";
   if(info.kind==="full" && !S.studyBusy(message) && (action==="resume" || action==="retry" || action==="repair" && (info.repairError || source))){
@@ -125,11 +142,11 @@ async function handle(scope,{job,action,instruction,stage,main,numbers,checked})
     if(info.stages?.[0]?.state==="choice" && !main)return summary(message);
     if(!info.failed && !info.repairError && info.status!=="已中断" && !stage && !main)return {error:"请指定要重做的阶段。"};
     const task=S.retryStudy(ctx,session,message,action==="repair"?(source?"source":"repair"):stage,
-      {resume:action!=="retry",hint:instruction,main,repair:action==="repair"});
+      {resume:action!=="retry",hint:instruction,main,repair:action==="repair",retryUnknown:action==="retry"});
     return {agent:task.message.agent,job:task.id,status:task.phase,background:true};
   }
   if(["guide","stop","pause"].includes(action) || action==="resume" && live?.running)
-    return S.tasks.control(live,action,instruction);
+    return S.tasks.control(live,action,instruction,scope.onContextInput?.keys);
   if(action==="resume" && !S.studyBusy(message)){
     const task=S.tasks.continue({ctx,session,message},instruction);
     return typeof task==="string"?{error:task}:{job,agent:message.agent,background:true,status:task.phase};

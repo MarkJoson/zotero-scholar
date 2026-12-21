@@ -59,7 +59,7 @@ function selectedParagraph(blocks,selection){
 S.selectedParagraph=selectedParagraph;
 function ensure(ok,message){if(!ok)throw Error(message);}
 function check(job){ensure(!job.signal.aborted,"已停止");}
-async function ask(job,system,data,role,session,signal=job.signal,turn){
+async function ask(job,system,data,role,session,signal=job.signal,turn,blockIds,translation){
   const {win,config}=job;
   if(signal.aborted)throw Error("已停止");
   check(job);
@@ -68,7 +68,7 @@ async function ask(job,system,data,role,session,signal=job.signal,turn){
     job.missingKey=true;
     throw Error("未读取到此接入点的 API Key，请检查登录管理器或补填密钥。");
   }
-  const cfg=full?{baseURL:config.fullURL,model:config.fullModel,apiKey:config.fullKey}:config;
+  const cfg=full?{id:config.fullEndpointId,baseURL:config.fullURL,model:config.fullModel,apiKey:config.fullKey}:config;
   if(agent)ensure(config.managed && !config.managed.missingKey,"请在设置中配置 OpenCode 接入点、模型和密钥。");
   else ensure(cfg.baseURL && cfg.model,"请在设置中配置"+(full?"全文翻译":"对话")+"接入点和模型。");
   const stage=job.phase;
@@ -77,13 +77,18 @@ async function ask(job,system,data,role,session,signal=job.signal,turn){
       refresh:!turn && job.refresh?()=>job.refresh():undefined,
       batch:full && !turn,goal:turn?data.instruction:job.opts?.instruction || job.label}),
     usageOwner:job.thread,usageScope:S.usage?.attribution(job.message?.study,job.repair && full),usageKind:full?"full":"chat",
-    latexBlock:full && typeof data==="string",
+    onContextInput:job.onContextInput,blockIds,latexBlock:full && typeof data==="string",
+    checkpoint:translation?.checkpoint,translationScope:translation?.scope,retryOf:translation?.retryOf,
     messages:[{role:"system",content:system},{role:"user",content:typeof data==="string"?data:JSON.stringify(data)}],
     signal,onDelta(){},
     onPhase(phase){
       if(!full && !signal.aborted && job.phase!==stage+" · "+phase)job.update(stage+" · "+phase,job.fraction);
     },
-    onRemote:id=>{job.remoteId=id;job.trackRemote?.(id);if(session)session.remoteId=id;}});
+    onRemote(id,keys){
+      job.remoteId=id;
+      job.trackRemote?.(id,keys);
+      if(session)Object.assign(session,{remoteId:id,remoteKeys:keys});
+    }});
   check(job);
   return result;
 }
@@ -125,6 +130,7 @@ S.changeMarks=async(job,undo)=>{
       await S.plans.boundary(job,"publish");
       check(job);
     }
+    if(S.store?.intents)await S.store.flush();
     // The preview can sit open while a manual or Agent step runs.
     for(const verify of undo?job.validators.slice(-1):job.validators)await verify();
     check(job);
@@ -134,10 +140,10 @@ S.changeMarks=async(job,undo)=>{
     else for(const c of selected){
       check(job);
       if(undo){
-        await S.eraseMark(c.item);
+        await S.eraseMark(c.item,job);
         c.item=null;
       }else{
-        try{c.item=await S.writeMark(job.target,c.p,c.options);}
+        try{c.item=await S.writeMark(job.target,c.p,c.options,job);}
         catch(e){if(e.code!=="DUPLICATE")throw e;c.duplicate=true;}
         c.checked=false;
       }

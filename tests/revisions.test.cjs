@@ -351,3 +351,127 @@ test("TaskBook rebinds the local TeX project and preserves OCR intent across a s
   assert.equal(retry.message.study.ocr,true);
   assert.equal(retry.ctx.item,source);
 });
+test("an unrelated namesake cannot suppress translation, and a renamed delivery verifies by key",async()=>{
+  const {S,ctx,opts,state,attachments,files,calls}=fixture();
+  const title="中文译文 · arXiv "+opts.arxiv+" · LaTeX · 源稿版";
+  files.set("/unrelated","%PDF-unrelated");
+  const unrelated={key:"NOTMINE1",id:100,parentID:ctx.parent.id,isPDFAttachment:()=>true,
+    getField:()=>title,fileExists:()=>true,getFilePathAsync:()=>"/unrelated"};
+  attachments.push(unrelated);
+  const estimate=()=>S.translationEstimate(ctx,ctx.parent,opts.arxiv);
+  assert.equal((await estimate()).requests,null);
+  state.disconnect=false;
+  const first=S.startStudy(ctx,"full",{...opts});
+  await first.done;
+  assert.equal(first.error,undefined);
+  assert.equal(first.result,attachments[1]);
+  assert.equal(first.message.study.publication.proof,"imported");
+  assert.equal(files.get("/unrelated"),"%PDF-unrelated");
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+  first.result.getField=()=>"renamed";
+  assert.equal((await estimate()).requests,0);
+  const again=S.startStudy(ctx,"full",{...opts});
+  await again.done;
+  assert.equal(again.result,first.result);
+  assert.equal(again.message.study.edition,first.message.study.edition);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+});
+test("a missing adopted delivery blocks both preflight and automatic fallback to a previous edition",async()=>{
+  const {S,ctx,opts,state,attachments,files,calls}=fixture();
+  state.disconnect=false;
+  const job=S.startStudy(ctx,"full",{...opts});
+  await job.done;
+  state.edit=true;
+  await S.recompile({...ctx,session:job.thread},job.message.study,"修订").done;
+  const r=S.revisions.latest(job.message.study);
+  await S.revisions.publish(ctx,job.thread,job.message,r);
+  assert.equal(attachments.length,2);
+  const file=await attachments[1].getFilePathAsync();
+  const before=calls.length;
+  for(const contents of [undefined,"%PDF-manual-edit"]){
+    files.set(file,contents);
+    const estimate=await S.translationEstimate(ctx,ctx.parent,opts.arxiv);
+    assert.equal(estimate.requests,null);
+    assert.match(estimate.basis,/同步/);
+    const again=S.startStudy(ctx,"full",{...opts});
+    await again.done;
+    assert.match(again.error,/同步/);
+    assert.equal(calls.length,before);
+    assert.equal(r.result,attachments[1].key);
+    await assert.rejects(S.revisions.publish(ctx,job.thread,job.message,r,null,true),/同步/);
+  }
+  await S.revisions.publish(ctx,job.thread,job.message,r);
+  assert.equal(attachments.length,3);
+  assert.equal(r.previousPublications[0].result,attachments[1].key);
+  assert.equal(files.get(file),"%PDF-manual-edit");
+});
+test("a legacy delivery requires its private edition PDF to backfill a missing digest",async()=>{
+  const {S,ctx,opts,state,files}=fixture();
+  state.disconnect=false;
+  const job=S.startStudy(ctx,"full",{...opts});
+  await job.done;
+  const info=job.message.study,r=S.revisions.latest(info);
+  delete info.publication;
+  delete r.publication;
+  const file=S.editions.file(S.translationDirectory(ctx.parent,opts.arxiv),r.edition).replace(/json$/,"pdf");
+  const original=files.get(file);
+  files.delete(file);
+  assert.equal((await S.translationEstimate(ctx,ctx.parent,opts.arxiv)).requests,null);
+  files.set(file,original);
+  assert.equal((await S.translationEstimate(ctx,ctx.parent,opts.arxiv)).requests,0);
+  assert.equal(r.publication.proof,"legacy");
+});
+test("a chosen recovery candidate is linked without another import or a private PDF",async()=>{
+  const {S,ctx,opts,state,attachments,files}=fixture();
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  const {thread,message}=job,r=S.revisions.latest(message.study);
+  state.crash=true;
+  const publish=choice=>S.revisions.publish(ctx,thread,message,r,null,false,choice);
+  await assert.rejects(publish(),/crash/);
+  state.crash=false;
+  const first=attachments[0],second={...first,key:"OTHERPDF",id:11,getField:()=>"renamed"};
+  attachments.push(second);
+  await assert.rejects(publish(),/多个相同/);
+  assert.deepEqual(r.publication.candidates,[first.key,second.key]);
+  const file=S.editions.file(S.translationDirectory(ctx.parent,opts.arxiv),r.edition).replace(/json$/,"pdf");
+  files.delete(file);
+  await publish(second.key);
+  assert.equal(r.publication.proof,"reconciled");
+  assert.equal(r.result,second.key);
+  assert.equal(attachments.length,2);
+  assert.equal(message.study.stage,"repair");
+});
+test("the first committed key blocks duplicate translation and is adopted automatically after sync",async()=>{
+  const {S,ctx,opts,state,attachments,calls,files}=fixture();
+  state.disconnect=false;
+  const set=files.set;
+  let pending;
+  files.set=function(file,contents){
+    if(file==="/import/10"){pending=contents;return this;}
+    return set.call(this,file,contents);
+  };
+  const run=async()=>{
+    const job=S.startStudy(ctx,"full",{...opts});
+    await job.done;
+    return job;
+  };
+  const job=await run(),info=job.message.study;
+  assert.match(job.error,/同步/);
+  assert.equal(info.publication.result,attachments[0].key);
+  assert.equal(S.revisions.adopted(info),undefined);
+  const estimate=()=>S.translationEstimate(ctx,ctx.parent,opts.arxiv);
+  assert.match((await estimate()).basis,/同步/);
+  assert.match((await run()).error,/同步/);
+  files.set=set;
+  files.set("/import/10",pending);
+  assert.equal((await estimate()).requests,0);
+  const fresh=await run();
+  assert.equal(fresh.error,undefined);
+  assert.equal(fresh.result,attachments[0]);
+  assert.equal(S.revisions.adopted(info).result,attachments[0].key);
+  assert.equal(info.status,"已完成");
+  assert.equal(info.error,undefined);
+  assert.equal(attachments.length,1);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+});

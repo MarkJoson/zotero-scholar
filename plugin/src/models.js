@@ -1,5 +1,10 @@
 (function(S){
   "use strict";
+  function paid(opts,spec,send){
+    if(S.usage?.dispatchCall)return S.usage.dispatchCall(opts,spec,send);
+    opts.onContextInput?.check?.();
+    return send({});
+  }
   function modelUnavailable(problem){
     let upstream;
     if(typeof problem?.response?.body==="string"){
@@ -39,9 +44,11 @@
   // this prompt, and never pass reasoning, tool payloads or raw errors to UI.
   function readTurn(items,queued,meter,final=false){
     const index=items.findIndex(m=>m.type==="user");
-    if(index<1 || items[index].id!==queued.id)return null;
+    if(index<1 || items[index].id!==queued.id ||
+        items[index].sessionID && items[index].sessionID!==queued.sessionID)return null;
     const turn=items.slice(0,index).reverse();
-    if(turn.some(m=>m.sessionID && m.sessionID!==queued.sessionID))return null;
+    if(turn.some(m=>m.sessionID && m.sessionID!==queued.sessionID ||
+        m.type==="assistant" && m.parentID && m.parentID!==queued.id))return null;
     meter?.(turn,final);
     const steps=[];
     let text="",phase="思考中";
@@ -62,7 +69,30 @@
         }else if(part.type==="reasoning")phase="思考中";
       }
     }
-    return {steps,text,phase,problem:turn.find(m=>m.error)?.error};
+    return {steps,text,phase,problem:turn.find(m=>m.error)?.error,messages:turn};
+  }
+  async function loadTurn(get,path,queued,meter,recoveryRoom){
+    for(let limit=50;limit<=800;limit*=2){
+      const {data}=await get(path+"/message?order=desc&limit="+limit);
+      const index=data.findIndex(m=>m.type==="user" && (!recoveryRoom || m.id===queued.id));
+      if(index<0 && data.length>=limit)continue;
+      if(index<1)return null;
+      // Recovery may be looking behind a different prompt. The room's
+      // outcome describes only its latest turn, never an earlier one.
+      const start=recoveryRoom?data.slice(0,index).findLastIndex(m=>m.type==="user")+1:0;
+      const turn=readTurn(data.slice(start,index+1),queued,meter,true);
+      if(!recoveryRoom || !turn)return turn;
+      const last=turn.messages.findLast(m=>m.type==="assistant");
+      if(!start && recoveryRoom.outcome!=="succeeded")return null;
+      if(turn.problem || !last || (start || last.finish) && last.finish!=="stop")return null;
+      return turn;
+    }
+  }
+  async function recoverTurn(get,sessionID,id){
+    const path="/api/session/"+sessionID;
+    const {data:room}=await get(path);
+    if(room?.id!==sessionID || room.time?.busy>(room.time?.idle || 0))return;
+    return loadTurn(get,path,{sessionID,id},null,room);
   }
   function watchTurn(get,path,queued,signal,emit,meter){
     if(!emit)return ()=>{};
@@ -88,7 +118,7 @@
   }
   // OpenCode 2 queues prompts. Wait for completion and bind the response to
   // the exact returned user message, even if another client posts a message.
-  async function v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router,history,protocol,onRequest,meter}) {
+  async function v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router,history,protocol,onRequest,billing,onContextInput}) {
     const rule = {action:"*", resource:"*", effect:"deny"};
     const rules=[rule,...(research?.tools || []).map(t=>({action:"scholar_"+t.name,resource:"*",effect:"allow"}))];
     function validate(room) {
@@ -115,7 +145,7 @@
         if(existing.time?.busy > (existing.time?.idle || 0))throw new Error("旧会话仍在运行，请稍后重试。");
         onPhase?.("接续旧版会话");
         return v2Prompt({get,post,session:{...session,remoteId:null},model,signal,onRemote,onPhase,onProgress,
-          text:history,system,research,router,protocol,onRequest,meter});
+          text:history,system,research,router,protocol,onRequest,billing,onContextInput});
       }
       room = validate(existing);
       if (room.time?.busy > (room.time?.idle || 0)) throw new Error("此 OpenCode 会话仍在运行，请稍后重试。");
@@ -126,45 +156,75 @@
     if (!room) {
       const response = await post("/api/session", {title:session.title, model:ref, permissions:rules});
       room = validate((await response.json()).data);
-      onRemote(room.id);
     }
     const path = "/api/session/" + room.id;
     if (room.model?.providerID !== ref.providerID || room.model?.id !== ref.id ||
         (room.model?.variant || "default") !== (ref.variant || "default")) {
       await post(path+"/model",{model:ref});
     }
-    const interrupt = () => post(path+"/interrupt",undefined,null).catch(()=>{});
+    let unwatch,interrupted=false,boundCount=0;
+    const interrupt = () => {
+      if(interrupted)return;
+      interrupted=true;
+      unwatch?.();
+      post(path+"/interrupt",undefined,null).catch(()=>{});
+    };
     if(signal.aborted)throw new Error("已停止");
     let accept;
     const invoked=[];
     const queuedOK=new Promise(r=>{accept=r;});
     const release=research && router.bind(room.id,async (...args)=>{
       if(!await queuedOK || signal.aborted)throw new Error("已停止");
+      onContextInput?.check?.();
       invoked.push("scholar_"+args[0]);
-      return research.invoke(...args);
+      const result=await research.invoke(...args);
+      onContextInput?.check?.();
+      if(onContextInput?.keys?.length>boundCount)bindSources();
+      return result;
     },signal,research.tools);
-    signal.addEventListener("abort",interrupt,{once:true});
+    function bindSources(){
+      const keys=onContextInput?.keys || [];
+      boundCount=keys.length;
+      onRemote?.(room.id,[...keys]);
+    }
+    function promptRoom(prompt){
+      onContextInput?.check?.();
+      if(onContextInput)onContextInput.sent=true;
+      if(!session.remoteId || onContextInput)bindSources();
+      signal.addEventListener("abort",interrupt,{once:true});
+      unwatch=onContextInput?.watch?.(()=>{
+        if(release)release();
+        interrupt();
+        S.memory.detach(session);
+        onRemote?.(null);
+      });
+      return post(path+"/prompt",{text:prompt});
+    }
     try {
       // V2 accepts plain prompt text rather than a separate system field.
       const prompt = system ? system+"\n\n用户提问\n"+text : text;
+      return await paid(billing,{kind:"opencode",model:ref.id,provider:billing.endpointId ?? ref.providerID,remoteId:room.id,input:prompt},
+        ticket=>submit(prompt,ticket));
+    } finally { unwatch?.();accept(false);if(release)release();signal.removeEventListener("abort",interrupt); }
+
+    async function submit(prompt,ticket){
       onRequest?.(ref.id,system,text);
-      const queued = (await (await post(path+"/prompt",{text:prompt})).json()).data;
+      const queued = (await (await promptRoom(prompt)).json()).data;
       if (!queued?.id || queued.sessionID !== room.id || queued.type !== "user")
         throw new Error("OpenCode 未确认这条消息，请检查服务端记录。");
+      try{await ticket.queued?.(queued.id);}
+      catch(error){interrupt();throw error;}
+      const {meter}=ticket;
       accept(true);
       onPhase?.("思考中");
       const stop=watchTurn(get,path,queued,signal,onProgress,meter);
       try{await post("/api/experimental/session/"+room.id+"/wait");}
-      finally{stop();}
+      finally{stop();unwatch?.();}
       onPhase?.("读取回答中");
       const state = validate((await get(path)).data);
-      let items;
-      for(let limit=50;limit<=800;limit*=2){
-        items=(await get(path+"/message?order=desc&limit="+limit)).data;
-        if(items.length<limit || items.some(m=>m.type==="user"))break;
-      }
-      const turn=readTurn(items,queued,meter,true);
+      const turn=await loadTurn(get,path,queued,meter);
       if(!turn)throw new Error("未能确认本轮回答归属，请检查 OpenCode 会话。");
+      ticket.complete?.();
       const {steps,text:answer,problem}=turn;
       if(!signal.aborted)onProgress?.({steps,text:answer,phase:"读取回答中",final:true});
       if (state.outcome !== "succeeded") {
@@ -185,7 +245,7 @@
         throw Object.assign(Error("OpenCode 未完成回答"+status+"，请检查模型和工具调用支持。"),{status:problem?.status});
       }
       return onProgress?answer:[...steps.map(s=>s.text),answer].filter(Boolean).join("\n");
-    } finally { accept(false);if(release)release();signal.removeEventListener("abort",interrupt); }
+    }
   }
 
   async function opencode({win,config,session,messages,signal,onRemote,onPhase,onProgress,research,onRequest,usageOwner,usageScope,onContextInput}) {
@@ -199,17 +259,30 @@
     }
     const base = url.href.replace(/\/+$/,"");
     const post = (path,data,abort=signal) => checked(win,base+path,headers,data,abort);
-    let id = session.remoteId;
+    if(session.remoteId && S.memory){
+      if(onContextInput?.accepts?.(session.remoteKeys)){
+        onContextInput.add(session.remoteKeys);
+      }else{
+        S.memory.detach(session);
+        onRemote?.(null);
+      }
+    }
+    const id = session.remoteId;
     const resuming = Boolean(id);
     if (id && !/^ses_[A-Za-z0-9_-]+$/.test(id)) throw new Error("会话标识无效");
-    const read = path => win.fetch(base+path,{headers,signal,redirect:"error",credentials:"omit"});
-    const get = async path => {
-      const res = await read(path);
+    const get = async (path,abort=signal) => {
+      const res = await win.fetch(base+path,{headers,signal:abort,redirect:"error",credentials:"omit"});
       if (!res.ok) throw new Error("OpenCode HTTP "+res.status+"，请检查服务、凭据和会话是否仍存在。");
       return res.json();
     };
     const info=await get("/api/info");
     if(info.version!==S.runtime.version)throw new Error("托管 OpenCode 版本不符，请重新安装运行时。");
+    // Borrow this authenticated managed connection only. Model probes run
+    // in a separate profile and must never inspect real conversations.
+    if(usageOwner && S.usage?.reconcileOpenCode){
+      const deadline=win.AbortSignal?.timeout(3000);
+      await S.usage.reconcileOpenCode((room,prompt)=>recoverTurn(path=>get(path,deadline),room,prompt));
+    }
     const parts = messages.filter(m=>m.role!=="system");
     const history=parts.map(m=>m.role+" · "+m.content).join("\n\n");
     const text = resuming || parts.length===1 ? parts.at(-1)?.content : history;
@@ -221,7 +294,7 @@
       model={providerID,id:name.join("/")};
     }
     return v2Prompt({get,post,session,model,signal,onRemote,onPhase,onProgress,text,system,research,router:config.router,history,protocol:config.protocol,
-      meter:usageOwner && S.usage?.turn(usageOwner,usageScope,onContextInput),
+      onContextInput,billing:{win,usageOwner,usageScope,onContextInput,signal,endpointId:config.id},
       onRequest:(id,system,input)=>onRequest?.(id,system,(system?"用户提问\n":"")+parts.at(-1)?.content,
         input===history?parts.length-1:0)});
   }
@@ -301,7 +374,7 @@
     const {win,config,session,messages,signal,onDelta} = opts;
     if(session.backend==="opencode") {
       if(!config.managed)throw new Error("请先选择 OpenCode 的接入点与模型。");
-      return S.withManaged(win,config.managed,signal,local=>opencode({...opts,config:local}),opts.research?.tools);
+      return S.withManaged(win,config.managed,signal,local=>opencode({...opts,config:{...local,id:config.managed.id}}),opts.research?.tools);
     }
     const headers={"Content-Type":"application/json"};
     if(config.apiKey) headers.Authorization="Bearer "+config.apiKey;
@@ -317,33 +390,38 @@
       body.tools=Array.from(available,([name,t])=>({type:"function",function:{name,description:t.description,parameters:t.inputSchema}}));
     }
     const steps=[];
-    let lastExchange;
+    let lastExchange,announced=false;
     const frame=(text,phase)=>opts.onProgress?.({steps:steps.map(s=>({...s})),text,phase});
     for(;;){
       if(signal?.aborted)throw Error("已停止");
-      if(!steps.length)opts.onRequest?.(config.model,messages.find(m=>m.role==="system")?.content,
-        messages.at(-1)?.content,Math.max(0,messages.filter(m=>m.role!=="system").length-1));
-      const report=metered && S.usage.dispatch(opts.usageOwner,opts.usageKind || "chat",opts.usageScope);
-      let res;
-      try{res=await checked(win,url,headers,body,signal);}
+      // Refuse an offline route before recording a billable attempt. checked()
+      // checks again at fetch time if the preference changed during the write.
+      S.access?.check(url);
+      const request=()=>paid(opts,{kind:opts.usageKind || "chat",model:config.model,
+        provider:config.id ?? config.chatEndpointId,input:body},async ticket=>{
+        if(!announced){
+          announced=true;
+          opts.onRequest?.(config.model,messages.find(m=>m.role==="system")?.content,
+            messages.at(-1)?.content,Math.max(0,messages.filter(m=>m.role!=="system").length-1));
+        }
+        const res=await checked(win,url,headers,body,signal);
+        ticket.received?.(res.headers?.get?.("x-request-id"));
+        return completion(res,win,opts,(piece,answer)=>{
+          if(steps.length)frame(answer,"生成回答中");
+          else onDelta?.(piece);
+        },value=>{if(value)ticket.usage?.(value);});
+      });
+      let turn;
+      try{turn=await request();}
       catch(error){
-        // Only negotiate a rejected optional parameter, never replay a stream.
         if(!body.stream_options || !error.unsupportedUsage || signal?.aborted)throw error;
         noStreamUsage.add(usageKey);
         delete body.stream_options;
-        res=await checked(win,url,headers,body,signal);
-      }
-      let usage,turn;
-      try{
-        turn=await completion(res,win,opts,(piece,answer)=>{
-          if(steps.length)frame(answer,"生成回答中");
-          else onDelta?.(piece);
-        },value=>{if(value)usage=value;});
-      }finally{
-        if(report)report(usage,opts.onContextInput);
+        turn=await request();
       }
       if(!turn.calls.length)return turn.text;
       if(!available.size || turn.reason!=="tool_calls")throw Error("服务未完整返回工具请求，未执行。");
+      if(opts.onContextInput)opts.onContextInput.sent=true;
       const calls=turn.calls;
       if(calls.some(c=>!c.id || !available.has(c.function.name)) || new Set(calls.map(c=>c.id)).size!==calls.length)
         throw Error("服务返回了未声明或重复的工具调用。");
@@ -351,6 +429,7 @@
       body.messages.push({role:"assistant",content:turn.text || null,tool_calls:calls});
       const exchange=[];
       for(const call of calls){
+        opts.onContextInput?.check?.();
         if(signal.aborted)throw Error("已停止");
         const name=available.get(call.function.name).name;
         const step={tool:name,status:"running"};

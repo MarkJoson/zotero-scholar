@@ -60,11 +60,13 @@ function plan(sourcePDF,targetPDF,aligned,before=snapshot(aligned.map(row=>row.s
     }
   });
 }
-async function apply(card,sourcePDF,targetPDF){
+async function apply(card,sourcePDF,targetPDF,job){
   verify(card,sourcePDF,targetPDF);
   if(card.existing)throw Object.assign(Error(card.reason),{code:"DUPLICATE",existing:card.existing});
   if(!card.p)throw Error(card.reason || "未找到对应段落。");
-  return S.writeMark(targetPDF,card.p,options(sourcePDF,card.source,card.text));
+  return S.writeMark(targetPDF,card.p,{...options(sourcePDF,card.source,card.text),
+    source:sourcePDF.key,original:card.source.key,sourceStamp:card.sourceStamp,
+    verify:()=>verify(card,sourcePDF,targetPDF)},job);
 }
-S.migrationMarks={snapshot,pending,plan,verify,apply};
+S.migrationMarks={stamp,snapshot,pending,plan,verify,apply};
 })(Scholar);

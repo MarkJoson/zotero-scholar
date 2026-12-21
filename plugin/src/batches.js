@@ -89,9 +89,10 @@ function candidates(ctx,selected){
 }
 async function estimate(ctx,selected){
   const result=candidates(ctx,selected);
+  const batch={...ctx,deliveryDigests:new Map()};
   for(const row of result.rows){
     try{
-      row.estimate=await S.capacity.estimate(ctx,get(row.library,row.key),row.arxiv);
+      row.estimate=await S.capacity.estimate(batch,get(row.library,row.key),row.arxiv);
     }catch{
       row.estimate={requests:null,cached:null,basis:"尚未取得本地缓存信息"};
     }
@@ -247,36 +248,48 @@ function adopted(ctx,session,message){
     schedule(group,[row],ctx.win);refresh();
   }
 }
+const operations=new S.core.Operations();
+async function acceptBatch(ctx,origin,plan,opts){
+  const lib=library(ctx),requestId=opts.request || opts.requestId || uid();
+  const bound=S.core.bindRequest("batch",{libraryID:lib},{...opts,rows:plan.rows,skipped:plan.skipped});
+  const rows=bound.target.rows.map((row,i)=>({...row,title:plan.rows[i].title,estimate:plan.rows[i].estimate}));
+  const {params}=bound,backend=params.backend ?? origin.backend,effort=params.effort ?? origin.effort;
+  const repair=!!S.config().managed && params.repair;
+  const receipt=await operations.submit({origin:["library",lib],requestId,...bound},{
+    store:S.store,digest:text=>S.studyAPI.fingerprint(ctx.win,text),
+    prepare(operationId){
+      if(!rows.length)throw Error("请在文库选中带 arXiv 编号的文献。");
+      if(!Zotero.Libraries.get(lib)?.filesEditable)throw Error("当前文库不能添加附件。");
+      const keys=new Set();
+      for(const row of rows){
+        if(row.library!==lib)throw Error("文库已切换，请重新选择文献。");
+        checkPaper(row);
+        if(reserved(row) || keys.has(row.key))throw Error(row.title+" 已在队列中。");
+        keys.add(row.key);
+        Object.assign(row,{id:uid(),project:ctx.libraryID?ctx.key:lib+":"+row.key,state:"queued"});
+      }
+      const group={id:uid(),library:lib,created:Date.now(),rows,skipped:bound.target.skipped,...params,backend,effort,repair};
+      for(const row of rows)saving.add(row);
+      return {
+        value:{operationId,batchId:group.id},
+        apply(){groups().unshift(group);},
+        rollback(){
+          const index=groups().indexOf(group);
+          if(index>=0)groups().splice(index,1);
+        },
+        release(){for(const row of rows)saving.delete(row);},
+        dispatch(){
+          if(!scheduler.closed){schedule(group,rows,ctx.win);refresh();}
+        }
+      };
+    }
+  });
+  const group=groups().find(g=>g.id===receipt.batchId);
+  if(!group)throw Error("原批次已移除。");
+  return {group,receipt};
+}
 async function submit(ctx,origin,plan,opts={}){
-  if(!plan.rows.length)throw Error("请在文库选中带 arXiv 编号的文献。");
-  const lib=library(ctx);
-  if(!Zotero.Libraries.get(lib)?.filesEditable)throw Error("当前文库不能添加附件。");
-  const previous=opts.request && groups().find(g=>g.library===lib && g.request===opts.request);
-  if(previous)return previous;
-  const rows=[];
-  for(const r of plan.rows){
-    if(r.library!==lib)throw Error("文库已切换，请重新选择文献。");
-    checkPaper(r);
-    if(reserved(r) || rows.some(t=>t.key===r.key))
-      throw Error(r.title+" 已在队列中。");
-    rows.push({...r,id:uid(),project:ctx.libraryID?ctx.key:lib+":"+r.key,state:"queued"});
-  }
-  const group={id:uid(),request:opts.request,library:lib,created:Date.now(),rows,
-    backend:origin.backend,effort:origin.effort,repair:!!S.config().managed && opts.repair!==false,
-    instruction:opts.instruction,margin:opts.margin===true,note:opts.note===true};
-  groups().unshift(group);S.store.touch();
-  for(const row of rows)saving.add(row);
-  try{await S.store.flush();}
-  catch(e){
-    const index=groups().indexOf(group);
-    if(index>=0)groups().splice(index,1);
-    S.store.touch();
-    throw e;
-  }finally{for(const row of rows)saving.delete(row);}
-  if(!scheduler.closed){
-    schedule(group,rows.filter(row=>row.state==="queued"),ctx.win);refresh();
-  }
-  return group;
+  return (await acceptBatch(ctx,origin,plan,opts)).group;
 }
 function control(ctx,group,row,action){
   binding(ctx,group);
@@ -311,27 +324,68 @@ function control(ctx,group,row,action){
   refresh();
 }
 
-// Look for a durable publication intent left by a crash. Only relink a file
-// whose parent and digest match. All other restarts wait for explicit action.
+// Restart reconciles writes only. An empty inventory diff never triggers import.
 async function recover(){
-  for(const group of groups())for(const row of group.rows){
-    if(scheduler.closed || scheduler.queued(row) || active.has(row) || row.state==="cancelled")continue;
-    const {info,session,message}=find(row);
-    const prior=info?.publication;
-    if(info?.result || !prior || info.stage!=="publish" || !prior.sha256 ||
-       prior.edition!==info.edition || S.studyBusy(message))continue;
-    try{
-      const pdf=await S.findImported(checkPaper(row),prior,prior.sha256);
-      if(!pdf || scheduler.closed || message.study!==info || S.studyBusy(message) || row.state==="cancelled")continue;
-      prior.result=pdf.key;
-      Object.assign(info,{result:pdf.key,failed:false,error:undefined,status:"已完成",caption:"已找回入库附件"});
-      const publish=info.stages?.find(s=>s.key==="publish");
-      if(publish)Object.assign(publish,{state:"done",summary:info.caption});
-      S.revisions.published({message,thread:session},pdf);
-      S.plans?.sync(session,message);
-      delete row.error;row.state="done";
-      refresh();
-    }catch(e){row.error=e.message;S.store.touch();}
+  const slot=(session,id)=>JSON.stringify([session,id]);
+  const rows=new Map(),pending=new Map();
+  for(const group of groups())for(const row of group.rows)rows.set(slot(row.session,row.job),row);
+  for(const {owner,payload} of await S.store.intents?.pending("publish") || []){
+    const key=slot(owner.sessionId,owner.taskId);
+    if(!pending.has(key))pending.set(key,[]);
+    pending.get(key).push(payload);
+  }
+  for(const session of S.store.allSessions())for(const message of session.messages){
+    const info=message.study;
+    if(info?.kind!=="full" || info.forkOwner || S.studyBusy(message))continue;
+    const key=slot(session.id,info.id),row=rows.get(key);
+    const busy=()=>scheduler.closed || row && (scheduler.queued(row) || active.has(row)) ||
+      message.study!==info || !session.messages.includes(message) || S.studyBusy(message);
+    const cancelled=()=>row?.state==="cancelled" || info.status==="已停止";
+    const publications=new Map();
+    for(const r of [info,...(info.revisions || [])]){
+      const p=r.publication;
+      // A copied task may be publishing a new edition under its own ID.
+      // Ignore inherited receipts, but keep its new publication recoverable.
+      if(info.reusedFrom && r===info || r.reused)continue;
+      if(p?.sha256 && !r.result && (!p.edition || p.edition===r.edition))
+        publications.set(r.edition,{...p,edition:r.edition});
+    }
+    for(const p of pending.get(key) || [])publications.set(p.edition,p);
+    for(const [edition,prior] of publications){
+      if(busy() || !edition || cancelled() && !prior.operation)continue;
+      const r=info.revisions?.find(t=>t.edition===edition);
+      const current=info.stage==="publish" && info.edition===edition && (!info.result || info.result===prior.previous);
+      if(!current && !r || r?.result && r.result!==prior.previous && r.result!==prior.result)continue;
+      try{
+        const parent=row?checkPaper(row):get(info.library,info.parent);
+        if(!parent || parent.deleted || parent.libraryID!==info.library || parent.key!==info.parent)continue;
+        await S.withTranslationParent(parent,null,null,async()=>{
+          if(busy())return;
+          let p=prior;
+          if(p.operation && S.store.intents){
+            const entry=await S.store.intents.begin(S.publicationIntent(session,info,p));
+            p={...entry.intent.payload,...entry.receipt};
+          }
+          p.source ||= info.item;
+          if(!cancelled() && !busy()){
+            if(r)r.publication=p;
+            if(current)info.publication=p;
+          }
+          const pdf=await S.findImported(parent,p,p.sha256);
+          if(!pdf || busy())return;
+          await S.finishPublication(p,pdf);
+          if(busy() || cancelled())return;
+          if(r)r.result=pdf.key;
+          if(current)S.restorePublication(session,message,p,pdf,row);
+          refresh();
+        });
+      }catch(e){
+        if(busy() || cancelled())continue;
+        if(row)row.error=e.message;
+        if(current)info.error=e.message;
+        S.store.touch();
+      }
+    }
   }
 }
 function start(){
@@ -506,11 +560,12 @@ async function invoke(ctx,session,args,workspace={}){
   if(args.action==="list")return {batches:snapshot(ctx),tasks:taskRows(ctx).map(t=>({id:t.id,title:t.title,status:t.status,phase:t.phase}))};
   if(["estimate","submit"].includes(args.action)){
     const picked=args.keys?.map(key=>({key})) || (ctx.libraryID?workspace.selected:undefined);
+    args={...args};
     const plan=await estimate(ctx,picked);
     if(args.action==="estimate")return plan;
     if(workspace.signal?.aborted)throw Error("已停止。");
-    const group=await submit(ctx,session,plan,args);
-    return {batch:group.id,rows:group.rows.map(r=>({id:r.id,key:r.key,arxiv:r.arxiv})),skipped:plan.skipped};
+    const {group,receipt}=await acceptBatch(ctx,session,plan,args);
+    return {...receipt,batch:group.id,rows:group.rows.map(r=>({id:r.id,key:r.key,arxiv:r.arxiv})),skipped:group.skipped};
   }
   const group=groups().find(g=>g.id===args.batch);
   binding(ctx,group);
@@ -519,6 +574,12 @@ async function invoke(ctx,session,args,workspace={}){
   return {batch:group.id,id:row.id,status:status(row,group)};
 }
 S.batches={start,stop,submit,estimate,control,snapshot,validate,release,adopted,
+  publicationRow(session,info){
+    for(const group of groups()){
+      const row=group.rows.find(r=>r.session===session.id && r.job===info.id);
+      if(row)return row;
+    }
+  },
   acquire:job=>scheduler.acquire(job),
   waitForDecision:(job,decision)=>scheduler.waitForDecision(job,decision),
   paused:job=>scheduler.paused(job),

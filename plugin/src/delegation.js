@@ -27,10 +27,12 @@ function maybeDeliver(g){
   if(!g.entries.length){cleanup(g);return;}
   const ctx=g.ctx,project=getProject(ctx),session=project?.sessions?.find(s=>s.id===g.sessionId);
   if(!project||session!==g.session||session.archived||session.deleted){cleanup(g);return;}
-  const receipts=[];let explicit=false;
+  const receipts=[],childKeys=[];let explicit=false;
   for(const e of g.entries){
     if(!e.settled||!e.valid||!e.snapshot||!validEntry(g,e))continue;
-    receipts.push(e.snapshot);if(e.explicit)explicit=true;
+    receipts.push(e.snapshot);
+    childKeys.push(...(e.message.contextUsage?.keys || []),...(e.study.activity?.at(-1)?.contextUsage?.keys || []));
+    if(e.explicit)explicit=true;
   }
   if(!receipts.length){cleanup(g);return;}
   const idle=session.status==="idle" && session.messages.findLast(m=>m.role==="user")===g.parentLast;
@@ -39,7 +41,7 @@ function maybeDeliver(g){
   const auto=!g.cancelled && explicit && idle && !waiting && g.depth<MAX_DEPTH &&
     receipts.length===g.entries.length && !g.entries.some(e=>g.used.has(e.signature));
   if(auto)for(const e of g.entries)g.used.add(e.signature);
-  const payload={receipts,goal:g.goal,depth:g.depth+1,auto};
+  const payload={receipts,childKeys,goal:g.goal,depth:g.depth+1,auto};
   const deliver=g.deliver;
   g.delivered=true;cleanup(g);
   Promise.resolve().then(()=>deliver(payload)).catch(error=>Zotero.logError(error));

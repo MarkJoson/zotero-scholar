@@ -14,14 +14,24 @@ function directory(info){
     return S.translationDirectory({libraryID:info.library,key:info.parent},info.arxiv,{key:info.item});
   }catch{return;}
 }
-function attachment(info,result){
-  if(info.kind!=="full" || !key(result) || !key(info.parent) || !Number.isSafeInteger(info.library))return;
-  const pdf=Zotero.Items.getByLibraryAndKey(info.library,result);
+function attachment(info,r){
+  const p=r.publication || (info.publication?.edition===r.edition?info.publication:null);
+  if(info.kind!=="full" || info.reusedFrom || r.reused || !r.edition || !key(info.parent) ||
+     !Number.isSafeInteger(info.library) || p?.proof!=="imported" || !p.sha256 || p.edition!==r.edition ||
+     p.library!==info.library || p.parent!==info.parent || !key(r.result) || p.result!==r.result ||
+     p.result===info.item || p.result===p.source || p.known?.includes(p.result))return;
+  const pdf=Zotero.Items.getByLibraryAndKey(info.library,r.result);
   if(pdf && !pdf.deleted && pdf.isPDFAttachment() && pdf.parentItem?.key===info.parent &&
-    pdf.key!==info.item && pdf.isStoredFileAttachment() && pdf.getField("title").startsWith("中文译文 · "))return pdf;
+     !pdf.parentItem.deleted && pdf.libraryID===info.library && pdf.key===p.result && pdf.isStoredFileAttachment())
+    return {pdf,sha256:p.sha256,edition:r.edition,taskId:info.id};
 }
 function results(info){
-  return [info.result,...(info.revisions || []).map(r=>r.result)].filter(key);
+  return [info,...(info.revisions || [])].flatMap(r=>[r.result,r.publication?.result,
+    ...(r.publication?.candidates || []),...(r.previousPublications || []).map(p=>p.result)]).filter(key);
+}
+function pendingUses(p,pdf){
+  return p && p.library===pdf.libraryID && (p.source===pdf.key || p.result===pdf.key ||
+    !p.result && p.parent===pdf.parentItem?.key && !p.known?.includes(pdf.key));
 }
 function resources(session,message){
   const receipts=(message?[message]:session.messages.filter(m=>m.study));
@@ -30,9 +40,9 @@ function resources(session,message){
     const info=m.study;
     if(info.forkOwner)continue;
     const dir=directory(info);
-    for(const result of results(info)){
-      const pdf=attachment(info,result);
-      if(pdf)attachments.set(pdf.id,pdf);
+    for(const r of info.revisions?.length?info.revisions:[info]){
+      const entry=attachment(info,r);
+      if(entry)attachments.set(entry.pdf.id,entry);
     }
     if(dir)caches.add(dir);
     for(const id of ids(info))remotes.add(id);
@@ -41,12 +51,22 @@ function resources(session,message){
 }
 // A task owns only its unshared resources. Archived sessions and fork
 // snapshots still need their PDF and the exact cached edition they read.
-function unshared(session,plan){
+function unshared(session,plan,pending=[]){
   const attachments=new Map(plan.attachments),caches=new Set(plan.caches),remotes=new Set(plan.remotes);
   const raw=new Set(plan.studies.filter(t=>!t.forkOwner && plan.caches.has(directory(t))).map(t=>t.arxiv).filter(Boolean));
   const target=new Set(plan.receipts);
   const mirrors=new Set(plan.studies.map(t=>t.repairBinding?.session).filter(Boolean));
   let shared=false;
+  for(const {payload:p} of pending){
+    for(const [id,{pdf}] of attachments)if(pendingUses(p,pdf)){
+      attachments.delete(id);
+      shared=true;
+    }
+    for(const t of plan.studies)if(t.library===p.library && t.parent===p.parent){
+      if(caches.delete(directory(t)))shared=true;
+      raw.delete(t.arxiv);
+    }
+  }
   for(const other of S.store.allSessions()){
     // The repair mirror belongs to this translation. The inverse is not true.
     if(other!==session && !mirrors.has(other.id) && managed(other)){
@@ -59,7 +79,8 @@ function unshared(session,plan){
       if(raw.delete(t.arxiv))shared=true;
       for(const id of ids(t))if(remotes.delete(id))shared=true;
       const used=new Set([...results(t),t.item,t.target]);
-      for(const [id,pdf] of attachments)if(pdf.libraryID===t.library && used.has(pdf.key)){
+      for(const [id,{pdf}] of attachments)if(pdf.libraryID===t.library &&
+          (used.has(pdf.key) || [t,...(t.revisions || [])].some(r=>pendingUses(r.publication,pdf)))){
         attachments.delete(id);
         shared=true;
       }
@@ -160,22 +181,52 @@ function conversationRemotes(session,owned){
   const retained=new Set(owned.flatMap(m=>ids(m.study)));
   return new Set(managed(session)?ids(session).filter(id=>!retained.has(id)):[]);
 }
+const pendingPublications=()=>S.store.intents?.pending("publish") || [];
+// A crash after trashTx must never cause a restored attachment to be
+// trashed again on startup. Only reconcile evidence of a completed move.
+S.recoverTrash=async()=>{
+  const db=S.store.intents;
+  if(!db)return;
+  for(const {id,payload:{library,key,parent}} of await db.pending("trash")){
+    const item=Zotero.Items.getByLibraryAndKey(library,key);
+    if(item?.deleted && item.parentItem?.key===parent)await db.finish(id,{key,trashed:true});
+  }
+};
 async function erase(ctx,session,message,plan,checked){
+  let pending=await pendingPublications();
+  const skipped=[];
   const keep=!message && !checked.tasks?plan.receipts.filter(m=>!m.study.forkOwner):[];
   const cleanup=keep.length?{...plan,attachments:new Map(),caches:new Set(),
     remotes:conversationRemotes(session,keep),studies:[],receipts:[]}:plan;
   const available=()=>{
     checkTarget(ctx,session,message,plan);
-    return unshared(session,cleanup);
+    return unshared(session,cleanup,pending);
   };
   const selected=available();
   if(checked.oc && selected.remotes.size)
     await removeRemote(ctx.win,selected.remotes,id=>available().remotes.has(id));
   if(checked.pdf){
-    const current=resources(session,message).attachments;
-    const safe=available().attachments;
-    const trash=[...selected.attachments.keys()].filter(id=>current.has(id) && safe.has(id));
-    if(trash.length)await Zotero.Items.trashTx(trash);
+    for(const [id,{pdf}] of plan.unsharedAttachments)
+      if(!selected.attachments.has(id))skipped.push(pdf.key+" 已被其他任务引用");
+    for(const [id,{pdf,sha256,edition,taskId}] of selected.attachments){
+      if(!plan.unsharedAttachments.has(id))continue;
+      const db=S.store.intents;
+      const payload={library:pdf.libraryID,parent:pdf.parentItem.key,key:pdf.key,edition,sha256};
+      const entry=db && await db.begin({id:"trash/"+Zotero.Utilities.randomString(18),
+        kind:"trash",owner:{sessionId:session.id,taskId},inputDigest:JSON.stringify(payload),payload});
+      if(entry && entry.state!=="started"){skipped.push(pdf.key+" 已处理");continue;}
+      const digest=await S.attachmentDigest(pdf);
+      pending=await pendingPublications();
+      const safe=available().attachments;
+      const current=resources(session,message).attachments.get(id);
+      const retained=!safe.has(id) || !current || current.pdf.key!==pdf.key || current.sha256!==sha256 || current.edition!==edition
+        ?"已移动、被引用或发布记录已变更":!digest || digest!==sha256?"内容已变化或无法读取":null;
+      if(retained)skipped.push(pdf.key+" "+retained);
+      else{
+        await Zotero.Items.trashTx([id]);
+      }
+      if(entry)await db.finish(entry.intent.id,{key:pdf.key,trashed:!retained});
+    }
   }
   if(checked.cache || checked.raw)for(const dir of selected.caches){
     const files=await cacheEntries(dir);
@@ -195,6 +246,7 @@ async function erase(ctx,session,message,plan,checked){
   else if(!S.store.remove(ctx.key,session.id))throw Error("会话已变更，请重试。");
   for(const m of plan.receipts){
     if(keep.includes(m))continue;
+    S.revisions?.forget?.(m);
     S.forgetStudy(m);
     S.store.book?.drop(m);
     S.store.plans?.().delete(session.id+"/"+m.study.id);
@@ -202,6 +254,7 @@ async function erase(ctx,session,message,plan,checked){
   S.store.touch();
   S.refreshStudySessions();
   await S.store.flush();
+  return skipped;
 }
 S.confirmDeletion=async(ctx,anchor,session,message)=>{
   const {win,root}=ctx,doc=win.document;
@@ -243,11 +296,11 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
   pop.showModal();
   position();
   const inputs={};
-  function option(name,label,count,detail){
+  function option(name,label,count,detail,unavailable="无关联"){
     const row=el("label","","display:flex;align-items:flex-start;gap:8px;padding:6px 0;cursor:"+(count?"pointer":"default")+";opacity:"+(count?1:.62));
     const input=inputs[name]=el("input","","accent-color:var(--zs-danger);margin:3px 0 0");
     input.type="checkbox";input.name=name;input.disabled=!count;
-    const text=el("div",label+(count?" · "+count:" · 无关联"));
+    const text=el("div",label+" · "+(count || unavailable));
     if(count)text.append(el("div",detail,"font-size:11.5px;color:var(--zs-muted)"));
     row.append(input,text);options.append(row);
   }
@@ -255,7 +308,9 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
   try{
     const plan=resources(session,message);
     let unreadable=false,translations=0,originals=0;
+    const {shared,attachments,caches,remotes}=unshared(session,plan,await pendingPublications());
     for(const dir of plan.caches){
+      if(!caches.has(dir))continue;
       try{
         const files=await cacheEntries(dir);
         if(!files.length)plan.caches.delete(dir);
@@ -279,23 +334,25 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
       const outputs=new Set(owned.flatMap(m=>results(m.study)));
       if(outputs.size)options.append(el("div","关联译稿 · "+[...outputs].join("、")));
     }
-    option("pdf","译文附件",plan.attachments.size,"中文 PDF 及其批注移入 Zotero 回收站，保留原文");
-    option("cache","翻译缓存",translations,"清除译稿、编译文件和翻译进度，保留原文和源码");
-    option("raw","arXiv 原文与源码",originals,"清除本条目和同版本的共享下载缓存，其他条目的副本保留");
-    option("oc","OpenCode 记录",plan.remotes.size,"永久删除关联的托管会话，保留其他会话的本地消息");
+    plan.unsharedAttachments=attachments;
+    const sharedCache=caches.size<plan.caches.size?"共享，保留":undefined;
+    option("pdf","译文附件",attachments.size,"中文 PDF 及其批注移入 Zotero 回收站，保留原文",
+      plan.studies.some(t=>results(t).length)?"保留现有附件":undefined);
+    option("cache","翻译缓存",translations,"清除译稿、编译文件和翻译进度，保留原文和源码",sharedCache);
+    option("raw","arXiv 原文与源码",originals,"清除本条目和同版本的共享下载缓存，其他条目的副本保留",sharedCache);
+    option("oc","OpenCode 记录",remotes.size,"永久删除关联的托管会话，保留其他会话的本地消息",plan.remotes.size?"共享，保留":undefined);
     if(inputs.tasks){
-      const ownRemotes=conversationRemotes(session,owned);
-      const availability={pdf:plan.attachments.size,cache:translations,raw:originals,oc:plan.remotes.size};
+      const ownRemotes=[...conversationRemotes(session,owned)].filter(id=>remotes.has(id));
+      const availability={pdf:attachments.size,cache:translations,raw:originals,oc:remotes.size};
       inputs.tasks.onchange=()=>{
         for(const [name,count] of Object.entries(availability)){
           const input=inputs[name];
-          input.disabled=inputs.tasks.checked?!count:name!=="oc" || !ownRemotes.size;
+          input.disabled=inputs.tasks.checked?!count:name!=="oc" || !ownRemotes.length;
           if(input.disabled || name==="oc")input.checked=false;
         }
       };
       inputs.tasks.onchange();
     }
-    const {shared}=unshared(session,plan);
     status.textContent=shared?"其他任务也使用这些数据。勾选后仅清理未共享的资源，保留仍被引用的附件、缓存和会话。":"不勾选则仅删除本地"+(message?"任务记录。":"会话。");
     if(unreadable)status.append("无法读取的缓存将保留。");
     confirm.disabled=false;
@@ -306,7 +363,15 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
       confirm.textContent="正在删除…";
       const checked={};
       for(const [name,input] of Object.entries(inputs)){checked[name]=!input.disabled && !!input.checked;input.disabled=true;}
-      try{await erase(ctx,session,message,plan,checked);pop.close();}
+      try{
+        const skipped=await erase(ctx,session,message,plan,checked);
+        if(!skipped.length)pop.close();
+        else{
+          cancel.disabled=false;cancel.textContent="关闭";confirm.hidden=true;
+          status.textContent="记录已删除。以下附件已保留："+skipped.join("；");
+          position();
+        }
+      }
       catch(e){
         cancel.disabled=false;cancel.textContent="关闭";
         confirm.hidden=true;

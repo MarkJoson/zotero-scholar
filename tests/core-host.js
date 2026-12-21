@@ -25,6 +25,30 @@
    const old=store.liveProject("legacy").sessions[0];
    if(old?.draft!=="old draft")throw Error("missing migrated draft");
    await store.flush();
+   // Exercise the packaged journal with real Sqlite.sys.mjs, including an
+   // independent read while a provider request is still in flight.
+   const op={fingerprint:"same",value:{taskId:"test"}};
+   await store.acceptOperation("operation/one",op,()=>{old.title="accepted";});
+   const intent={id:"publish/probe",kind:"publish",owner:{sessionId:old.id},inputDigest:"digest",payload:{known:[]}};
+   const starts=await Promise.all([store.intents.begin(intent),store.intents.begin(intent)]);
+   if(starts.map(r=>r.state).join(",")!=="started,pending")throw Error("concurrent begin");
+   await store.intents.update(intent.id,{candidate:"key"});
+   const entry=(await store.intents.pending("publish")).find(p=>p.id===intent.id);
+   if(entry?.payload.candidate!=="key")throw Error("pending publication");
+   old.title="published";
+   await store.intents.finish(intent.id,{result:"key"},{snapshot:true});
+   const request={win,usageOwner:old,usageKind:"chat",signal:new win.AbortController().signal};
+   const spec={kind:"chat",model:"test",input:"not persisted"};
+   await Scholar.usage.dispatchCall(request,spec,async ticket=>{
+     const path=PathUtils.join(Zotero.Profile.dir,"scholar-v3.sqlite");
+     const reader=await Scholar.core.openJournal(()=>Sqlite.openConnection({path}));
+     try{
+       const pending=await reader.pending("model");
+       if(pending.length!==1 || JSON.stringify(pending).includes(spec.input))throw Error("intent before dispatch");
+     }finally{await reader.close();}
+     ticket.usage({total_tokens:123});
+   });
+   if((await store.readPersisted()).projects.legacy.sessions[0].usage.chat.total!==123)throw Error("usage projection");
    const samples=[];
    for(let i=0;i<50;i++){
      const start=win.performance.now();
@@ -34,6 +58,9 @@
      samples.push(win.performance.now()-start);
    }
    await store.init(legacy);
+   const done=await store.intents.begin(intent);
+   if(done.state!=="done" || done.receipt.result!=="key" || store.operation("operation/one")?.fingerprint!=="same" ||
+      store.liveProject("legacy").sessions[0].title!=="published")throw Error("ledger reopen");
    if(await digest()!==original || store.liveProject("legacy").sessions.length!==1 ||
       store.liveProject("legacy").sessions[0].draft!=="new draft 49")throw Error("migration replay");
    await IOUtils.writeUTF8(legacy,(await IOUtils.readUTF8(legacy))+" ");

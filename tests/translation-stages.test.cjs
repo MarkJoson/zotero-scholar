@@ -22,7 +22,7 @@ function fixture(){
     Attachments:{importFromFile({file,title}){
       calls.push("publish:"+files.get(file));
       if(!state.publish)throw Error("文库锁定");
-      const pdf={key:"PDF"+seq,parentID:1,isPDFAttachment:()=>true,getField:()=>title,fileExists:()=>true};
+      const pdf={key:"PDF"+seq,parentID:1,isPDFAttachment:()=>true,getField:()=>title,getFilePathAsync:()=>file,fileExists:()=>true};
       attachments.push(pdf);return pdf;
     }}};
   const chrome={importESModule:()=>({Subprocess:{async call({arguments:args,workdir:dir}){
@@ -217,6 +217,26 @@ test("pre-stage failure receipts reuse their exact edition instead of billing fo
   await S.retryStudy(ctx,session,message,"repair",{resume:true}).done;
   assert.deepEqual(calls,["baseline","compile","correct:原译","publish:%PDF-base"]);
   assert.equal(message.study.status,"已完成");
+});
+test("staging a translation does not leave an empty session after a failed commit or steal focus",async()=>{
+  const {S,ctx,session,opts,calls}=fixture();
+  const project=S.store.liveProject(ctx.key);
+  S.plans={get(){}};
+  const operation={};
+  const first=S.startStudy({...ctx,operation},"full",opts);
+  assert.deepEqual(project.sessions,[session]);
+  operation.apply();
+  assert.equal(project.active,first.owner);
+  operation.rollback();
+  assert.deepEqual(project.sessions,[session]);
+  assert.equal(project.active,session.id);
+  const retry={};
+  const second=S.startStudy({...ctx,operation:retry},"full",opts);
+  const other=S.store.createLive(ctx.key,"opencode","high");
+  retry.apply();
+  assert.equal(project.active,other.id);
+  assert.deepEqual(project.sessions,[second.thread,other,session]);
+  assert.deepEqual(calls,[]);
 });
 test("a delayed tool launch never steals focus or copies the caller's messages, draft or provider session",async()=>{
   const {S,ctx,session:caller,state,opts}=fixture();

@@ -21,6 +21,66 @@
   const drafts = new Map();
   let debounceTimer = null;
   let queue = Promise.resolve();
+  let operations = new Map(), intents = null;
+  function serialize(write) {
+    queue = queue.catch(() => {}).then(write);
+    return queue;
+  }
+
+  // Journal actions share the same writer as drafts, snapshots and shutdown.
+  function intentWriter(db) {
+    const actions = new S.core.Intents(db, (edit, save) => {
+      const {intent,receipt}=edit.entry;
+      const {sessionId,taskId}=intent.owner;
+      if(intent.kind==="model" && sessionId){
+        if(!records.hasOwner(sessionId,taskId))return records.save(snapshot(),[edit]);
+        if(receipt && !save){
+          const session=S.store.allSessions().find(s=>s.id===sessionId);
+          const task=taskId && session?.messages.find(m=>m.study?.id===taskId)?.study;
+          if(session?.usage && (!taskId || task))
+            return records.saveUsage(sessionId,S.usage.normalize(session.usage),task,edit);
+        }
+      }
+      return save ? records.save(snapshot(), [edit]) : db.commit(new Map(), [], [edit]);
+    });
+    return Object.fromEntries(["begin","update","finish","pending","lookup"].map(name=>[
+      name, (...args)=>serialize(()=>actions[name](...args))
+    ]));
+  }
+
+  async function persist(edits=[]) {
+    if (records) return records.save(snapshot(),edits);
+    await IOUtils.writeUTF8(statePath, JSON.stringify(snapshot()), {
+      tmpPath: statePath + ".tmp", flush: true
+    });
+  }
+
+  function operation(id) {
+    const saved = operations.get(id);
+    return saved && JSON.parse(saved);
+  }
+
+  function acceptOperation(id, receipt, prepare, rollback) {
+    return serialize(async()=>{
+      const existing = operation(id);
+      if(existing){
+        if(existing.fingerprint!==receipt.fingerprint)throw Error("请求编号已用于其他操作。");
+        return false;
+      }
+      try {
+        await prepare?.();
+        const value=JSON.stringify(receipt);
+        if (!journal?.operations) operations.set(id,value);
+        if(statePath)await persist(journal?.operations?[{operation:id,value}]:[]);
+        operations.set(id,value);
+        return receipt;
+      } catch(error) {
+        operations.delete(id);
+        rollback?.();
+        throw error;
+      }
+    });
+  }
 
   function isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -86,6 +146,10 @@
       if (key === 'role' || key === 'text' || key === '__proto__') continue;
       const value = sanitizeValue(raw[key], 1, seen);
       if (value !== undefined) defineOwn(message, key, value);
+    }
+    if(Array.isArray(message.memoryKeys)){
+      message.contextUsage ||= {keys:message.memoryKeys};
+      delete message.memoryKeys;
     }
     return message;
   }
@@ -204,6 +268,7 @@
       effort: effort,
       endpoint: typeof raw.endpoint === "string" ? raw.endpoint : null,
       remoteIds: Array.isArray(raw.remoteIds) ? raw.remoteIds.filter(id=>typeof id==="string") : [],
+      ...(remoteId && Array.isArray(raw.remoteKeys)?{remoteKeys:[...raw.remoteKeys]}:{}),
       remoteId: remoteId
     };
   }
@@ -281,6 +346,7 @@
       effort: session.effort,
       endpoint: session.endpoint ?? null,
       remoteIds: [...(session.remoteIds || [])],
+      ...(session.remoteId && session.remoteKeys?{remoteKeys:[...session.remoteKeys]}:{}),
       remoteId: session.remoteId
     };
   }
@@ -306,6 +372,7 @@
       for (const message of session.messages) if (message.study?.id) refs.add(session.id + "/" + message.study.id);
     const records = Array.from(plans).filter(([key]) => refs.has(key)).map(([,value]) => value);
     return { version: VERSION, projects: projectsOut,
+      ...(!journal?.operations && operations.size ? {operations:[...operations]} : {}),
       ...(Object.keys(research).length ? {research} : {}),
       ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) };
   }
@@ -315,7 +382,7 @@
   function flush() {
     if (debounceTimer !== null) clearTimeout(debounceTimer);
     debounceTimer = null;
-    queue = queue.catch(() => {}).then(async () => {
+    return serialize(async () => {
       if ((!dirty && !drafts.size) || !statePath) return;
       const partial = !dirty && records;
       const edits = Array.from(drafts.values());
@@ -324,16 +391,12 @@
       try {
         if (partial && await records.drafts(edits)) return;
         S.columns?.refresh();
-        if (records) await records.save(snapshot());
-        else await IOUtils.writeUTF8(statePath, JSON.stringify(snapshot()), {
-          tmpPath: statePath + ".tmp", flush: true
-        });
+        await persist();
       } catch (err) {
         dirty = true;
         throw err;
       }
     });
-    return queue;
   }
 
   async function close() {
@@ -341,7 +404,7 @@
     finally {
       const db = journal;
       statePath = null;
-      journal = records = null;
+      journal = records = intents = null;
       await db?.close();
     }
   }
@@ -397,9 +460,38 @@
     if (raw?.version !== VERSION || !isPlainObject(raw.projects)) {
       throw new Error("无法识别会话文件，已停止写入。");
     }
+    operations = journal?.operations ? await journal.operations() : new Map(raw.operations || []);
+    intents = journal?.lookup ? intentWriter(journal) : null;
     const recovered = { count: 0 };
     projects = normalizeLoaded(raw, recovered);
     research = isPlainObject(raw.research) ? raw.research : {};
+    // Legacy requests lack a reliable binding to the actual selection. Reserve
+    // their numbers without treating an absent digest as permission to replay.
+    const imported=[];
+    function importReceipt(id,value){
+      if(operations.has(id))return;
+      operations.set(id,value);
+      imported.push({operation:id,value});
+    }
+    if(journal?.operations && !opened.state)
+      for(const [id,value] of raw.operations || [])importReceipt(id,value);
+    function reserve(origin,requestId){
+      if(!requestId)return;
+      const id="operation/"+JSON.stringify([origin,requestId]);
+      importReceipt(id,JSON.stringify({fingerprint:"",value:{operationId:id}}));
+    }
+    for(const project of projects.values())for(const session of project.sessions){
+      for(const {study} of session.messages){
+        if(!study || study.forkOwner)continue;
+        reserve(session.id,study.templateRequest);
+        const request=study.requestId;
+        if(typeof request==="string" && request.includes("/")){
+          const split=request.indexOf("/");
+          reserve(request.slice(0,split),request.slice(split+1));
+        }
+      }
+    }
+    for(const group of research.batches?.groups || [])reserve(["library",group.library],group.request);
     templates = Array.isArray(raw.templates) ? raw.templates.filter(t=>t && typeof t.id==="string") : [];
     plans = new Map();
     for (const plan of Array.isArray(raw.plans) ? raw.plans : []) {
@@ -408,7 +500,7 @@
       try { S.core?.planGraph?.validate(plan.phases); } catch { continue; }
       plans.set(plan.owner + "/" + plan.id, plan);
     }
-    dirty = false;
+    dirty = !journal?.operations && imported.length>0;
     if(!records && S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
       await IOUtils.copy(path,path+".pre-plans",{noOverwrite:true});
     }
@@ -420,10 +512,12 @@
       const first = snapshot();
       const omitted = (raw.plans?.length || 0) - (first.plans?.length || 0);
       if (omitted > 0) migrationNotice = omitted+" 条孤立或不兼容计划仍保存在旧文件中。";
-      await records.save(first);
+      await records.save(first,journal.operations?imported:[]);
       dirty = false;
-    }
+    }else if(journal?.operations && imported.length)await journal.commit(new Map(),[],imported);
     statePath = path;
+    S.revisions?.reindex?.();
+    if(intents && S.usage?.recover) await S.usage.recover(await intents.pending("model"));
     if (recovered.count || dirty) touch();
     return {loaded, recovered: recovered.count};
   }
@@ -516,7 +610,9 @@
     touch();
   }
 
-  function createLive(key, backend, effort, activate=true) {
+  // Reserve an identity for the task without publishing a conversation while
+  // its request is still waiting for the writer.
+  function stageSession(key, backend, effort, activate=true) {
     if (!isSafeKey(key)) return null;
     if (backend !== 'chat' && backend !== 'opencode') return null;
     const entry = ensureProject(key);
@@ -525,10 +621,28 @@
     const session = blank(backend,effort,collectIds());
     if (EFFORTS.includes(effort)) session.effort = effort;
     delete session.pending;
-    entry.sessions.unshift(session);
-    if (activate) entry.active = session.id;
+    const previous = entry.active, composer = entry.composer;
+    return {
+      session,
+      apply() {
+        entry.sessions.unshift(session);
+        if (activate && entry.active===previous && entry.composer===composer) entry.active=session.id;
+      },
+      rollback() {
+        const index=entry.sessions.indexOf(session);
+        if(index<0 || session.messages.length || session.draft)return;
+        entry.sessions.splice(index,1);
+        if(entry.active===session.id)entry.active=previous;
+      }
+    };
+  }
+
+  function createLive(key, backend, effort, activate=true) {
+    const staged=stageSession(key,backend,effort,activate);
+    if(!staged)return null;
+    staged.apply();
     touch();
-    return session;
+    return staged.session;
   }
 
   function create(key, backend, effort) {
@@ -646,7 +760,8 @@
   }
 
   S.store = {
-    book, init, close, touchDraft,
+    book, init, close, touchDraft, operation, acceptOperation,
+    get intents(){return intents;},
     readPersisted: () => records.read(),
     get migrationNotice() {return migrationNotice;},
     research(key) {
@@ -660,7 +775,7 @@
     liveProject: ensureProject,
     entries: () => projects.entries(),
     allSessions: () => Array.from(projects.values()).flatMap(p=>p.sessions),
-    compose, promote, createLive,
+    compose, promote, createLive, stageSession,
     create: create,
     select: select,
     rename: rename,

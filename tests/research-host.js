@@ -21,7 +21,7 @@
      expect(saved.current && saved.question==="依据是什么？","resume question after restart");
      await S.batches.start();
      const task=S.store.allSessions().flatMap(s=>s.messages).find(m=>m.study?.id===prior.job).study;
-     expect(task.result===prior.result && paper.getAttachments().length===2,"recover receipt without duplicate");
+     expect(task.result===prior.result && paper.getAttachments().length===3,"recover receipt without duplicate");
      const rule=S.watch.list(ctx)[0];
      for(let i=0;i<100 && rule.next<Date.now();i++)await sleep(100);
      expect(rule.next>Date.now() && rule.updates.length===2 &&
@@ -130,16 +130,28 @@
      const existing=await Zotero.Attachments.importFromFile({file:PathUtils.join(dir,"fixture.pdf"),parentItemID:paper.id});
      existing.setField("title","中文译文 · arXiv 2401.16889v2 · LaTeX · 源稿版");
      await existing.saveTx();
-     const estimate=await invoke("batches",{action:"estimate",keys:[paper.key,other.key]});
+     const preflight=()=>invoke("batches",{action:"estimate",keys:[paper.key,other.key]});
+     expect((await preflight()).rows[0].estimate.requests===null,"manual title alone never proves delivery");
+     const source=S.store.createLive(ctx.key,"chat","default",false);
+     const info={id:"directDelivery",kind:"full",library:paper.libraryID,parent:paper.key,item:pdf.key,
+       arxiv:"2401.16889v2",mode:"tex",edition:"editionOne",title:"Verified translation",status:"已完成"};
+     const message={role:"assistant",text:"translation",study:info};
+     source.messages.push(message);
+     const delivered=await S.publishEdition({parent:paper,output:PathUtils.join(dir,"fixture.pdf"),
+       title:existing.getField("title"),edition:info.edition,owner:info,ensure:expect,valid(){},session:source,message});
+     info.result=delivered.key;
+     S.revisions.track(source,message);
+     expect(info.result!==existing.key && info.publication.proof==="imported","independent publication with same title");
+     const estimate=await preflight();
      expect(estimate.rows[0]?.estimate.requests===0 && estimate.skipped.length===1,"no-cost preflight and skip non-arXiv");
      S.lab.open(ctx,"batches");
      const batch=await invoke("batches",{action:"submit",keys:[paper.key],note:true,repair:false,request:"test-run"});
      const latest=()=>S.batches.snapshot(ctx).find(g=>g.batch===batch.batch).rows[0];
      for(let i=0;i<100 && !latest().note && !latest().error;i++)await sleep(100);
      expect(latest().status==="已入库" && latest().note,"adopted edition drives preview "+JSON.stringify(latest()).slice(0,220));
-     expect(ctx.view.state().session===session && paper.getAttachments().length===2,"no focus theft or duplicate PDF");
+     expect(ctx.view.state().session===session && paper.getAttachments().length===3,"no focus theft or duplicate PDF");
      expect((await invoke("batches",{action:"list"})).tasks.some(t=>t.id===latest().job),"global queue links to task");
-     const repeated=await invoke("batches",{action:"submit",keys:[paper.key],request:"test-run"});
+     const repeated=await invoke("batches",{action:"submit",keys:[paper.key],note:true,repair:false,request:"test-run"});
      expect(repeated.batch===batch.batch,"batch idempotence");
      S.lab.open(ctx,"watch",{snapshot:table.id});
      const rule=await invoke("watch",{action:"create",snapshot:table.id,keywords:"TopicXYZ",frequency:"daily"});
@@ -183,14 +195,16 @@
      if(await IOUtils.exists(recovery)){
        // Simulate a persisted write intent whose attachment was imported before
        // the final receipt reached disk. The next real launch must reconcile it.
-       const info=S.store.allSessions().flatMap(s=>s.messages).find(m=>m.study?.id===latest().job).study;
-       info.status="进行中";info.stage="publish";delete info.result;
-       info.publication={library:paper.libraryID,parent:paper.key,known:[pdf.key],title:existing.getField("title"),
-         sha256:await IOUtils.computeHexDigest(await existing.getFilePathAsync(),"sha256"),edition:info.edition};
+       const retry={...info,id:"interruptedDelivery",status:"进行中",stage:"publish",edition:"editionTwo"};
+       delete retry.result;
+       retry.publication={library:paper.libraryID,parent:paper.key,known:[pdf.key,existing.key],
+         title:existing.getField("title"),sha256:info.publication.sha256,edition:retry.edition,operation:"publish/restart"};
+       source.messages.push({role:"assistant",text:"interrupted",study:retry});
+       await S.store.intents.begin(S.publicationIntent(source,retry,retry.publication));
        S.watch.list(ctx)[0].next=Date.now()-4*86400000;
        const late=new Zotero.Item("book");late.setField("title","TopicXYZ missed during shutdown");await late.saveTx();
        await IOUtils.writeUTF8(PathUtils.join(dir,"checkpoint"),JSON.stringify({
-         libraryID:paper.libraryID,parent:paper.key,pdf:pdf.key,result:existing.key,job:info.id,late:late.key}));
+         libraryID:paper.libraryID,parent:paper.key,pdf:pdf.key,result:delivered.key,job:retry.id,late:late.key}));
        S.store.touch();
      }
      await S.store.flush();
