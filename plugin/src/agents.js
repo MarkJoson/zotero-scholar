@@ -138,20 +138,18 @@ function history(session,anchor,keys,used){
 }
 // Split a model's streamed snapshots at each delegation, so a child reply
 // appears between its caller's request and the caller's follow-up.
-function stream(job,agent,mirror){
+function stream(job,agent){
   const parts=[];
   function open(){
-    const m=publish(job.thread,agent,"",{parentTask:job.id,steps:[],trace:[],partial:true,
+    const m=publish(job.thread,agent,"",{parentTask:job.id,repairRound:job.repair?.round,steps:[],trace:[],partial:true,
       contextUsage:{keys:job.onContextInput?.keys || []}});
-    mirror.messages.push(m);
     parts.push(m);
   }
   open();
   return {
     get current(){return parts.at(-1);},
     trace(text){parts.at(-1).trace.push(text);},
-    handoff(child){
-      mirror.messages.push(child);
+    handoff(){
       delete parts.at(-1).partial;
       open();
     },
@@ -175,10 +173,8 @@ function stream(job,agent,mirror){
         delete m.partial;
         for(const step of m.steps)if(step.status==="running")step.status="stopped";
         if(m.text || m.steps.length || m.trace.length || m.timeline?.length)continue;
-        for(const session of [job.thread,mirror]){
-          const i=session.messages.indexOf(m);
-          if(i>=0)session.messages.splice(i,1);
-        }
+        const i=job.thread.messages.indexOf(m);
+        if(i>=0)job.thread.messages.splice(i,1);
       }
     }
   };

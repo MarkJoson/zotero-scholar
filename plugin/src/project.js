@@ -30,19 +30,7 @@ async function saveEdition(job,dir,segments,zh,layout={},{id=job.id,report}={}){
   info.projectId=projectId;
   info.edition=id;
   info.arxiv=job.opts.arxiv;
-  link(job);
   S.store.touch();
-}
-function link(job){
-  if(job.repair){
-    const info=job.message.study;
-    const anchor=job.repair.messages.findLast(m=>!m.editionRef && !job.thread?.messages.includes(m)) || job.repair.messages[0];
-    if(anchor && !anchor.editionRef)anchor.editionRef={...reference(info),title:info.title,kind:"full"};
-  }
-}
-function reference(info){
-  const {id,projectId,library,parent,arxiv,item,mode,edition,main}=info;
-  return {id,projectId,library,parent,arxiv,item,mode,edition,main};
 }
 async function loadEdition(info,win,signal){
   if(!info)throw Error("请先在当前对话发 /翻译。");
@@ -108,7 +96,7 @@ async function preflight(ctx,parent,arxiv){
   return {segments,cache:cache(job,path(dir,"cache"),previous.inputHash,previous.main)};
 }
 S.editions={preflight,checkpoint,restore,save:saveEdition,load:loadEdition,file:files.file,pdf:files.pdf,
-  read:files.read,parent:parentOf,cache,link};
+  read:files.read,parent:parentOf,cache};
 })(Scholar);
 
 // A task receipt binds a project. Only the worker knows its filesystem layout.

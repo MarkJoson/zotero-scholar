@@ -80,8 +80,8 @@ async function run(opts){
 S.agentRuntime={run};
 
 // Workspace agents share the same request protocol. An inline turn belongs
-// to the task receipt. A mirrored turn streams into two linked conversations.
-S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,mirror,progress,goal})=>{
+// to the task receipt. A child streams into its parent conversation.
+S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,child,progress,goal})=>{
   const name=S.agents.label(agent) || label || agent;
   const {config,win,signal,message}=job;
   let bound=signal;
@@ -98,10 +98,10 @@ S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,mirror
     throw Error("请配置支持工具调用的 OpenCode 接入点、模型和密钥。");
   }
   const endpoint=JSON.stringify([remote.id,remote.url,remote.model,remote.protocol]);
-  if(!mirror && job.provider!==endpoint)job.remoteId=null;
-  if(!mirror)job.provider=endpoint;
-  const session=mirror || {title:"Scholar · "+name,backend:"opencode",effort:job.thread.effort,remoteId:job.remoteId,remoteKeys:job.remoteKeys};
-  const turn=mirror?null:{steps:[],text:"",contextUsage:{keys:job.onContextInput?.keys || []}};
+  if(!child && job.provider!==endpoint)job.remoteId=null;
+  if(!child)job.provider=endpoint;
+  const session=child || {title:"Scholar · "+name,backend:"opencode",effort:job.thread.effort,remoteId:job.remoteId,remoteKeys:job.remoteKeys};
+  const turn=child?null:{steps:[],text:"",contextUsage:{keys:job.onContextInput?.keys || []}};
   if(turn){
     (message.study.activity ||= []).push(turn);
     job.activeTurn=turn;
@@ -126,14 +126,15 @@ S.agentTurn=async(job,{agent,label,workspace:factory,tools,prompt,request,mirror
     job.update(name+" · 连接 OpenCode");
     const result=await S.agentRuntime.run({win,config,session,signal,timeoutLabel:name+" ",usageOwner:job.thread,
       usageScope:S.usage?.attribution(message?.study,agent==="repair"),
-      onContextInput:job.onContextInput,steer:{session:job.thread,mirror,agent,label,jobId:job.id},
+      onContextInput:job.onContextInput,steer:{session:job.thread,stream:job.stream,agent,label,jobId:job.id},
       events:S.events?.recorder({job,target:turn || (()=>job.stream?.current || message?.study),
         agent,goal:goal || request.goal || request.followUp || request.instruction || request.request || label || name,
         refresh:turn && job.notify?()=>job.notify():undefined}),
       research:{tools,invoke},
       messages:[{role:"system",content:prompt},{role:"user",content:JSON.stringify({...request,pending})}],
       onDelta(){},onRemote(id,keys){
-        job.remoteId=session.remoteId=id;
+        if(!child)job.remoteId=id;
+        session.remoteId=id;
         session.remoteKeys=keys;
         job.trackRemote?.(id,keys);
       },

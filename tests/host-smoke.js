@@ -879,8 +879,8 @@
       let nudge;
       const unsubscribeTrial=S.tasks.subscribe(active=>{
         if(active!==tex || !active.phase.startsWith("试排第") || nudge)return;
-        const lane=S.guidance.choices(tex.thread).find(l=>l.id===S.guidance.choices(tex.repair)[0]?.id);
-        assert(lane,"repair in parent and mirror");
+        const lane=S.guidance.choices(tex.thread).find(l=>l.jobId===tex.id && l.agent==="repair");
+        assert(lane && !S.store.allSessions().includes(tex.repair),"repair controlled only from parent");
         unsubscribeTrial();
         S.guidance.enqueue(tex.thread,lane.id,"请核实引用后再采用");
         nudge=tex.thread.messages.at(-1);
@@ -888,7 +888,7 @@
       tex.resume();
       await tex.done;
       unsubscribeTrial();
-      assert(nudge?.guide.state==="tool" && tex.repair.messages.includes(nudge),"repair trial guided from parent");
+      assert(nudge?.guide.state==="tool" && tex.thread.messages.includes(nudge) && !tex.repair.messages,"repair trial guided from parent");
       assert(tex.repair.status==="idle" && tex.repair.remoteId &&
         tex.thread.messages.some(m=>m.agent==="repair" && m.steps?.some(s=>s.tool==="repair_apply" && s.status==="completed")),
         "repair recompiled via OpenCode "+tex.error);
@@ -896,6 +896,17 @@
       assert((await S.pdfParagraphs(ctx,tex.result)).some(p=>p.text.includes("共享文件类型数据库")),"TeX PDF has Chinese text");
       assert(S.translationContext(v.state().session).includes(data.id),"report attached to chat context");
       assert(tex.thread.messages.some(m=>m.agent==="translator" && m.from==="repair" && m.text.includes("候选译文")),"repair delegated to translator");
+      assert(!S.store.allSessions().some(s=>s.title?.startsWith("排版修复 · ")) &&
+        tex.thread.messages.some(m=>m.parentTask===tex.id && m.repairRound===2 && m.repairSummary) &&
+        tex.message.study.remoteIds.includes(tex.repair.remoteId),"task owns repair transcript and remote without a standalone chat");
+      await check(()=>ctx.root.querySelector(".zs-child-log:not([hidden])"),"repair log in parent conversation");
+      const toggleRepair=ctx.root.querySelector(".zs-child-log:not([hidden])");
+      const bubble=toggleRepair.closest(".zs-msg");
+      toggleRepair.click();
+      assert(bubble.querySelector(".zs-steps").hidden && bubble.querySelector(".zs-parent-task:not([hidden])") &&
+        bubble.textContent.includes("排版修复 · 第 2 轮"),"collapse the repair log and retain parent navigation");
+      toggleRepair.click();
+      assert(!bubble.querySelector(".zs-steps").hidden,"expand repair log");
       const actualUsage=tex.message.study.repairUsage;
       assert(actualUsage?.opencode?.reported>0 && actualUsage.full?.missing===1,"repair usage accounts for unreported targeted draft "+JSON.stringify(actualUsage));
       const texts=tex.thread.messages;

@@ -25,6 +25,27 @@ function repairPlan(report={}, {manual=false,continueRepair=false,enabled=true,s
   const start=!!(enabled && (manual || continueRepair || failed || references || glyphs || targets.length));
   return {start,reason,targets};
 }
+// Compact page-only warnings for display. The agent and the audit record
+// keep every finding, including IDs and geometry for targeted edits.
+S.reportRows=issues=>{
+  const rows=[],groups=new Map();
+  for(const issue of issues){
+    const {kind,page,message,severity,confirmed}=issue;
+    if(!Number.isInteger(page) || issue.id || issue.pair || issue.rect || severity!=="warning"){
+      rows.push(issue);
+      continue;
+    }
+    const key=JSON.stringify([kind,message,confirmed]);
+    if(!groups.has(key)){
+      const row={...issue,pages:[]};
+      groups.set(key,row);
+      rows.push(row);
+    }
+    const pages=groups.get(key).pages;
+    if(!pages.includes(page))pages.push(page);
+  }
+  return rows;
+};
 S.repairPlan=repairPlan;
 S.repairSummary=report=>{
   const result=repairPlan(report);

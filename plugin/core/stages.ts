@@ -70,7 +70,8 @@ interface Receipt extends Evidence {
   translationHint?: string
   repairError?: string
   repair?: boolean
-  repairBinding?: unknown
+  repairBinding?: unknown // Ownership of pre-3.1.1 repair conversations
+  repairAgent?: {id:string,owner:string,provider:string,remoteId?:string,remoteKeys?:string[],round:number}
   publication?: unknown
   caption?: string
   requests?: unknown
@@ -177,6 +178,7 @@ function create(opts: Options, prior?: Receipt) {
       initial.requests=prior.requests
       initial.pdfPages=prior.pdfPages
     }
+    if (prior.repairAgent) initial.repairAgent=prior.repairAgent
     if (prior.repairBinding) initial.repairBinding=prior.repairBinding
     const repair=previous("repair")
     if (start==="review" && opts.goal==="inspect" && prior.edition) {

@@ -30,3 +30,15 @@ test("A07–08: opt-out, manual intervention and intentional continuation are se
   assert.equal(plan([],{continueRepair:true}).start,true);
   assert.equal(plan([{kind:"blank_page"}],{enabled:false,manual:true}).start,false);
 });
+
+test("page-only warnings share a line, retaining navigable pages and separate source samples",()=>{
+  const warning={kind:"untranslated",severity:"warning",message:"检测到连续英文。"};
+  const sample={...warning,page:5,id:"paragraph",pair:{source:"sentence"}};
+  const issues=[{...warning,page:2},{...warning,page:5},sample,{...warning,page:2}];
+  const before=structuredClone(issues);
+  const rows=S.reportRows(issues);
+  assert.deepEqual(rows.map(r=>r.pages),[[2,5],undefined]);
+  assert.equal(rows[1],sample);
+  assert.deepEqual(issues,before);
+  assert.equal(plan(issues).start,false);
+});

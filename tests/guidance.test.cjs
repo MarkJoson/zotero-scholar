@@ -3,12 +3,12 @@ const fs=require("node:fs");
 function fixture(){
   const S={agents:{label:x=>x}};
   new Function("Scholar",fs.readFileSync("plugin/src/guidance.js","utf8"))(S);
-  const session={messages:[]},mirror={messages:[]},c=new AbortController();
+  const session={messages:[]},c=new AbortController();
   const opts={steer:{session,agent:"reader"},session,signal:c.signal,
     messages:[{role:"system",content:"tools"},{role:"user",content:"start"}]};
   const g=S.guidance;
   function send(text){g.enqueue(session,g.choices(session)[0].id,text);}
-  return {g,opts,session,mirror,c,send};
+  return {g,opts,session,c,send};
 }
 
 test("the first completed tool delivers only pending instructions once, in submission order",async()=>{
@@ -31,20 +31,20 @@ test("the first completed tool delivers only pending instructions once, in submi
   assert.deepEqual(g.choices(session),[]);
 });
 
-test("parallel agents and another chat cannot take a repair instruction, both repair views can retract",()=>{
-  const {g,opts,session,mirror}=fixture();
+test("parallel agents and another chat cannot take a repair instruction, parent can retract",()=>{
+  const {g,opts,session}=fixture();
   const other={messages:[],draft:"keep"};
   const reader=g.open(opts.steer);
-  const repair=g.open({agent:"repair",session,mirror});
+  const repair=g.open({agent:"repair",session});
   assert.equal(g.choices(session).length,2);
-  assert.equal(g.choices(mirror).length,1);
+  assert.equal(g.choices(other).length,0);
   assert.throws(()=>g.enqueue(other,repair.id,"wrong"));
   assert.equal(other.draft,"keep");
-  g.enqueue(mirror,repair.id,"回退");
-  assert.equal(mirror.messages[0],session.messages[0]);
+  g.enqueue(session,repair.id,"回退");
+  assert.equal(session.messages.length,1);
   assert.deepEqual(reader.take("tool"),[]);
   g.cancel(session,session.messages[0]);
-  assert.equal(mirror.messages[0].guide.state,"cancelled");
+  assert.equal(session.messages[0].guide.state,"cancelled");
   g.enqueue(session,repair.id,"只检查引用");
   assert.deepEqual(repair.take("tool"),["只检查引用"]);
   repair.close();reader.close();
@@ -167,33 +167,31 @@ test("failed continuation has an uncertain delivery state and never silently rep
   assert.equal(session.messages[0].guide.state,"interrupted");
   assert.equal(g.choices(session).length,0);
 });
-test("repair keeps the trace before and the final response after the same guidance in both views",async()=>{
-  const S={core:require("./core.cjs"),store:{touch(){}},refreshStudySessions(){}};
+test("each repair routes intervention to its own stream in the same conversation",async()=>{
+  const S={core:require("./core.cjs"),store:{touch(){}}};
   for(const name of ["agents","guidance"])
     new Function("Scholar",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S);
-  const thread={messages:[]},mirror={messages:[]},other={messages:[]};
-  const live=S.agents.stream({thread,id:"job"},"repair",mirror);
-  const otherStream=S.agents.stream({thread,id:"other"},"repair",other);
-  const opts={session:mirror,steer:{session:thread,mirror,agent:"repair",label:"修复"},
+  const thread={messages:[]};
+  const live=S.agents.stream({thread,id:"job",repair:{round:2}},"repair");
+  const otherStream=S.agents.stream({thread,id:"other"},"repair");
+  otherStream.current.text="另一任务";
+  const opts={session:{},steer:{session:thread,stream:live,jobId:"job",agent:"repair",label:"修复"},
     signal:new AbortController().signal,messages:[],research:{async invoke(){return {trial:1};}},
     onProgress:frame=>live.update(frame)};
   await S.guidance.generate(opts,async turn=>{
-    const lane=S.guidance.choices(mirror)[0];
-    S.guidance.enqueue(mirror,lane.id,"保留引用");
+    const lane=S.guidance.choices(thread).find(l=>l.jobId==="job");
+    S.guidance.enqueue(thread,lane.id,"保留引用");
     const tool=await turn.research.invoke("repair_apply",{});
     assert.deepEqual(tool.scholar_user_guidance,["保留引用"]);
     turn.onProgress({steps:[{tool:"repair_apply",status:"completed"}],text:"已核对"});
     return "已核对";
   });
   live.finish();otherStream.finish();
-  for(const host of [thread,mirror]){
-    assert.deepEqual(host.messages.map(m=>m.text),["","保留引用","已核对"]);
-    assert.equal(host.messages[0].steps[0].tool,"repair_apply");
-    assert.equal(host.messages[2].parentTask,"job");
-    assert.ok(host.messages.every(m=>!m.partial));
-  }
-  assert.equal(thread.messages[2],mirror.messages[2]);
-  assert.equal(other.messages.length,0);
+  assert.deepEqual(thread.messages.map(m=>m.text),["","另一任务","保留引用","已核对"]);
+  assert.equal(thread.messages[0].steps[0].tool,"repair_apply");
+  assert.equal(thread.messages[3].parentTask,"job");
+  assert.equal(thread.messages[3].repairRound,2);
+  assert.ok(thread.messages.every(m=>!m.partial));
 });
 
 function conversation(backend){

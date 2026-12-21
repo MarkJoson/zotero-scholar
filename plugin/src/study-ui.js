@@ -761,12 +761,14 @@ S.studyDock=ctx=>{
       let history=slot.previous.get(run);
       if(!history){
         history=el("details","zs-previous-run");
-        history.append(el("summary","","上次执行 · "+(S.translationStages.labels[run.stage] || "全文翻译")));
+        history.append(el("summary","",run.repairDecision?.round?"排版修复 · 第 "+run.repairDecision.round+" 轮":
+          "上次执行 · "+(S.translationStages.labels[run.stage] || "全文翻译")));
         history.ontoggle=()=>{
           if(!history.open || history.childElementCount>1)return;
           const timeline=el("div","zs-steps");
           const repair=[run.repairDecision?.reason,S.usage?.repairSummary(run)].filter(Boolean).join(" · ");
           if(repair)history.append(el("small","",repair));
+          if(run.repairDecision?.summary && !run.error)history.append(el("small","",run.repairDecision.summary));
           S.renderStudyTimeline(timeline,run);
           history.append(timeline);
           if(run.error)history.append(el("div","zs-stage-tip",run.error));
@@ -905,10 +907,12 @@ S.studyDock=ctx=>{
           for(const [kind,items] of groups){
             const group=el("details");
             group.append(el("summary","",(names[kind] || items[0].message)+" · "+items.length));
-            for(const issue of items){
-              const row=el("div","zs-diagnosis",(issue.page?"第 "+issue.page+" 页 · ":"")+issue.message);
+            for(const issue of S.reportRows(items)){
+              const pages=issue.pages || (issue.page?[issue.page]:[]);
+              const prefix=pages.length && !job.result?"第 "+pages.join("、")+" 页 · ":"";
+              const row=el("div","zs-diagnosis",prefix+issue.message);
               if(issue.pair)row.append(el("small","","原文  "+issue.pair.source),el("div","",(kind==="inline_fallback"?"未采用的译文  ":"译文  ")+issue.pair.translation));
-              if(issue.page && job.result)row.append(button("定位","page",()=>Zotero.Reader.open(job.result.id,{pageIndex:issue.page-1}),"","定位中"));
+              if(job.result)for(const page of pages)row.append(button("第 "+page+" 页","page",()=>Zotero.Reader.open(job.result.id,{pageIndex:page-1}),"","定位中"));
               group.append(row);
             }
             box.append(group);

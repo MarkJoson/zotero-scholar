@@ -70,7 +70,7 @@ test("an aborted call is stopped immediately, and late output cannot revive it",
 });
 test("OpenCode snapshots after an MCP delegation insert public text once in the correct message",async()=>{
   const S=load(),session={backend:"opencode",messages:[]},thread={messages:[]};
-  const stream=S.agents.stream({thread,id:"job"},"repair",session);
+  const stream=S.agents.stream({thread,id:"job"},"repair");
   const events=S.events.recorder({target:()=>stream.current,agent:"repair",goal:"核查"});
   let callback,prompt,room;
   S.withManaged=(_,cfg,signal,start)=>start({ocURL:"http://localhost",ocModel:"local/model",
@@ -98,12 +98,13 @@ test("OpenCode snapshots after an MCP delegation insert public text once in the 
     messages:[{role:"system",content:"系统"},{role:"user",content:"检查"}],onRemote(){},
     research:{tools:[tool],async invoke(_,args){
       // The project tool has no legacy trace callback.
-      if(args.path==="main.tex")stream.handoff({role:"assistant",text:"补译。"});
+      if(args.path==="main.tex"){thread.messages.push({role:"assistant",text:"补译。"});stream.handoff();}
       return {file:args.path};
     }},onProgress:frame=>stream.update(frame)});
   stream.finish();
   assert.equal(answer,"已完成。");
-  const [a,child,b]=session.messages;
+  assert.deepEqual(session.messages,[]);
+  const [a,child,b]=thread.messages;
   assert.equal(a.timeline[0].text,prompt);
   assert.equal(a.timeline[0].model,"model");
   assert.equal(a.timeline[1].text,"查源文件。");
@@ -112,7 +113,7 @@ test("OpenCode snapshots after an MCP delegation insert public text once in the 
   assert.equal(b.timeline[0].text,"核查日志。");
   assert.equal(b.timeline[1].args.path,"build.log");
   assert.equal(b.text,answer);
-  assert.doesNotMatch(JSON.stringify(session),/PRIVATE/);
+  assert.doesNotMatch(JSON.stringify(thread),/PRIVATE/);
 });
 test("parallel translation sends the actual paper but only records instructions and their changes",async()=>{
   const S=load(),study={},payloads=[];

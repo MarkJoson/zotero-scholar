@@ -143,11 +143,6 @@ function checkpoint(job){
     arxiv:job.opts.arxiv,failed:!!job.error,role:job.pipeline?.key==="repair" || job.repair?"oc":job.authRole || job.task.role});
   S.store.touch({task:info.id});
 }
-S.stopRepair=session=>{for(const j of jobs.values())if(j.repair===session)j.abort.abort();};
-S.repairProgress=session=>{
-  for(const j of jobs.values())if(j.running && j.repair===session && session.status==="running")
-    return {phase:j.phase,startedAt:j.started};
-};
 S.studyActive=id=>{
   if(S.plans?.busy(id) || S.templates?.busy(id) || S.arxivCard?.active(id) || S.choiceCards?.active(id))return true;
   for(const j of jobs.values())if(j.owner===id && busy(j))return true;

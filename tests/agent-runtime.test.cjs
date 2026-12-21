@@ -71,19 +71,19 @@ test("a provider disconnect cancels and drains all tool writers before the task 
   assert.ok(!controller.signal.aborted);
 });
 
-test("a repair mirror and an inline agent enter the same runtime with isolated tools",async()=>{
+test("a task-owned repair agent and an inline agent enter the same runtime with isolated tools",async()=>{
   const {S,opts}=fixture(),seen=[];
   const invoke=S.agentRuntime.run;
   S.agentRuntime.run=input=>{seen.push(input);return invoke(input);};
   const thread=opts.session,session={backend:"opencode",messages:[]};
   const job={...opts,thread,message:{study:{}},update(){},trackRemote(){}};
   S.generate=async({research,onRemote,steer,session})=>{
-    if(steer.mirror){
-      assert.equal(session,steer.mirror);
+    if(steer.agent==="repair"){
+      assert.notEqual(session,thread);
       assert.equal(session.remoteId,undefined);
       await research.invoke("repair_report",{});
     }else await research.invoke("margin_read",{});
-    onRemote(steer.mirror?"ses_mirror":"ses_inline");
+    onRemote(steer.agent==="repair"?"ses_child":"ses_inline");
     return "done";
   };
   await S.agentTurn(job,{agent:"margin",label:"旁注",workspace:()=>({remaining:()=>1,invoke:()=>({total:1})}),
@@ -92,9 +92,10 @@ test("a repair mirror and an inline agent enter the same runtime with isolated t
   assert.equal(seen.length,2);
   assert.equal(seen[0].steer.session,thread);
   assert.equal(seen[1].steer.session,thread);
-  assert.equal(seen[1].steer.mirror,session);
+  assert.equal(seen[1].session,session);
+  assert.equal(job.remoteId,"ses_inline");
   assert.equal(seen[0].session.remoteId,"ses_inline");
-  assert.equal(session.remoteId,"ses_mirror");
+  assert.equal(session.remoteId,"ses_child");
   assert.equal(job.message.study.activity.length,1);
   assert.ok(seen[1].research.tools.every(t=>t.name!=="margin_read"));
 });

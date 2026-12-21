@@ -59,6 +59,35 @@ function fixture(core=require("./core.cjs")){
   ctx.session=S.store.createLive(ctx.key,"opencode","default");
   return {S,ctx,opts,files,state,attachments,opens,calls};
 }
+test("resuming an interrupted child reuses its OpenCode context without another Scholar chat or translation",async()=>{
+  const {S,ctx,opts,calls}=fixture(),seen=[];
+  S.repairWithTools=async(job,child)=>{
+    seen.push([child.round,child.remoteId]);
+    if(seen.length===1){
+      child.remoteId="ses_first";
+      child.remoteKeys=["child"];
+      job.trackRemote(child.remoteId,child.remoteKeys);
+      throw Error("offline");
+    }
+    job.reviewOnly=true;
+  };
+  const job=S.startStudy(ctx,"full",opts),{thread,message}=job;
+  thread.remoteId="ses_parent";
+  await job.done;
+  assert.equal(job.error,"offline");
+  S.forgetStudy(message);
+  message.study=JSON.parse(JSON.stringify(message.study));
+  const next=S.retryStudy(ctx,thread,message,"repair",{resume:true});
+  await next.done;
+  assert.equal(next.error,undefined);
+  assert.deepEqual(seen,[[1,undefined],[2,"ses_first"]]);
+  assert.equal(next.repair.id,job.repair.id);
+  assert.deepEqual(next.repair.remoteKeys,["child"]);
+  assert.equal(thread.remoteId,"ses_parent");
+  assert.deepEqual(message.study.remoteIds,["ses_first"]);
+  assert.equal(S.store.allSessions().some(s=>s.title?.startsWith("排版修复")),false);
+  assert.equal(calls.filter(c=>c==="translate").length,1);
+});
 test("offline draft remains readable, publish before resuming repair, compare, adopt and roll back",async()=>{
   const {S,ctx,opts,files,state,attachments,opens,calls}=fixture();
   const job=S.startStudy(ctx,"full",opts),{thread,message}=job;

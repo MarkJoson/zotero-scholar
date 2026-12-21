@@ -271,7 +271,7 @@
       if(hint)event("user",hint);
       job.hint="";
       const response=await S.agentTurn(job,{
-        agent:"repair",mirror:session,progress,tools:S.agents.tools("repair"),prompt:instruction,
+        agent:"repair",child:session,progress,tools:S.agents.tools("repair"),prompt:instruction,
         label:job.opts?.arxiv && "修复 · "+job.opts.arxiv,
         goal,
         request:{goal,hint,priorMessages:job.handoff,untranslatedIds:S.untranslatedIds(report),

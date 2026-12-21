@@ -68,7 +68,7 @@ function unshared(session,plan,pending=[]){
     }
   }
   for(const other of (S.store.taskOwners?.() || S.store.allSessions())){
-    // The repair mirror belongs to this translation. The inverse is not true.
+    // Legacy repair conversations only. The repair mirror belongs to this translation. The inverse is not true.
     if(other!==session && !mirrors.has(other.id) && managed(other)){
       for(const id of ids(other))if(remotes.delete(id))shared=true;
     }
@@ -112,7 +112,10 @@ function unlinkRemote(id){
       if(obj.remoteIds?.includes(id))obj.remoteIds=obj.remoteIds.filter(v=>v!==id);
     };
     if(managed(session))clear(session);
-    for(const m of session.messages)if(m.study)clear(m.study);
+    for(const m of session.messages)if(m.study){
+      clear(m.study);
+      if(m.study.repairAgent)clear(m.study.repairAgent);
+    }
   }
   S.store.touch();
 }

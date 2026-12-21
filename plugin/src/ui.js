@@ -351,7 +351,8 @@
 .zs-ui .zs-shortcuts button,.zs-ui .zs-result{background:var(--zs-panel);border:1px solid var(--zs-line);color:var(--zs-ink);justify-content:flex-start;padding:11px 10px;border-radius:10px;gap:8px}
 .zs-shortcuts svg,.zs-result svg,.zs-selection>svg{color:var(--zs-accent)}
 .zs-msg{display:flex;flex-direction:column;gap:6px;margin-bottom:20px;align-items:flex-start}
-.zs-role{font-weight:600;font-size:12px}
+.zs-role{font-weight:600;font-size:12px;flex-wrap:wrap}
+.zs-child-log{margin-inline-start:auto}
 .zs-progress{display:flex;align-items:center;gap:8px;max-width:100%;font-size:12px;color:var(--zs-accent-ink);padding:5px 0}
 .zs-progress-label{overflow-wrap:anywhere}
 .zs-steps{max-width:100%;width:100%;display:flex;flex-direction:column;gap:7px}
@@ -1369,6 +1370,32 @@
         add(node.role,icon(m.choice?.kind==='count'?'effort':m.choice?.kind || (m.translation?'translate':isUser?'chat':'logo'),17),node.roleLabel,node.duration);
       }
       setText(node.roleLabel,m.translation?'快译':S.agents?.label(m.agent) || role);
+      if(m.repairRound){
+        setText(node.roleLabel,"排版修复 · 第 "+m.repairRound+" 轮"+(m.partial?" · 进行中":""));
+        if(!node.parentTask){
+          node.parentTask=btn("翻译任务","zs-tool zs-parent-task");
+          node.parentTask.prepend(icon("arrow",13));
+          node.childLog=btn("收起记录","zs-tool zs-child-log");
+          node.childLog.onclick=()=>{
+            node.steps.hidden=!node.steps.hidden;
+            node.childLog.setAttribute("aria-expanded",String(!node.steps.hidden));
+            setText(node.childLog,node.steps.hidden?"展开记录":"收起记录");
+          };
+          node.childLog.setAttribute("aria-expanded","true");
+          node.role.append(node.childLog,node.parentTask);
+          node.outcome=el("small","zs-task-note");
+          node.text.after(node.outcome);
+        }
+        const parent=lastSession.messages.find(row=>row.study?.id===m.parentTask);
+        show(node.parentTask,!!parent && !lastSession.archived);
+        node.parentTask.onclick=()=>act("openStudy",{session:lastSession,message:parent});
+        show(node.childLog,!!(m.timeline?.length || m.steps?.length));
+        show(node.outcome,!!m.repairSummary);
+        setText(node.outcome,m.repairSummary || "");
+      }else if(node.parentTask){
+        show(node.parentTask,false);show(node.childLog,false);show(node.outcome,false);
+        node.steps.hidden=false;
+      }
       if(m.choice){
         const c=m.choice;
         const status={running:"进行中",done:"已完成",error:"未完成"}[c.status];
@@ -1457,6 +1484,17 @@
         }
       }
       var text = typeof m.text === 'string' ? m.text : '';
+      // Older generated repair prompts omitted page numbers. Preserve their
+      // stored content and show the occurrence count without inventing pages.
+      if(isUser && m.local && m.agent==="repair" && m.editionRef){
+        const rows=[];
+        for(const line of text.split("\n")){
+          const last=rows.at(-1);
+          if(line && last?.line===line)last.count++;
+          else rows.push({line,count:1});
+        }
+        text=rows.map(r=>r.line+(r.count>1?" × "+r.count:"")).join("\n");
+      }
       if (node.lastText !== text || node.lastCitations!==m.citations) {
         node.lastCitations=m.citations;
         if(!isUser && m.citations){

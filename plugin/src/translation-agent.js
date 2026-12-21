@@ -46,7 +46,7 @@ async function draft({job,edition,signal,session,from},{id,instruction=""}){
   if(!cfg.fullURL || !cfg.fullModel)throw Error("请在设置中选择全文翻译接入点和模型。");
   const turn=A.publish(session,"translator","正在补译第 "+row.number+" 段…",
     {parentTask:job.id,from,partial:true,contextUsage:{keys:job.onContextInput?.keys || []}});
-  job.stream?.handoff(turn);
+  job.stream?.handoff();
   try{
     const math=id.startsWith("b-")?S.mathPlan(row.source):null;
     const raw=await S.askStudy(job,

@@ -130,11 +130,10 @@ test("truncated service output and empty answers are not cached or spliced into 
 
 test("a cancelled repair trial restores the adopted translation, layout and diagnostics",async()=>{
   const files=new Map();
-  const session={id:"repair",messages:[]};
-  const job=Object.assign(task(),{ctx:{parent:{}},refresh(){}});
+  const job=Object.assign(task(),{thread:{id:"owner",messages:[]},ctx:{parent:{}},refresh(){}});
   job.config.managed={};
   job.opts.repair=true;
-  const app={endpoint(){},store:{touch(){},createLive:()=>session},
+  const app={store:{touch(){}},
     agents:{async invoke(a,b,c,{compile}){
       await compile({x:"未采用的试排"},{fig:"move"});
       job.controller.abort();

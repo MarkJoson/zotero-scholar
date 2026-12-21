@@ -163,22 +163,23 @@ async function pdfCompile(work){
   job.caption="中文阅读版 · "+rows.length+" 段 · "+result.pages+" 页";
   return {summary:job.caption};
 }
-function repairSession(job){
-  const parent=job.ctx.parent, key=parent.libraryID+":"+parent.key;
-  const spec=job.config.managed;
-  const info=job.message?.study;
+// A repair has its own OpenCode context. Only the translation owns a
+// Scholar transcript, even when it was launched from a library project.
+function startRepairAgent(job){
+  const spec=job.config.managed,info=job.message.study;
   const provider=JSON.stringify([spec.id,spec.url,spec.model,spec.protocol]);
-  const previous=info?.repairBinding;
-  const reuse=previous && previous.owner===job.thread.id && previous.provider===provider &&
-    S.store.liveProject(key).sessions.find(s=>s.id===previous.session && s.status!=="running" && !s.archived);
-  const session=reuse || S.store.createLive(key,"opencode","default",false);
-  if(info && job.thread)info.repairBinding={owner:job.thread.id,provider,session:session.id};
-  session.title="排版修复 · "+(job.opts.arxiv || info?.title || "本地工程");
-  session.endpoint="managed:"+spec.id+":"+S.endpoint(spec.url);
-  session.status="running";
-  job.repair=session;
+  const previous=info.repairAgent,owner=job.thread.id;
+  const reuse=previous?.owner===owner && previous.provider===provider;
+  const round=(previous?.round || 0)+1;
+  const child=info.repairAgent={
+    id:reuse?previous.id:job.id+"/repair/"+round,owner,provider,round,
+    remoteId:reuse?previous.remoteId:undefined,remoteKeys:reuse?previous.remoteKeys:undefined,
+    title:"排版修复 · "+(job.opts.arxiv || info.title || "本地工程"),
+    backend:"opencode",effort:job.thread.effort || "default",status:"running"
+  };
+  job.repair=child;
   job.refresh();
-  return session;
+  return child;
 }
 async function repairGate(job){
   if(!job.pauseRequested)return;
@@ -261,7 +262,7 @@ async function repairDraft(work){
   }
   function progress(){
     finishProgress();
-    live=job.stream=S.agents.stream(job,"repair",job.repair);
+    live=job.stream=S.agents.stream(job,"repair");
     S.conversations?.publish(job.ctx?.key);
     return ({steps,text,phase})=>{
       if(!live || job.signal.aborted)return;
@@ -276,7 +277,15 @@ async function repairDraft(work){
     if(live && role==="assistant"){
       live.trace(text);
       job.refresh();
-    }else job.repair.messages.push({role,text,local:true,agent:"repair"});
+    }else if(role==="user"){
+      // The task goal belongs to its run, never impersonate the user in chat.
+      info.repairDecision.goal=text;
+    }else{
+      const last=job.thread.messages.findLast(m=>m.parentTask===job.id && m.agent==="repair" &&
+        m.repairRound===job.repair.round);
+      if(last)last.repairSummary=text;
+      info.repairDecision.summary=text;
+    }
     S.store.touch();
     S.conversations?.publish(job.ctx?.key);
   }
@@ -333,9 +342,10 @@ async function repairDraft(work){
     try{
       if(repair && cfg && !cfg.missingKey){
         job.update("OpenCode · "+decision.reason);
-        const session=repairSession(job);
+        const session=startRepairAgent(job);
         try{
           receipt.executed=true;
+          receipt.round=session.round;
           await S.agents.invoke("repair","review",{job,session},{report:first,segments,zh,compile,gate:repairGate,
             event,check,accept,initialLayout,progress});
           finishProgress();
@@ -381,12 +391,10 @@ async function repairDraft(work){
   }
   check(job);
   if(job.repairError){
-    if(job.repair)S.editions.link(job);
     throw Error(job.repairError);
   }
   if(!best)throw Error(first.error || "未生成 PDF。");
   const {report,current}=best;
-  if(job.repair)S.editions.link(job);
   const source=new Map(segments.map(s=>[s.id,s.text]));
   const samples=new Map();
   for(const issue of report.issues){

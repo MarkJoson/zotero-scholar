@@ -284,7 +284,7 @@
         win:ctx.win, config, research, events, onInstall,usageOwner:session,usageKind:translation?"quick":"chat",
         steer:{session,agent:"reader",label:translation?"划词快译":library?"文库助手":"阅读 Agent",
           onGuidedReply(delivered){
-            answer=S.guidance.finishReply([session],answer,delivered);
+            answer=S.guidance.finishReply(session,answer,delivered);
           }},
         onFollow(prior){
           following=true;
@@ -418,7 +418,7 @@
       const project = store.liveProject(key);
       const session = project.sessions.find(s => s.id === project.active && !s.archived) ||
         project.taskView || project.composer || compose(ctx.libraryID?"opencode":"chat");
-      const task=conversations.get(session?.id) || S.agents?.progress(session) || S.repairProgress?.(session);
+      const task=conversations.get(session?.id) || S.agents?.progress(session);
       return {progress:task?.install || task?.phase, startedAt:task?.startedAt,
         title:ctx.title, library:!!ctx.libraryID, project, session, hasTasks:store.hasTasks?.(key), selection:ctx.selection, busyCount:conversations.size};
     }
@@ -587,7 +587,7 @@
           break;
         }
         case "clearSelection": ctx.selection = null; break;
-        case "stop": S.agents?.stop(session); conversations.stop(session?.id); S.delegation?.cancel(session); S.stopRepair?.(session); return;
+        case "stop": S.agents?.stop(session); conversations.stop(session?.id); S.delegation?.cancel(session); return;
         case "send": {
           if(session.archived || session.status==="running")return;
           if(ctx.libraryID && S.choiceCards && value.trim().startsWith("/")){

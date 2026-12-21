@@ -244,14 +244,15 @@ test("a user instruction sent while compiling arrives with the trial and can rev
   assert.equal(await env.repairWithTools(job,session,{report,segments:[],zh:{},
     async compile(){
       const [{id}]=env.guidance.choices(thread);
-      assert.equal(env.guidance.choices(session)[0].id,id);
+      assert.deepEqual(env.guidance.choices(session),[]);
       env.guidance.enqueue(thread,id,"先不要采用");
       return {issues:[],pdfReady:true};
     },
     accept(){adopted=true;},async gate(){},event(){},check(){}
   }),report);
   assert.ok(!adopted && job.declined && job.reviewOnly);
-  assert.equal(thread.messages[0],session.messages[0]);
+  assert.equal(thread.messages[0].guide.state,"tool");
+  assert.deepEqual(session.messages,[]);
 });
 test("reader repair_start pins the current edition and never launches duplicate work",()=>{
   const started=[],paper={key:"P"};
