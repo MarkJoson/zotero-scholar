@@ -546,3 +546,21 @@ test("a stale lease cannot release the next execution, including after a failed 
   assert.equal(scheduler.release("one",leases[1]),true);
   assert.equal(leases[2].id,"two");
 });
+
+test("queue snapshots are data only and commands re-resolve the live task by ID",async()=>{
+  const {b,ctx,origin,jobs,selection,controls}=fixture();
+  await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,1)));
+  const view=b.queue(ctx),batch=view.batches[0],row=batch.rows[0];
+  assert.deepEqual(structuredClone(view),view);
+  assert.ok(!("message" in row || "session" in row));
+  assert.deepEqual(row.actions,["priority","pause","cancel"]);
+  row.title="changed";row.actions.length=0;
+  assert.equal(b.queue(ctx).batches[0].rows[0].title,"Paper 0");
+  b.command(ctx,batch.batch,row.id,"pause");
+  assert.deepEqual(controls,[[jobs[0].id,"pause"]]);
+  assert.deepEqual(b.queue(ctx).batches[0].rows[0].actions,["resume","cancel"]);
+  assert.throws(()=>b.command(ctx,batch.batch,"gone","cancel"),/变化/);
+  assert.throws(()=>b.command({...ctx,libraryID:2},batch.batch,row.id,"resume"),/文库/);
+  b.command(ctx,batch.batch,row.id,"cancel");
+  await tick();
+});

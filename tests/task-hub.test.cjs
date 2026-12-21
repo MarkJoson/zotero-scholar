@@ -40,3 +40,29 @@ test("task-hub rows", () => {
   assert.deepEqual(ids("NEWER SESSION"), [w2, d2, d1]);
   assert.deepEqual(ids("archived"), []);
 });
+
+test("queue view uses snapshots, dispatches stable IDs and drops subscriptions",async()=>{
+  class Element {
+    constructor(text){this.textContent=text;this.children=[];this.dataset={};}
+    append(...children){this.children.push(...children);}
+    replaceChildren(...children){this.children=children;}
+    querySelectorAll(){return [];}
+    all(){return [this,...this.children.flatMap(c=>c.all())];}
+  }
+  let closed=false,reads=0;
+  const root=new Element(),calls=[];
+  const data={batches:[{batch:"batch",created:1,usage:{},rows:[
+    {id:"row",job:"task",title:"A",status:"进行中",costs:{phases:[]},actions:["pause"]}
+  ]}],other:[]};
+  const view={tasks:{subscribe(){return ()=>{closed=true;};}},
+    batches:{queue(){reads++;return structuredClone(data);},command(ctx,...args){calls.push(args);}}};
+  new Function("Scholar",fs.readFileSync("plugin/src/task-hub.js","utf8"))(view);
+  const panel=view.taskHub.mountQueue({root,ctx:{libraryID:1},el:(tag,cls,text)=>new Element(text),
+    button:(text,run)=>Object.assign(new Element(text),{run})});
+  await root.all().find(n=>n.textContent==="暂停").run();
+  assert.deepEqual(calls,[["batch","row","pause"]]);
+  assert.equal(reads,2);
+  panel.destroy();panel.refresh();
+  assert.equal(closed,true);
+  assert.equal(reads,2);
+});

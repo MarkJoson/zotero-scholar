@@ -2,7 +2,7 @@
 // its own project session, plan, costs, attachments and resume checkpoint.
 (function(S){
 "use strict";
-const groups=()=>S.lab.data("batches").groups ||= [];
+const groups=()=>S.lab.data("batches").groups || [];
 const library=ctx=>ctx.libraryID || ctx.parent?.libraryID;
 const uid=()=>Zotero.Utilities.randomString(18);
 const get=(lib,key)=>Zotero.Items.getByLibraryAndKey(lib,key);
@@ -124,8 +124,9 @@ function refresh(){
 }
 function find(row){
   if(!row.session)return {};
-  const session=S.store.taskEntry?.(row.job)?.session || S.store.liveProject(row.project)?.sessions.find(s=>s.id===row.session);
-  const message=session?.messages.find(m=>m.study?.id===row.job && !m.study.forkOwner);
+  const entry=S.store.taskEntry?.(row.job);
+  const session=S.store.taskEntry?entry?.session:S.store.liveProject(row.project)?.sessions.find(s=>s.id===row.session);
+  const message=entry?.message || session?.messages.find(m=>m.study?.id===row.job && !m.study.forkOwner);
   if(!message || message.study.library!==row.library || message.study.parent!==row.key)return {};
   return {session,message,info:message.study,job:S.studyJob(message)};
 }
@@ -172,12 +173,13 @@ function status(row,group){
 }
 function taskRows(ctx){
   const out=[];
-  for(const [project,entry] of S.store.entries()){
-    for(const t of S.taskHub.rows(entry)){
-      const info=t.message.study;
-      if(info.library!==library(ctx))continue;
-      out.push({...t,project,id:info.id});
-    }
+  for(const {session,message} of S.store.taskEntries?.() || []){
+    const info=message.study;
+    if(info.library!==library(ctx) || session.archived)continue;
+    const live=S.studyJob(message);
+    out.push({project:S.store.book.record(info.id).projectId,id:info.id,message,
+      title:info.title,agent:S.tasks.labels[info.kind],active:S.studyBusy(message),
+      status:live?S.tasks.taskStatus(live):info.status,phase:live?.phase || info.error || info.phase});
   }
   return out.sort((a,b)=>Number(b.active)-Number(a.active) ||
     (b.message.study.startedAt || 0)-(a.message.study.startedAt || 0));
@@ -395,7 +397,7 @@ async function acceptBatch(ctx,origin,plan,opts){
       return {
         value:{operationId,batchId:group.id},
         apply(){
-          groups().unshift(group);
+          (S.lab.data("batches").groups ||= []).unshift(group);
           // Reserve every child and its plan in the batch transaction. No
           // execution starts until the operation receipt has committed.
           if(!S.store.stageSession)return;
@@ -554,161 +556,64 @@ function stop(){
   for(const token of waiting.values())token.abort?.();
   waiting.clear();active.clear();saving.clear();recovery=null;
 }
-async function open(ctx,project,session,message){
-  if(!session || !message || session.archived || message.study.library!==library(ctx) ||
-     !(S.store.openTask?S.store.openTask(project,session,message):S.store.select(project,session.id)))throw Error("原会话已移除或归档。");
-  let target=ctx;
-  if(ctx.key!==project){
-    const win=Zotero.getMainWindow();
-    if(project==="library:"+library(ctx)){
-      if(win.ZoteroPane.getSelectedLibraryIDs()[0]!==library(ctx))throw Error("请切换到该文库。");
-      win.Zotero_Tabs.select("zotero-pane");
-      target=S.openLibrary(win);
-    }else{
-      const info=message.study,parent=get(info.library,info.parent);
-      const file=[info.item,info.result].filter(Boolean).map(k=>get(info.library,k))
-        .find(f=>f && !f.deleted && f.isPDFAttachment() && f.parentID===parent?.id) ||
-        Zotero.Items.get(parent?.getAttachments() || []).find(f=>!f.deleted && f.isPDFAttachment());
-      if(!file)throw Error("请先打开原论文的 PDF。");
-      const reader=await Zotero.Reader.open(file.id);
-      target=S.panel(reader);
-    }
-  }
-  S.refreshStudySessions();
-  target.study?.reveal(message.study.id);
-}
+// Projection is shared by the queue and its tool. A render never holds a
+// mutable task or row: commands resolve their IDs again at click time.
 function snapshot(ctx){
   return groups().filter(g=>g.library===library(ctx)).map(g=>({
-    batch:g.id,usage:account(g),rows:g.rows.map(row=>({id:row.id,paper:row.key,title:row.title,job:row.job,
-      status:status(row,g),phase:find(row).job?.phase || row.phase,error:row.error,margin:row.margin,
-      note:row.note?.text,needsUpdate:needs(row,g),costs:cost(find(row).info)}))
+    batch:g.id,created:g.created,usage:account(g),rows:g.rows.map(row=>{
+      const {job,message,info}=find(row),token=active.get(row);
+      const live=token?.job,actions=[],needsUpdate=needs(row,g);
+      let resumeKind="paused";
+      if(row.state==="paused")actions.push("resume","cancel");
+      else if(queued(row) || live?.running){
+        actions.push("priority");
+        if(!live?.queued && !live?.awaitingDecision && !live?.pauseRequested)actions.push("pause");
+        actions.push("cancel");
+      }else if(!token && row.state!=="cancelled" && (!row.session || message) && !job?.running &&
+               (!info?.result || needsUpdate) && !info?.stages?.some(s=>s.state==="choice")){
+        resumeKind=info?.result?"preview":info?.unconfirmedTranslation?"unknown":"queued";
+        actions.push("resume");
+      }
+      return {id:row.id,paper:row.key,title:row.title,job:row.job,project:row.project,linked:!!message,
+        status:status(row,g),phase:job?.phase || row.phase,error:row.error,margin:row.margin,
+        detail:job?.running?job.phase:row.error,note:row.note?.text,needsUpdate,costs:cost(info),actions,resumeKind};
+    })
   }));
 }
-function summary(t){
-  return [t.reported?t.total.toLocaleString("en-US")+" tokens":"暂无实报",
-    t.missing && t.missing+" 次用量未知"].filter(Boolean).join(" · ");
-}
-function mount({ctx,root,button,el,session,close}){
-  const row=(...children)=>{const n=el("div","zs-lab-row");n.append(...children);return n;};
-  const plan=el("div"),output=el("div"),remaining=el("details");
-  const price=({estimate:e})=>[(e?.requests==null?"请求量未知":"预计 "+e.requests+" 次"),
-    e?.cached!=null?"缓存 "+e.cached:null,e?.basis].filter(Boolean).join(" · ");
-  const option=(label,checked)=>{
-    const node=el("label"),input=el("input");input.type="checkbox";input.checked=checked;
-    node.append(input,el("span","",label));return {node,input};
-  };
-  function taskButton(label,action){
-    return button(label,async()=>{await action();render();});
-  }
-  let disposed=false,busy=false;
-  async function planBatch(){
-    if(busy)return;
-    busy=true;
-    plan.replaceChildren(el("small","","正在核对当前选择及本地缓存…"));
-    try{
-      const origin=session(),draft=await estimate(ctx);
-      if(disposed)return;
-      if(!draft.rows.length){
-        plan.replaceChildren(el("div","","未选中有 arXiv 编号的文献。"));return;
-      }
-      const repair=option("明显问题自动修复",!!S.config().managed),note=option("译后笔记预览",false),
-        margin=option("译后全文旁注预览（另计模型用量）",false);
-      const launch=button("提交 "+draft.rows.length+" 篇",async()=>{
-        if(launch.disabled)return;
-        launch.disabled=true;
-        try{
-          await submit(ctx,origin,draft,{repair:repair.input.checked,note:note.input.checked,margin:margin.input.checked});
-          plan.replaceChildren();render();
-        }finally{launch.disabled=false;}
-      });
-      const papers=el("details");
-      papers.append(el("summary","",draft.rows.length+" 篇 · 跳过 "+draft.skipped.length+" 篇"));
-      for(const p of draft.rows)papers.append(el("div","",p.title),el("small","",price(p)));
-      plan.replaceChildren(papers,el("small","","按当前选择提交。未缓存正文、修复和实际重试可能计费。"),
-        row(repair.node,note.node,margin.node),row(launch,button("取消",()=>plan.replaceChildren())));
-    }finally{busy=false;}
-  }
-  function render(){
-    if(disposed)return;
-    const top=root.scrollTop;
-    const expanded=new Set(Array.from(output.querySelectorAll("details[open]"),node=>node.dataset.id));
-    const nodes=[];
-    const jump=(project,session,message)=>button("回到会话",async()=>{await open(ctx,project,session,message);close();});
-    const owned=new Set();
-    for(const group of groups().filter(g=>g.library===library(ctx))){
-      const title=el("strong","","批次 · "+new Date(group.created).toLocaleString()+" · "+group.rows.length+" 篇");
-      nodes.push(title,el("div","",summary(account(group))));
-      for(const r of group.rows){
-        const {job,session:owner,message,info}=find(r);
-        if(r.job)owned.add(r.job);
-        const state=status(r,group),card=el("div","zs-lab-card"),bar=row();
-        card.append(el("strong","",r.title),el("div","",[state,job?.running?job.phase:r.error].filter(Boolean).join(" · ")));
-        const action=(label,name)=>taskButton(label,()=>control(ctx,group,r,name));
-        if(message)bar.append(jump(r.project,owner,message));
-        if(state==="已暂停")bar.append(action("继续","resume"),action("取消","cancel"));
-        else if(queued(r) || active.get(r)?.job?.running){
-          const live=active.get(r)?.job;
-          bar.append(action("优先","priority"));
-          if(!live?.queued && !live?.awaitingDecision && state!=="暂停中")bar.append(action("暂停","pause"));
-          bar.append(action("取消","cancel"));
-        }
-        else if(!active.has(r) && state!=="已取消" && (!r.session || message) && !job?.running &&
-          (!info?.result || needs(r,group)) && !info?.stages?.some(s=>s.state==="choice"))
-          bar.append(action(info?.result?"更新预览":info?"继续（未回执请求可能已计费）":"继续排队","resume"));
-        card.append(bar);
-        const charges=cost(info);
-        if(charges.phases.length){
-          const detail=el("details");
-          detail.dataset.id="cost-"+r.id;detail.open=expanded.has(detail.dataset.id);
-          detail.append(el("summary","",summary(charges)));
-          for(const b of charges.phases){
-            const phase=S.translationStages?.labels[b.phase] || b.phase;
-            detail.append(el("div","","第 "+b.round+" 轮 · "+phase+" · "+summary({total:b.tokens,missing:b.unknown,reported:b.calls})));
-          }
-          card.append(detail);
-        }
-        if(r.note && !needs(r,group)){
-          const detail=el("details");
-          detail.dataset.id="note-"+r.id;detail.open=expanded.has(detail.dataset.id);
-          detail.append(el("summary","","查看笔记预览"),el("div","",r.note.text),button("送入会话确认",async()=>{
-            await publishPreview(r);await open(ctx,r.project,owner,message);close();
-          }));
-          card.append(detail);
-        }
-        nodes.push(card);
-      }
+function queue(ctx){
+  const batches=snapshot(ctx),owned=new Set(batches.flatMap(g=>g.rows.map(r=>r.job)));
+  const other=taskRows(ctx).filter(t=>!owned.has(t.id)).map(t=>{
+    const live=S.studyJob(t.message),actions=[];
+    if(live?.running && !live.committing){
+      if(!live.queued && !live.awaitingDecision)
+        actions.push(live.planPause || live.resume || live.pauseRequested?"resume":"pause");
+      actions.push("cancel");
+      if(live.kind==="full")actions.push("priority");
     }
-    if(!nodes.length)nodes.push(el("small","","暂无批次。单篇任务可在下方查看。"));
-    output.replaceChildren(...nodes);
-    const other=taskRows(ctx).filter(t=>!owned.has(t.id));
-    const details=[el("summary","","其他项目任务 · "+other.length)];
-    for(const t of other){
-      const live=S.studyJob(t.message);
-      const controls=row(jump(t.project,t.session,t.message));
-      if(live?.running && !live.committing){
-        const paused=live.planPause || live.resume || live.pauseRequested;
-        if(!live.queued && !live.awaitingDecision)
-          controls.append(taskButton(paused?"继续":"暂停",()=>S.tasks.control(live,paused?"resume":"pause")));
-        controls.append(taskButton("取消",()=>S.tasks.control(live,"stop")));
-        if(live.kind==="full")controls.append(taskButton("优先",()=>S.capacity.prioritize(live.id)));
-      }
-      details.push(el("div","",[t.title,t.agent,t.status,t.phase].filter(Boolean).join(" · ")),controls);
-    }
-    remaining.replaceChildren(...details);
-    root.scrollTop=top;
-  }
-  root.append(row(button(ctx.libraryID?"批量翻译所选文献":"翻译当前论文",planBatch),button("刷新",render)),
-    plan,output,remaining);
-  render();
-  let timer;
-  function refresh(){
-    if(timer || disposed)return;
-    timer=ctx.win.setTimeout(()=>{timer=null;render();},350);
-  }
-  const unsubscribe=S.tasks.subscribe(refresh);
-  return {refresh,destroy(){disposed=true;unsubscribe();if(timer)ctx.win.clearTimeout(timer);}};
+    return {job:t.id,project:t.project,title:t.title,agent:t.agent,status:t.status,phase:t.phase,actions};
+  });
+  return {batches,other};
 }
-
+function command(ctx,batch,id,action){
+  const group=groups().find(g=>g.id===batch);
+  binding(ctx,group);
+  const row=group.rows.find(r=>r.id===id);
+  if(!row)throw Error("批次条目已变化。");
+  if(action==="preview")return publishPreview(row);
+  control(ctx,group,row,action);
+  return {batch,id,status:status(row,group)};
+}
+function taskCommand(ctx,id,action){
+  const entry=S.store.taskEntry(id);
+  if(!entry || entry.message.study.library!==library(ctx))throw Error("任务已移除。");
+  const live=S.studyJob(entry.message);
+  if(!live?.running || live.committing)throw Error("任务不在可控制的运行阶段。");
+  if(action==="priority"){
+    scheduler.prioritize(id,Date.now());
+    return S.capacity.prioritize(id);
+  }
+  return S.tasks.control(live,action==="cancel"?"stop":action);
+}
 const tools=[{name:"batches",description:"list 查看本库各项目任务和批次用量。estimate 按当前选择或 keys 估算 arXiv 翻译。submit 仅按用户要求批量翻译，request 为同批重试复用的编号。margin 在译稿入库后生成全文旁注预览，会另计费。note 生成本地笔记预览。pause、resume、cancel、priority 指定 batch 和 id。",
   inputSchema:{type:"object",required:["action"],additionalProperties:false,properties:{
     action:{type:"string",enum:["list","estimate","submit","pause","resume","cancel","priority"]},
@@ -726,13 +631,9 @@ async function invoke(ctx,session,args,workspace={}){
     const {group,receipt}=await acceptBatch(ctx,session,plan,args);
     return {...receipt,batch:group.id,rows:group.rows.map(r=>({id:r.id,key:r.key,arxiv:r.arxiv})),skipped:group.skipped};
   }
-  const group=groups().find(g=>g.id===args.batch);
-  binding(ctx,group);
-  const row=group.rows.find(r=>r.id===args.id);
-  control(ctx,group,row,args.action);
-  return {batch:group.id,id:row.id,status:status(row,group)};
+  return command(ctx,args.batch,args.id,args.action);
 }
-S.batches={start,stop,submit,estimate,control,snapshot,validate,release,adopted,
+S.batches={start,stop,submit,estimate,control,snapshot,queue,command,taskCommand,validate,adopted,
   publicationRow(session,info){
     for(const group of groups()){
       const row=group.rows.find(r=>r.session===session.id && r.job===info.id);
@@ -740,6 +641,6 @@ S.batches={start,stop,submit,estimate,control,snapshot,validate,release,adopted,
     }
   },
 };
-S.lab.register({id:"batches",title:"任务队列",icon:"queue",mount,tools,invoke,
+S.lab.register({id:"batches",title:"任务队列",icon:"queue",mount:S.taskHub?.mountQueue,tools,invoke,
   badge:ctx=>[...active.keys()].filter(r=>r.library===library(ctx)).length});
 })(Scholar);
