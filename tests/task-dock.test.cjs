@@ -64,3 +64,13 @@ test("only additional, unfinished steps are offered as additional work",()=>{
     assert.equal(extraStep({phases:[...phases,next]}),next);
   }
 });
+test("margin strip reports the fixed version, physical page range and actual saved notes",()=>{
+  const {marginLabel,marginProgress}=load().taskDock;
+  const info={kind:"margin",document:{label:"中文稿 V2"},scope:"range",pageFrom:3,pageTo:8,
+    marginStats:{total:14,processed:11,pending:3,skipped:1,drafts:2,written:5,duplicates:3,sticky:2}};
+  assert.equal(marginLabel(info),"中文稿 V2 · 第 3–8 页");
+  assert.equal(marginProgress(info),"11/14 段 · 待写 2 · 已写 5 · 其中便签 2 · 已有 3 · 跳过 1 · 未处理 3");
+  assert.equal(marginLabel({...info,scope:"selected",pageIndex:0}),"中文稿 V2 · 第 1 页 · 选段");
+  assert.equal(marginLabel({kind:"full"}),"");
+  assert.equal(marginProgress({kind:"margin"}),"");
+});

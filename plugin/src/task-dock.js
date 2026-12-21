@@ -49,6 +49,18 @@ function summary(plan){
 function extraStep(plan){
   return plan.phases.find(p=>!p.native && !["done","skipped"].includes(p.state));
 }
+function marginLabel(info){
+  if(info.kind!=="margin")return "";
+  const range=info.scope==="range"?"第 "+info.pageFrom+"–"+info.pageTo+" 页":
+    info.scope==="all"?"全文":Number.isInteger(info.pageIndex)?"第 "+(info.pageIndex+1)+" 页":"";
+  return [info.document?.label,range,info.scope==="selected" && "选段"].filter(Boolean).join(" · ");
+}
+function marginProgress({marginStats:s}){
+  if(!s)return "";
+  return [s.processed+"/"+s.total+" 段","待写 "+s.drafts,"已写 "+s.written,
+    s.sticky && "其中便签 "+s.sticky,s.duplicates && "已有 "+s.duplicates,
+    s.skipped && "跳过 "+s.skipped,s.pending && "未处理 "+s.pending].filter(Boolean).join(" · ");
+}
 function mount(ctx,{el,sym,button,chat,reveal}){
   const {win,root}=ctx,doc=win.document,composer=root.querySelector(".zs-composer");
   const strip=el("section","zs-task-strip"),title=el("div","zs-task-title"),body=el("div","zs-task-body");
@@ -238,7 +250,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       const top=body.scrollTop,focus=doc.activeElement?.closest?.(".zs-task-body .zs-stage")?.dataset.stage;
       lastPlan=sig;
       steps.replaceChildren();links.replaceChildren();
-      note.textContent=[info.title,info.main,info.download?.origin].filter(Boolean).join(" · ");
+      note.textContent=[info.title,marginLabel(info),info.main,info.download?.origin].filter(Boolean).join(" · ");
       for(const [i,p] of plan.phases.entries()){
         const row=el("li","zs-stage"),label=el("div"),status=names[p.state] || p.state;
         row.dataset.state=p.state;row.dataset.stage=p.id;
@@ -316,7 +328,8 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     const removed=info.result && S.tasks.resultKey && !S.tasks.resultKey(info);
     const expandedNow=expanded.has(message);
     const titleText=S.tasks.labels[info.kind] || plan.title || info.title;
-    single.textContent=titleText;single.title=info.title || titleText;
+    single.textContent=[titleText,marginLabel(info)].filter(Boolean).join(" · ");
+    single.title=[info.title,single.textContent].filter(Boolean).join(" · ");
     count.textContent=n;
     body.hidden=!expandedNow;
     toggle.title=expandedNow?"收起任务计划":"展开任务计划";
@@ -335,7 +348,9 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       extra?"新增步骤 · "+extra.title:
       info.result?["已入库",attention].filter(Boolean).join(" · "):current?.title || status;
     line.className="zs-task-live"+(running?" zs-work-live":"");
-    live.dataset.label=label || "待执行";
+    const progress=marginProgress(info);
+    live.dataset.label=progress && !saving && !error && !paused && !executingExtra && !decision?
+      [label,progress].filter(Boolean).join(" · "):label || "待执行";
     live.className=running?"zs-activity":"";
     live.title=label || "";
     line.hidden=!!(info.result && !attention && !missing && !removed && !running && !paused && !error && !current && !candidate && !decision && !extra);
@@ -344,7 +359,8 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     tick();
     if(!running && interval){win.clearInterval(interval);interval=null;}
     if(running && !interval)interval=win.setInterval(tick,1000);
-    const fraction=executingExtra?null:saving?saving.done/saving.total:job?.fraction;
+    const fraction=executingExtra?null:saving?saving.done/saving.total:
+      info.marginStats?.total?info.marginStats.processed/info.marginStats.total:job?.fraction;
     meter.hidden=!running || !Number.isFinite(fraction);
     if(!meter.hidden){meter.value=fraction;meter.setAttribute("aria-label",label);}
     const sig=JSON.stringify([busy,!!job?.queued,missing,removed,executingExtra,decision?.id,extra?.id,extra?.state,!!paused,job?.committing,job?.signal?.aborted,error,info.stage,info.result,revision?.number,info.revisions?.map(r=>r.result),session.archived,plan.readOnly,busy?"running":status,candidate,!!saving]);
@@ -353,7 +369,12 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       tools.replaceChildren();
       const owner=session;
       const control=action=>S.plans.control(ctx,owner,message,action);
-      if(revision)tools.append(button("V"+revision.number,"page",()=>S.revisions.open(info,revision),"","打开中"));
+      if(info.kind==="margin" && info.document){
+        const open=button("打开","page",()=>Zotero.Reader.open(S.documents.open(info.document).item.id),"","打开中");
+        open.title="打开 PDF · "+info.title+" · "+marginLabel(info);
+        open.setAttribute("aria-label",open.title);
+        tools.append(open);
+      }else if(revision)tools.append(button("V"+revision.number,"page",()=>S.revisions.open(info,revision),"","打开中"));
       else if(info.result)tools.append(button("打开","page",()=>{
         const pdf=Zotero.Items.getByLibraryAndKey(info.library,info.result);
         if(pdf && !pdf.deleted)return Zotero.Reader.open(pdf.id);
@@ -437,7 +458,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       if(interval){win.clearInterval(interval);interval=null;}
       return;
     }
-    const list=rows.map(({message:m,job})=>[m.study.id,[S.tasks.labels[m.study.kind] || m.study.kind,m.study.title,job?S.tasks.taskStatus(job):m.study.status].filter(Boolean).join(" · ")]);
+    const list=rows.map(({message:m,job})=>[m.study.id,[S.tasks.labels[m.study.kind] || m.study.kind,marginLabel(m.study),m.study.title,job?S.tasks.taskStatus(job):m.study.status].filter(Boolean).join(" · ")]);
     select.hidden=rows.length===1;single.hidden=!select.hidden;
     const sig=JSON.stringify(list);
     if(select._signature!==sig){
@@ -548,5 +569,5 @@ function renderRevisionHistory(container,ctx,session,message){
   }
   container.append(box);
 }
-S.taskDock={mount,summary,extraStep,css};
+S.taskDock={mount,summary,extraStep,marginLabel,marginProgress,css};
 })(Scholar);

@@ -197,7 +197,7 @@ function create(ctx,paint,selection=ctx.selection,visible=selection?.pageIndex ?
     model:()=>({rows,index,question,answer,notice,choices,from,request,unresolved,receipt}),
     edit:value=>{question=value;},notice:value=>{notice=value;paint();}};
 }
-function mount({ctx,root,el,button,close,ask,session}){
+function mount({ctx,root,el,button,close,ask,session,options}){
   const line=()=>el("div","zs-focus-line");
   const nav=line(),context=el("div","zs-focus-text"),toolbar=line(),extra=el("div"),
     hint=el("small"),result=el("div","zs-focus-answer"),question=el("input"),saved=line();
@@ -226,6 +226,7 @@ function mount({ctx,root,el,button,close,ask,session}){
   const where=bind("读取中…",()=>reader.go(reader.model().index));
   where.title="在 PDF 中定位当前段";
   const fold=bind("收起",()=>{collapsed=!collapsed;paint();});
+  if(options?.back)nav.append(bind("返回对话",options.back));
   nav.append(previous,where,next,fold);
   function keyboard(event){
     if(event.key==="Escape"){event.preventDefault();event.stopPropagation();close();}
@@ -339,7 +340,28 @@ async function invoke(ctx,session,args,workspace={}){
   if(workspace.signal?.aborted)throw Error("已停止");
   return cursor.reader.run(session,args,workspace.signal);
 }
-S.focus={questions,invoke};
+// Only a click in the originating conversation may switch the active tab.
+async function openDocument(ref,origin,session){
+  const {item}=S.documents.open(ref);
+  const reader=await Zotero.Reader.open(item.id);
+  const ctx=S.panel(reader);
+  const back=()=>{
+    const win=origin.win;
+    if(win.closed)throw Error("原窗口已关闭。");
+    if(origin.libraryID){
+      if(win.ZoteroPane.getSelectedLibraryIDs()[0]!==origin.libraryID)throw Error("请先切换回原文库。");
+      win.Zotero_Tabs.select("zotero-pane");
+    }else if(origin.reader.tabID)win.Zotero_Tabs.select(origin.reader.tabID);
+    win.focus();
+    const target=origin.libraryID?S.openLibrary(win):S.panel(origin.reader);
+    if(target.view.state().session!==session && !S.store.select(origin.key,session.id))
+      throw Error("原会话已移除。");
+    target.view.render();
+    target.root.querySelector(".zs-input")?.focus();
+  };
+  S.lab.open(ctx,"focus",ctx!==origin?{back}:{});
+}
+S.focus={questions,invoke,openDocument};
 S.lab.register({id:"focus",title:"专注阅读",icon:"page",visible:ctx=>!!ctx.reader,mount,invoke,tools:[{
   name:"focus",description:"当前阅读器专注阅读。status 查当前段、问题和候选。previous、next 切换，pick 用 id 选择段。save 用 text 保存位置和问题，resume 可指定同论文的附件键 attachment 继续。brief、split、context 按需概括、拆解、梳理邻段，会调用对话模型。stop 停止。note 仅生成笔记预览。",
   inputSchema:{type:"object",properties:{action:{type:"string",enum:["status","next","previous","pick","save","resume","brief","split","context","stop","note"]},

@@ -942,7 +942,6 @@
       agentBtn.onclick=()=>{
         closePopups();
         for(const command of S.agents.commands()){
-          if(library && command.name==="旁注")continue;
           const prefix="/"+command.name+" ";
           contextMenu.append(menuItem(prefix+" · "+S.agents.label(command.agent),command.hint,()=>{
             closePopups();
@@ -963,8 +962,8 @@
         };
         handler("全文翻译","translate",()=>act("command","翻译"));
         handler("迁移批注与笔记","migration",()=>act("command","迁移"));
-        if(!library)handler("段落旁注","note",()=>act("command","旁注"));
-        else {
+        handler("段落旁注","note",()=>act("command","旁注"));
+        if(library){
           handler("批量标记","tag",()=>act("choice",{kind:"tag"}));
           handler("加入分类","folder",()=>act("choice",{kind:"folder"}));
           handler("在 Zotero 核对重复条目","search",()=>act("choice",{kind:"duplicates"}));

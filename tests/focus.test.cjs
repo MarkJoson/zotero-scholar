@@ -182,3 +182,20 @@ test("aborting an outer research tool cancels the independent summary",async()=>
   await f.call("brief");
   assert.equal(f.generated.length,2);
 });
+test("explicit focus opens the resolved attachment and returns to the originating library conversation",async()=>{
+  const calls=[],session={id:"conversation"},ctx={key:"library:5",libraryID:5,
+    win:{ZoteroPane:{getSelectedLibraryIDs:()=>[5]},Zotero_Tabs:{select:tab=>calls.push(tab)},focus(){}}};
+  const ref={attachmentKey:"CHINESE2",libraryID:5};
+  const panel={item:{key:"CHINESE2"}},reader={itemID:13};
+  let options;
+  const S={lab:{register(){},open(target,id,args){assert.equal(target,panel);assert.equal(id,"focus");options=args;}},
+    panel:r=>{assert.equal(r,reader);return panel;},
+    documents:{open:r=>{assert.equal(r,ref);return {item:{id:13}};}},
+    openLibrary:()=>({view:{state:()=>({session:{id:"another"}}),render(){}},root:{querySelector:()=>null}}),
+    store:{select:(key,id)=>calls.push(key,id)}};
+  new Function("Scholar","Zotero",code)(S,{Reader:{open:async id=>{calls.push(id);return reader;}}});
+  await S.focus.openDocument(ref,ctx,session);
+  assert.deepEqual(calls,[13]);
+  options.back();
+  assert.deepEqual(calls,[13,"zotero-pane","library:5","conversation"]);
+});

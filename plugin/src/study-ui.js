@@ -28,10 +28,13 @@ const style=`
 .zs-work-head,.zs-work-actions,.zs-work-check,.zs-work-line{display:flex;align-items:center;gap:6px}
 .zs-task-form:empty{display:none}
 .zs-task-form{min-height:0;max-height:42%;overflow:auto;margin:0 12px 5px;scrollbar-width:thin}
-.zs-task-form:not(:empty)+.zs-task-strip{display:none}
+.zs-task-form:not(:empty):not(:has([data-waiting]))+.zs-task-strip{display:none}
 .zs-shell:has(.zs-task-form:not(:empty)) .zs-empty{display:none}
 .zs-task-form :is(.zs-plan,.zs-choice-card,.zs-arxiv-card){margin:0}
 .zs-task-form .zs-work-body{max-height:none}
+.zs-page-range{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:6px}
+.zs-page-range[hidden]{display:none}
+.zs-document-label{color:var(--zs-accent-ink);font-weight:500}
 .zs-task-form .zs-work-actions{background:var(--zs-panel);position:sticky;bottom:0}
 .zs-task-form .zs-work{overflow:visible}
 .zs-study-message,.zs-plan{margin:4px 0 18px;min-width:0}
@@ -152,50 +155,63 @@ S.studyDock=ctx=>{
   const chat=root.querySelector(".zs-chat"),form=root.querySelector(".zs-task-form");
   const css=el("style","",style+S.taskDock.css);
   root.append(css);
-  let currentSession,planNode;
+  let currentSession,planNode,documentPlan;
   const slots=new Map();
   const strip=S.taskDock.mount(ctx,{chat,el,sym,button,reveal});
   function dispose(slot){
     slots.delete(slot.message);
   }
-  function clearPlan(){
-    planNode?.remove();planNode=null;
+  function unmountPlan(){
+    planNode?.remove();planNode=null;documentPlan=null;
   }
-  function reveal(id){
+  function clearPlan(){
+    const pending=documentPlan;
+    unmountPlan();
+    if(pending && currentSession?.documentPlan===pending){
+      S.documentWork?.dismiss(currentSession,pending);
+      if(currentSession.documentPlan===pending)delete currentSession.documentPlan;
+      S.store.touch({session:currentSession});
+      S.conversations?.publish(ctx.key);
+    }
+  }
+  function reveal(id,expand=false){
     const slot=[...slots.values()].find(s=>s.message.study.id===id);
     if(!slot)return;
-    strip.focus(id);
+    strip.focus(id,expand);
     if(slot.collapsed){slot.collapsed=false;paint(slot);}
     slot.root.scrollIntoView({block:"nearest"});
   }
-  function showPlan(kind,initial){
+  function showPlan(kind,initial,prompt=false){
     if(currentSession?.choicePlan || currentSession?.arxivPlan){
       delete currentSession.choicePlan;
       delete currentSession.arxivPlan;
       S.conversations?.publish();
     }
-    const view=ctx.reader?._internalReader;
-    const page=(view?._lastView || view?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
+    const page=S.readingPage(ctx);
     const parent=initial?.parent || ctx.parent;
-    clearPlan();
+    unmountPlan();
+    if(prompt)documentPlan=initial;
     const plan={kind,selection:ctx.selection && {...ctx.selection},parent,arxiv:kind==="full" && (initial?.arxiv || S.arxivID(parent)),page,initial};
     planNode=el("article","zs-plan");planNode.dataset.kind=kind;form.append(planNode);
     paint({root:planNode,plan});
-    planNode.querySelector("select,input")?.focus();
+    if(!prompt)planNode.querySelector("select,input")?.focus();
   }
   function open(kind,initial){
     const entry=[...slots.values()].reverse().find(s=>s.message.study.kind===kind &&
       (!initial || s.message.study.parent===initial.parent?.key));
-    if(entry && !initial && !(kind==="margin" && ctx.selection) && (kind!=="full" || entry.job?.running))
+    if(entry && !initial && kind!=="margin" && (kind!=="full" || entry.job?.running))
       return reveal(entry.message.study.id);
     showPlan(kind,initial);
   }
   function sync(session,nodes){
     if(currentSession!==session){
       currentSession=session;
-      clearPlan();
+      unmountPlan();
       for(const slot of slots.values())dispose(slot);
     }
+    const pending=!session.archived && !session.choicePlan && !session.arxivPlan && session.documentPlan;
+    if(documentPlan && documentPlan!==pending)unmountPlan();
+    if(pending && !planNode)showPlan("margin",pending,true);
     for(const slot of slots.values()){
       if(slot.root.parentNode!==chat){dispose(slot);}
     }
@@ -204,7 +220,10 @@ S.studyDock=ctx=>{
       const live=S.studyJob(message);
       let slot=slots.get(message);
       if(slot && slot.root===nodes[i].root){
-        if(slot.job===live && slot.result===message.study.result && slot.error===message.study.error && slot.status===message.study.status)return;
+        const changed=S.tasks.versionChange(message.study)?.attachmentKey;
+        if(slot.job===live && slot.result===message.study.result && slot.error===message.study.error &&
+           slot.status===message.study.status && slot.changed===changed)return;
+        slot.changed=changed;
         slot.error=message.study.error;slot.status=message.study.status;
         slot.job=live;slot.result=message.study.result;
         paint(slot);return;
@@ -325,58 +344,191 @@ S.studyDock=ctx=>{
       from.onchange=to.onchange=sync;
       fill(source?.key,target?.key);
     }
+    function documentForm({initial={},selection,page},cfg){
+      const owner=currentSession;
+      const focus=initial.action==="focus";
+      let resolved=initial.resolution || S.documents.resolve(ctx,owner,{scope:"all"});
+      const box=el("div","zs-work-card"),hint=el("small");
+      hint.setAttribute("role","status");
+      if(resolved.message)box.append(el("div","zs-task-tip",resolved.message));
+      body.append(box);
+      const upstream=resolved.job && S.store.taskEntry(resolved.job,ctx.key);
+      if(upstream){
+        const info=upstream.message.study;
+        action("查看翻译任务","history",async()=>{
+          await ctx.view.act("openStudy",upstream);
+          ctx.study.reveal(info.id,true);
+        });
+        if(initial.request?.original && info.arxiv){
+          action("添加原文","import",async()=>{
+            const parent=Zotero.Items.getByLibraryAndKey(info.library,info.parent);
+            await S.importRecord({id:info.arxiv},parent,true);
+            if(planNode!==slot.root)return;
+            initial.resolution=S.documents.resolve(ctx,owner,initial.request);
+            showPlan("margin",initial,!!documentPlan);
+          },false,"正在添加");
+        }
+      }
+      if(resolved.kind==="waiting"){
+        slot.root.dataset.waiting="";
+        if(upstream)box.append(el("strong","",upstream.message.study.title));
+        if(initial.instructions)box.append(el("small","",initial.instructions));
+        if(!documentPlan && resolved.job){
+          const instruction=requirements(box,"旁注要求");
+          action("入库后生成全文旁注","note",async()=>{
+            const result=await S.plans.create(ctx,owner,{template:"paper.margin",
+              target:{scope:"all",job:resolved.job},instructions:instruction.value.trim()},{panel:true});
+            if(!result.pending && slot.root===planNode)clearPlan();
+          },true,"正在提交");
+        }
+        return;
+      }
+      if(resolved.kind==="unavailable" && !ctx.reader && ["selected","page"].includes(initial.scope)){
+        resolved=S.documents.resolve(ctx,owner,{...initial.request,scope:"all"});
+      }
+      const chosen=resolved.kind==="ready"?resolved.ref:null;
+      const choices=new Map((resolved.candidates || []).map(ref=>[ref.attachmentKey,ref]));
+      if(chosen)choices.set(chosen.attachmentKey,chosen);
+      if(!choices.size){
+        box.append(el("small","","请在文库中选中含 PDF 的文献，再选择目标。"));
+        if(ctx.libraryID)action("使用文库所选","refresh",()=>{
+          const selected=S.targets(ctx);
+          const resolution=S.documents.resolve(ctx,{messages:[]},{scope:"all"},{selected,libraryID:ctx.libraryID});
+          if(documentPlan)documentPlan.resolution=resolution;
+          showPlan("margin",documentPlan || {...initial,resolution},!!documentPlan);
+        });
+        return;
+      }
+      const name=ref=>[ref.label,ref.adopted && "已采用",ref.title,ref.attachmentKey].filter(Boolean).join(" · ");
+      const heading=el("div","zs-document-label");
+      box.append(heading);
+      const samePDF=ref=>ctx.item && ref?.attachmentKey===ctx.item.key;
+      const interactive=samePDF(chosen);
+      const ranges=[...(interactive && selection?[["selected","选中文字所在的段落"]]:[]),
+        ...(interactive && page?[["page","当前页 · 第 "+page+" 页"]]:[]),
+        ["all","全文 · 逐段生成"],["range","指定 PDF 页码"]];
+      const scope=!focus && select(box,"生成范围",ranges);
+      const picker=choices.size>1 || !chosen ? select(box,"目标 PDF",
+        [...(chosen?[]:[["","请选择目标 PDF"]]),...Array.from(choices,([key,ref])=>[key,name(ref)])]) : null;
+      if(picker)picker.value=chosen?.attachmentKey || "";
+      const current=()=>picker?choices.get(picker.value):chosen;
+      let range,from,to,instruction;
+      if(!focus){
+        range=el("div","zs-page-range");
+        const input=(label,value)=>{
+          const n=el("input","zs-choice-input");n.type="number";n.min="1";n.placeholder=label;n.value=value || "";
+          n.setAttribute("aria-label",label);return n;
+        };
+        from=input("起始页",initial.pageFrom);to=input("结束页",initial.pageTo);
+        range.append(from,el("span","","至"),to);
+        box.append(range);
+        if(initial.scope)scope.value=ranges.some(([v])=>v===initial.scope)?initial.scope:"range";
+        if(!interactive && ["selected","page"].includes(initial.scope)){
+          action("打开 PDF","page",()=>{
+            if(!current())throw Error("请选择目标 PDF。");
+            return Zotero.Reader.open(S.documents.open(current()).item.id);
+          });
+        }
+        instruction=requirements(box,"旁注要求",initial.instructions);
+        const provider=cfg.managed?"OpenCode":"对话";
+        box.append(el("small","",provider+" · "+(cfg.managed?.model || cfg.model || "尚未配置模型")+" · 先生成预览，确认后写入页边，空间不足时保留为便签。"));
+        action("模型设置","settings",()=>S.settings(win,"models"));
+      }
+      box.append(hint);
+      const submit=action(focus?"进入专注阅读":"生成预览",focus?"page":"note",async()=>{
+        const ref=current();
+        if(!ref)return;
+        try{
+          if(focus)await S.focus.openDocument(ref,ctx,owner);
+          else{
+            const target={scope:scope.value,attachmentKey:ref.attachmentKey};
+            if(scope.value==="range"){
+              target.pageFrom=Number(from.value);target.pageTo=Number(to.value);
+              if(!Number.isSafeInteger(target.pageFrom) || target.pageFrom<1 ||
+                 !Number.isSafeInteger(target.pageTo) || target.pageTo<target.pageFrom){
+                hint.textContent="请输入有效的起始页和结束页，第一页填 1。";return;
+              }
+            }
+            if(ref===chosen && ref.followAdopted && ref.taskId && ["all","range"].includes(scope.value)){
+              if(!S.documents.isCurrent(ref)){
+                const resolution=S.documents.resolve(ctx,owner,{job:ref.taskId,scope:scope.value});
+                const values={scope:scope.value,pageFrom:target.pageFrom,pageTo:target.pageTo,
+                  instructions:instruction.value,resolution:{...resolution,message:"采用版本已变化，请核对目标。"}};
+                showPlan("margin",Object.assign(initial,values),!!documentPlan);
+                return;
+              }
+              delete target.attachmentKey;
+              target.job=ref.taskId;
+            }
+            const receipt=await S.plans.create(ctx,owner,{template:"paper.margin",target,
+              instructions:instruction.value.trim(),requestId:initial.requestId},{panel:true,page,source:selection});
+            if(receipt?.error)throw Error(receipt.error);
+            if(receipt?.pending)return;
+          }
+          if(owner===currentSession && slot.root===planNode)clearPlan();
+        }catch(error){hint.textContent=error.message;}
+      },true,focus?"打开中":"正在提交");
+      function sync(){
+        const ref=current();
+        heading.textContent=ref?name(ref):"";
+        submit.disabled=!ref;
+        if(scope){
+          for(const option of scope.options){
+            if(option.value!=="page" && option.value!=="selected")continue;
+            option.disabled=!samePDF(ref);
+            if(option.selected && option.disabled)scope.value="range";
+          }
+          range.hidden=scope.value!=="range";
+        }
+        hint.textContent="";
+      }
+      if(picker)picker.onchange=sync;
+      if(scope)scope.onchange=sync;
+      sync();
+    }
     function setup(){
       const {kind,selection,parent,arxiv,page,initial}=setupPlan;
       const cfg=S.config();
       if(kind==="migration")return choosePair(initial?.migration);
+      if(kind==="margin")return documentForm(setupPlan,cfg);
       body.append(el("strong","",parent.getField("title")));
       const box=el("div","zs-work-card");
       body.append(box);
-      let picker,model,help,repair,ocr;
+      let repair;
       const attachments=new Map();
-      if(kind==="margin"){
-        picker=select(box,"生成范围",[...(selection?[["selected","选中文字所在的段落"]]:[]),
-          ["page","当前页"+(page?" · 第 "+page+" 页":"")],["all","全文 · 逐段生成"]]);
-        model=cfg.managed?.model || cfg.model;
-        help=(cfg.managed?"OpenCode 查阅所选范围，自主选择段落与重点。":"向对话模型发送所选范围的段落，生成简短中文旁注。")+"确认后优先写在页边，空间不足时保留为便签。";
-      }else{
-        for(const pdf of Zotero.Items.get(parent.getAttachments())){
-          if(!pdf.deleted && pdf.id!==ctx.item?.id && pdf.isPDFAttachment?.() && !pdf.getField("title").startsWith("中文译文 · "))
-            attachments.set("attachment:"+pdf.key,pdf);
-        }
-        picker=select(box,"翻译方式",[...(arxiv?[["tex","arXiv "+arxiv+" · 保留原稿版式"]]:[]),
-          ...(initial?[]:[["current","当前 PDF · "+ctx.item?.key+" · 文字重排"]]),...(arxiv?[["pdf","arXiv "+arxiv+" · 文字重排"]]:[]),
-          ...Array.from(attachments,([key,pdf])=>[key,(pdf.getField("title") || pdf.attachmentFilename)+" · "+pdf.key+" · 文字重排"]),
-          ["local","本地 TeX 工程 · 保留原稿版式"]]);
-        if(!initial && ctx.item && !/^https?:\/\/(?:www\.)?arxiv\.org\/pdf\//i.test(ctx.item.getField("url")) &&
-           !ctx.item.getField("title").startsWith("中文译文 · "))picker.value="current";
-        const ocrLabel=el("label","zs-work-check","本机 OCR · 对文字过少的页面尝试英文识别（需 Tesseract）");
-        ocr=el("input");ocr.type="checkbox";ocrLabel.prepend(ocr);box.append(ocrLabel);
-        if(cfg.managed){
-          const label=el("label","zs-work-check","自动修复编译失败、正文漏译、引用和明显的排版问题");
-          repair=el("input");repair.type="checkbox";repair.checked=true;
-          label.prepend(repair);box.append(label);
-          picker.onchange=()=>{label.hidden=!["tex","local"].includes(picker.value);};picker.onchange();
-        }
-        model=cfg.fullModel;
-        const info=el("small");
-        const explain=()=>{
-          ocrLabel.hidden=["tex","local"].includes(picker.value);
-          info.textContent=picker.value==="local"?
-          "点击翻译后选择 .tar.gz、.tar、.zip 工程或独立 .tex 文件。只处理所选副本，译段会发送给翻译模型。":
-          picker.value==="tex"?
-          "只下载 LaTeX 源码。翻译正文和图表标题，保留表格内容、图内文字、公式、定义和定理原文。用本地编译稿核对排版。":
-          "文字重排会改变版式。识别到图表标题的页面附原页缩略图。请核对双栏、公式和逐页报告。";};
-        picker.addEventListener("change",explain);explain();box.append(info);
-        help="确认后将在新会话中翻译。";
+      for(const pdf of Zotero.Items.get(parent.getAttachments())){
+        if(!pdf.deleted && pdf.id!==ctx.item?.id && pdf.isPDFAttachment?.() && !pdf.getField("title").startsWith("中文译文 · "))
+          attachments.set("attachment:"+pdf.key,pdf);
       }
-      const instruction=requirements(box,kind==="full"?"翻译要求":"旁注要求");
-      const name=kind==="full"?"全文翻译":cfg.managed?"OpenCode":"对话";
-      box.append(el("small","",name+" · "+(model || "尚未配置模型")));
-      body.append(el("small","",help));
+      const picker=select(box,"翻译方式",[...(arxiv?[["tex","arXiv "+arxiv+" · 保留原稿版式"]]:[]),
+        ...(initial?[]:[["current","当前 PDF · "+ctx.item?.key+" · 文字重排"]]),...(arxiv?[["pdf","arXiv "+arxiv+" · 文字重排"]]:[]),
+        ...Array.from(attachments,([key,pdf])=>[key,(pdf.getField("title") || pdf.attachmentFilename)+" · "+pdf.key+" · 文字重排"]),
+        ["local","本地 TeX 工程 · 保留原稿版式"]]);
+      if(!initial && ctx.item && !/^https?:\/\/(?:www\.)?arxiv\.org\/pdf\//i.test(ctx.item.getField("url")) &&
+         !ctx.item.getField("title").startsWith("中文译文 · "))picker.value="current";
+      const ocrLabel=el("label","zs-work-check","本机 OCR · 对文字过少的页面尝试英文识别（需 Tesseract）");
+      const ocr=el("input");ocr.type="checkbox";ocrLabel.prepend(ocr);box.append(ocrLabel);
+      if(cfg.managed){
+        const label=el("label","zs-work-check","自动修复编译失败、正文漏译、引用和明显的排版问题");
+        repair=el("input");repair.type="checkbox";repair.checked=true;
+        label.prepend(repair);box.append(label);
+        picker.onchange=()=>{label.hidden=!["tex","local"].includes(picker.value);};picker.onchange();
+      }
+      const info=el("small");
+      const explain=()=>{
+        ocrLabel.hidden=["tex","local"].includes(picker.value);
+        info.textContent=picker.value==="local"?
+        "点击翻译后选择 .tar.gz、.tar、.zip 工程或独立 .tex 文件。只处理所选副本，译段会发送给翻译模型。":
+        picker.value==="tex"?
+        "只下载 LaTeX 源码。翻译正文和图表标题，保留表格内容、图内文字、公式、定义和定理原文。用本地编译稿核对排版。":
+        "文字重排会改变版式。识别到图表标题的页面附原页缩略图。请核对双栏、公式和逐页报告。";};
+      picker.addEventListener("change",explain);explain();box.append(info);
+      const instruction=requirements(box,"翻译要求");
+      box.append(el("small","","全文翻译 · "+(cfg.fullModel || "尚未配置模型")));
+      body.append(el("small","","确认后将在新会话中翻译。"));
       const setupButton=button("模型设置","settings",()=>S.settings(win,"models"));
       body.append(setupButton);
-      action(kind==="full"?"翻译并入库":"生成预览",icons[kind],async()=>{
+      action("翻译并入库",icons[kind],async()=>{
         const value=picker.value;
         const session=currentSession;
         const selected=attachments.get(value);
@@ -385,16 +537,16 @@ S.studyDock=ctx=>{
         if(value==="local" && (!local || session!==currentSession || !picker.isConnected))return;
         const opts={instruction:instruction.value.trim(),repair:value==="tex" && !!repair?.checked,
           choice:picker.selectedOptions[0].textContent+(value==="tex" && repair?(repair.checked?" · 自动修复":" · 不自动修复"):""),
-          mode:value,arxiv:kind==="full" && value!=="current"?arxiv:null};
+          mode:value,arxiv:value!=="current"?arxiv:null};
         const forContext=initial?{...ctx,parent,title:parent.getField("title")}:ctx;
         if(selected)Object.assign(opts,{mode:"current",arxiv:null});
         if(local){
           Object.assign(opts,{mode:"tex",arxiv:null,repair:!!repair?.checked,choice:"本地 TeX · "+local.name});
         }else if(ocr && value!=="tex")opts.ocr=ocr.checked;
         const {instruction:instructions,...options}=opts;
-        const target=kind==="full"?{...options,paperKey:parent.key}:{scope:value,choice:opts.choice};
+        const target={...options,paperKey:parent.key};
         await S.plans.create({...forContext,item:local?.item || selected || forContext.item},session,
-          {template:kind==="full"?"paper.translate":"paper.margin",instructions,target},{panel:true,page,source:selection});
+          {template:"paper.translate",instructions,target},{panel:true,page,source:selection});
         clearPlan();
       },true,"正在提交");
     }
@@ -405,7 +557,22 @@ S.studyDock=ctx=>{
       const choices=cards.filter(c=>!c.item && !c.duplicate && (c.p || c.note));
       let n=choices.filter(c=>c.checked).length;
       const commit=action("写入 "+n+" 条","check",()=>S.changeMarks(job,false),true);
-      const sync=()=>{commit.textContent="写入 "+n+" 条";commit.disabled=job.saving || !n;};
+      const changed=S.tasks.versionChange(info);
+      if(changed && choices.length){
+        const panel=el("div","zs-work-card");
+        panel.append(el("strong","","当前采用 "+changed.label+"，预览仍属于 "+info.document.label),
+          el("small","","保留原版无需重新生成。为新版生成旁注将另计费用。"),
+          button("保留 "+info.document.label,"check",()=>S.tasks.keepVersion(message)),
+          button("按 "+changed.label+" 重新生成","refresh",async()=>{
+            const target={scope:info.scope,job:changed.taskId,pageFrom:info.pageFrom,pageTo:info.pageTo};
+            if(!S.documents.isCurrent({...changed,followAdopted:true})){
+              render();return;
+            }
+            await S.plans.create(ctx,currentSession,{template:"paper.margin",target,instructions:info.instruction},{panel:true});
+          },"","正在提交"));
+        body.append(panel);
+      }
+      const sync=()=>{commit.textContent="写入 "+n+" 条";commit.disabled=job.saving || !n || !!changed;};
       sync();
       if(!choices.length)commit.remove();
       if(saved){
@@ -431,7 +598,8 @@ S.studyDock=ctx=>{
         const page=card.p?"第 "+(card.p.pageIndex+1)+" 页":"未定位";
         const title=card.note?"笔记 · "+card.title:card.source?
           "#"+card.number+" · "+(card.source.annotationPageLabel?"第 "+card.source.annotationPageLabel+" 页 → ":"")+(card.duplicate?"已有批注":page):(card.number?"#"+card.number+" · ":"")+page;
-        const label=el("label","zs-work-check",title+(card.decision==="skip"?" · 已跳过":card.decision==="review"?" · 请核对":"")+(card.item?" · 已保存":card.duplicate && !card.source?" · 已有":""));
+        const savedAs=job.kind==="margin" && card.item?.annotationType==="note"?"已保存为便签":"已保存";
+        const label=el("label","zs-work-check",title+(card.decision==="skip"?" · 已跳过":card.decision==="review"?" · 请核对":"")+(card.item?" · "+savedAs:card.duplicate && !card.source?" · 已有":""));
         if(!card.item && !card.duplicate && (card.note || card.p)){
           const input=el("input");input.type="checkbox";input.checked=card.checked;
           input.disabled=job.saving;
@@ -440,8 +608,12 @@ S.studyDock=ctx=>{
         }else label.prepend(sym(card.item || card.duplicate?"check":"page"));
         const line=el("div","zs-work-line");line.style.justifyContent="space-between";
         line.append(label);
-        if(card.p)line.append(button("定位","page",()=>Zotero.Reader.open(job.target.id,
-          {pageIndex:card.p.pageIndex,...(card.item?{annotationID:card.item.key}:{})}),"","定位中"));
+        if(card.p)line.append(button("定位","page",()=>{
+          const {pageIndex,rects}=card.p;
+          const location=card.item?{annotationID:card.item.key,pageIndex}:
+            rects?.length?{position:{pageIndex,rects}}:{pageIndex};
+          return Zotero.Reader.open(job.target.id,location);
+        },"","定位中"));
         if(job.kind==="migration" && card.source && !card.item && !card.duplicate)
           line.append(button("重定位","edit",()=>ctx.view.act("command",{name:"重定位",message,number:card.number})));
         box.append(line);
@@ -470,9 +642,9 @@ S.studyDock=ctx=>{
         p.visual?"含图表题注":null,p.sparse?"文字较少":null,p.ocr].filter(Boolean).join(" · ")));
       body.append(report);
     }
-    head.append(sym(icons[mode]),el("strong","",labels[mode]));
+    head.append(sym(icons[mode]),el("strong","",setupPlan?.initial?.action==="focus"?"专注阅读":labels[mode]));
     if(setupPlan){
-      head.append(button("取消","close",clearPlan));
+      head.append(button(documentPlan?.resolution?.kind==="waiting"?"取消等待":"取消","close",clearPlan));
       setup();return;
     }
     const omissions=info.untranslated ?? !!info.samples?.inline_fallback;
@@ -480,16 +652,14 @@ S.studyDock=ctx=>{
     const toggle=button(slot.collapsed?"展开":"收起","chevron",()=>{slot.collapsed=!slot.collapsed;render();});
     toggle.setAttribute("aria-expanded",String(!slot.collapsed));
 
-    if(mode!=="margin"){
-      const copy=button("","copy",()=>{
-        Zotero.Utilities.Internal.copyTextToClipboard(S.reportText(message));
-        copy.replaceChildren(sym("check"),"已复制");
-        win.setTimeout(()=>copy.replaceChildren(sym("copy")),1300);
-      },"zs-report-copy");
-      copy.title=mode==="migration"?"复制迁移报告":"复制完整翻译报告";
-      copy.setAttribute("aria-label",copy.title);
-      head.append(copy);
-    }
+    const copy=button("","copy",()=>{
+      Zotero.Utilities.Internal.copyTextToClipboard(S.reportText(message));
+      copy.replaceChildren(sym("check"),"已复制");
+      win.setTimeout(()=>copy.replaceChildren(sym("copy")),1300);
+    },"zs-report-copy");
+    copy.title=mode==="migration"?"复制迁移报告":mode==="margin"?"复制旁注报告":"复制完整翻译报告";
+    copy.setAttribute("aria-label",copy.title);
+    head.append(copy);
     head.append(toggle);
     const planLink=button("计划","summarize",()=>strip.focus(info.id,true));
     planLink.title="在输入框上方查看计划";
@@ -515,7 +685,11 @@ S.studyDock=ctx=>{
     }else{
       const title=el("strong","",info.title);title.title=info.title;body.append(title);
     }
-    if(info.choice)body.append(el("small","","用户选择 · "+info.choice+(info.instruction?" · "+info.instruction:"")));
+    if(mode==="margin"){
+      body.append(el("div","zs-document-label",S.taskDock.marginLabel(info)));
+      if(info.instruction)body.append(el("small","",info.instruction));
+      if(info.marginStats)body.append(el("small","",S.taskDock.marginProgress(info)));
+    }else if(info.choice)body.append(el("small","","用户选择 · "+info.choice+(info.instruction?" · "+info.instruction:"")));
     const steps=info.stages;
     const canAct=!S.studyBusy(message) && !info.forkOwner && !currentSession.archived;
     const retryAt=(stage,options)=>S.retryStudy(ctx,currentSession,message,stage,options);
@@ -613,7 +787,9 @@ S.studyDock=ctx=>{
       body.append(el("small","","可在本机试排。分页改善后另存修订 PDF，已有附件和批注保留。"));
       action("关闭双栏平衡并试排","page",()=>S.recompile(ctx,info,"",true,true));
     }
-    const restart=()=>showPlan(mode,mode==="migration"?null:ctx.libraryID?{parent,arxiv:info.arxiv}:null);
+    const restart=()=>showPlan(mode,mode==="migration"?null:mode==="margin"?
+      {resolution:S.documents.resolve(ctx,currentSession,{attachmentKey:info.item}),scope:info.scope,
+        pageFrom:info.pageFrom,pageTo:info.pageTo,instructions:info.instruction}:ctx.libraryID?{parent,arxiv:info.arxiv}:null);
     const retry=()=>S.retryStudy(ctx,currentSession,message);
     if(info.status==="待采用"){
       body.append(el("div","zs-diagnosis","修订稿已生成，打开计划查看与已采用版的差异。"));
@@ -776,13 +952,13 @@ S.studyDock=ctx=>{
       if(job.cards)review(job);
       if(job.result)action("打开中文 PDF","page",()=>Zotero.Reader.open(job.result.id),true,"打开中");
   }
-  const dockAPI={open,configure:showPlan,clearPlan,sync,refresh,reveal,
+  const dockAPI={open,configure:showPlan,clearPlan:unmountPlan,sync,refresh,reveal,
     taskId:strip.current,
     templates:()=>S.templateUI.open(ctx,currentSession),
     dismiss(kind,session){if(currentSession===session && planNode?.dataset.kind===kind)clearPlan();},
     destroy(){
     for(const slot of slots.values())dispose(slot);
-    unsubscribe();strip.destroy();clearPlan();css.remove();
+    unsubscribe();strip.destroy();unmountPlan();css.remove();
   }};
   const unsubscribe=S.tasks.subscribe(refresh);
   return dockAPI;
