@@ -27,14 +27,14 @@ test("arXiv 版本、旧编号、非法来源", () => {
   for (const bad of ['https://example.org/abs/1706.03762','1706.03762v0','../../x','123']) assert.throws(()=>s.parseArxiv(bad))
 })
 test("禁止 URL 夹带密钥、非 HTTPS 远端、远端 OpenCode", () => {
-  const s = load('settings')
+  const s = load('config')
   for (const bad of ['https://key@example.com','https://example.com/v1?key=x','http://example.com','file:///tmp/a'])
     assert.throws(()=>s.endpoint(bad))
   assert.equal(s.endpoint('http://127.0.0.1:1234/v1/'),'http://127.0.0.1:1234/v1')
   assert.throws(()=>s.endpoint('https://example.com',true))
 })
 test("快译隔离、服务绑定、分叉和不同论文的并行会话", async () => {
-  const s = load('settings','controller','store')
+  const s = load('config','controller','store')
   await s.store.init('memory')
   s.mount = () => ({render(){},destroy(){}})
   const errors = [], calls = []
@@ -252,7 +252,7 @@ test("文库命令仅解析允许的操作，拒绝无参数或多行命令",asy
 })
 
 test("公共项目隔离文库，模型提议绑定发送时的选择，离线操作不进入提示词",async()=>{
-  const s=load("settings","catalog","controller","store")
+  const s=load("config","catalog","controller","store")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.config=()=>({managed:{id:"one",url:"https://example.test/v1",model:"test"}})
@@ -282,7 +282,7 @@ test("公共项目隔离文库，模型提议绑定发送时的选择，离线�
 })
 
 test("从 OpenAI 兼容接入点获取模型并去重",async()=>{
-  const s=load("settings")
+  const s=load("config")
   const data={
     "/v1/models":{data:[{id:"b"},{id:"a"},{id:"a"}]},
   }
@@ -296,7 +296,7 @@ test("从 OpenAI 兼容接入点获取模型并去重",async()=>{
 })
 
 test("OpenCode protocols map to bundled SDKs and use corresponding model index authentication",async()=>{
-  const s=load("settings","managed")
+  const s=load("config","managed")
   for(const [protocol,npm] of [["chat","openai-compatible"],["responses","openai"],["anthropic","anthropic"]]){
     const url=protocol==="anthropic"?"https://api.test/":"https://api.test/v1/"
     const cfg=s.openCodeFile({url,model:"test",protocol,apiKey:"test-secret"})
@@ -318,7 +318,7 @@ test("OpenCode protocols map to bundled SDKs and use corresponding model index a
 test("0.1.1 升级保留对话与快译，忽略外部服务和密钥字段",()=>{
   const Scholar={core:require("./core.cjs")}
   const old={baseURL:"https://api.test/v1",model:"chat",translateURL:"https://t.test",translateModel:"t",ocURL:"http://localhost:4096",ocModel:"test/a"}
-  vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify({...old,apiKey:"legacy"})}}})
+  vm.runInNewContext(["credentials","config"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify({...old,apiKey:"legacy"})}}})
   const current=Scholar.config()
   assert.equal(current.model,"chat")
   assert.equal(current.translateModel,"t")
@@ -335,7 +335,7 @@ test("0.2.x 接入点新增全文翻译用途，移除外部服务并保留快�
     {id:"a",oc:false,url:"https://example.test/v1"},
     {id:"b",oc:true,url:"http://127.0.0.1:4096"}
   ],routes:{chat:{endpoint:"a",model:"direct"},translate:{endpoint:"a",model:"quick"},oc:{endpoint:"b",model:"old/model"}}}
-  vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
+  vm.runInNewContext(["credentials","config"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
   const old=Scholar.config()
   assert.equal(old.fullURL,"")
   assert.equal(old.translationConcurrency,16)
@@ -364,7 +364,7 @@ test("0.2.x 接入点新增全文翻译用途，移除外部服务并保留快�
 test("全文翻译并发数按整数读取，缺省或超出 1 到 16 时恢复默认值",()=>{
   const Scholar={core:require("./core.cjs")}
   const prefs={version:3,endpoints:[{id:"a",url:"https://example.test/v1"}],routes:{full:{endpoint:"a",model:"full"}}}
-  vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
+  vm.runInNewContext(["credentials","config"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
   prefs.translationConcurrency=4
   assert.equal(Scholar.config().translationConcurrency,16)
   prefs.translationConcurrency=2
@@ -384,7 +384,7 @@ test("全文翻译并发数按整数读取，缺省或超出 1 到 16 时恢复�
 })
 
 test("独立 OpenCode 配置仅写入所选模型，拒绝配置插值和凭据 URL",()=>{
-  const s=load("settings","managed")
+  const s=load("config","managed")
   const spec={url:"https://api.example.test/v1/",apiKey:"private-test-key",model:"org/agent"}
   const config=s.openCodeFile(spec)
   assert.equal(config.model,"scholar/org/agent")
@@ -398,7 +398,7 @@ test("独立 OpenCode 配置仅写入所选模型，拒绝配置插值和凭据 
 })
 
 test("OpenCode 偏好只影响新建会话和 OpenCode 请求，划词快译独立",async()=>{
-  const s=load("settings","controller","store","managed")
+  const s=load("config","controller","store","managed")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   const options={effort:"high",instructions:"推导请分步",auto:false,background:true,timeout:600}
@@ -433,7 +433,7 @@ test("OpenCode 偏好只影响新建会话和 OpenCode 请求，划词快译独�
 test("接入点配置升级采用默认偏好，忽略无效值和未支持的 OpenCode 字段",()=>{
   const Scholar={core:require("./core.cjs")}
   const prefs={version:3,endpoints:[{id:"a",name:"A",url:"https://example.test"}],routes:{oc:{endpoint:"a",model:"m"}}}
-  vm.runInNewContext(["credentials","settings"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
+  vm.runInNewContext(["credentials","config"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n"),{Scholar,Services:{prefs:{getStringPref:()=>JSON.stringify(prefs)}}})
   const defaults=Scholar.config().managed.options
   assert.deepEqual({...defaults},{effort:"default",timeout:180,auto:true,background:true,instructions:""})
   prefs.openCode={effort:"max",timeout:-10,instructions:[],permissions:"allow"}
@@ -457,7 +457,7 @@ test("文库数量问题、明确统计范围与模型建议",()=>{
 })
 
 test("等待和流式响应的状态跟随会话，停止后清理计时",async()=>{
-  const s=load("settings","controller","store")
+  const s=load("config","controller","store")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.config=()=>({baseURL:"https://test.invalid",model:"mock"})
@@ -523,7 +523,7 @@ for (const prior of [0,4]) test(`${prior ? '0.5.x' : '0.4.x'} OpenCode 续聊另
 })
 
 test("最后一条归档或删除后直接继续，未发送草稿不计入历史",async()=>{
-  const s=load("settings","catalog","controller","store")
+  const s=load("config","catalog","controller","store")
   s.mount=()=>({render(){},destroy(){}})
   s.alert=(_,error)=>assert.fail(error)
   s.config=()=>({managed:{id:"agent",url:"https://test.invalid",model:"demo"},openCode:{effort:"medium"}})
@@ -617,7 +617,7 @@ test("旧版空对话迁移成可发送草稿，历史和草稿分别恢复",asy
 })
 
 test("失败重试和重新回答复用原选段、保留草稿与旧答案，任务回执不发送给模型",async()=>{
-  const s=load("settings","controller","store")
+  const s=load("config","controller","store")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   const calls=[]
@@ -661,7 +661,7 @@ test("失败重试和重新回答复用原选段、保留草稿与旧答案，�
 })
 
 test("快译重试仍走快译服务，OpenCode 重答从原问题之前重建上下文",async()=>{
-  const s=load("settings","controller","store")
+  const s=load("config","controller","store")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.config=()=>({managed:{id:"oc",url:"https://remote.test",model:"oc"},translateURL:"https://translation.test",translateModel:"quick"})
@@ -730,7 +730,7 @@ test("OpenCode 失败读取本轮工具协议错误，保留具体原因",async(
 })
 
 test("translation conversation uses the latest report, text-only recovery and explicit repair instructions",async()=>{
-  const s=load("store","settings","agents","project","translation-agent","controller","tasks","study-ui")
+  const s=load("store","config","agents","project","translation-agent","controller","tasks","study-ui")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.alert=(_,m)=>{throw Error(m)}
@@ -781,7 +781,7 @@ test("a renamed model is distinguished from a missing route without exposing raw
 })
 
 test("重试较早回答时固定文献变化不污染原会话且不重放旧托管历史",async()=>{
-  const s=load("settings","catalog","controller","store","papers")
+  const s=load("config","catalog","controller","store","papers")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.config=()=>({managed:{id:"one",url:"https://example.test/v1",model:"test"}})
@@ -814,7 +814,7 @@ test("重试较早回答时固定文献变化不污染原会话且不重放旧�
   assert.deepEqual(errors,[])
 })
 test("更改固定文献后不向 OpenCode 重放此前的回答，重载保留资料列表",async()=>{
-  const s=load("settings","catalog","controller","store","papers")
+  const s=load("config","catalog","controller","store","papers")
   await s.store.init("memory")
   s.mount=()=>({render(){},destroy(){}})
   s.config=()=>({managed:{id:"one",url:"https://example.test/v1",model:"test"}})
@@ -859,7 +859,7 @@ function memoryFixture(S){
 }
 
 test("直连在等待意图期间忘记会重建首问，工具执行期间忘记不会再派发",async()=>{
-  const S=load("settings","controller","models","usage")
+  const S=load("config","controller","models","usage")
   const m=memoryFixture(S),session={id:"chat",backend:"chat",status:"idle",messages:[],title:"chat"}
   const seen=[],states=[]
   const ctx={key:"A",title:"paper",parent:{key:"P",libraryID:1},win:{AbortController,fetch:async(_,req)=>{
@@ -989,7 +989,7 @@ test("OpenCode 在记忆失效后撤销工具绑定，正在执行的工具结�
 })
 
 test("阅读器发起工具调用时按当前论文绑定翻译和旁注，不借用文库选择",async()=>{
-  const S=load("settings","agents","controller","store","plans")
+  const S=load("config","agents","controller","store","plans")
   S.core=require("./core.cjs")
   S.toolLabels={}
   new Function("Scholar",fs.readFileSync("plugin/src/plan-tools.js","utf8"))(S)

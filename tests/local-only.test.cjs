@@ -7,7 +7,7 @@ const vm = require("node:vm");
 
 const PREF = "extensions.zotero.scholar.config";
 const src = name => fs.readFileSync(path.join(__dirname, "..", "plugin", "src", name), "utf8");
-const code = src("settings.js");
+const code = src("config.js");
 
 function load(prefs) {
   const S = {core:require("./core.cjs")};
@@ -18,7 +18,7 @@ function load(prefs) {
   };
   ctx.globalThis = ctx;
   ctx.Scholar = S;
-  vm.runInNewContext(code, ctx, { filename: "settings.js" });
+  vm.runInNewContext(code, ctx, { filename: "config.js" });
   return S;
 }
 

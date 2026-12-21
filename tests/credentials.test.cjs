@@ -27,9 +27,16 @@ function fixture() {
       init(origin, form, realm, username, password) {Object.assign(this, {username,password})}
     })}
   }}
-  vm.runInNewContext(fs.readFileSync("plugin/src/credentials.js","utf8"),{Scholar,Services:{logins},Components})
+  Scholar.core=require("./core.cjs")
+  const prefs=new Map()
+  const services={logins,prefs:{
+    getStringPref:(key,def)=>prefs.get(key) ?? def,
+    setStringPref:(key,value)=>prefs.set(key,value)
+  }}
+  for(const module of ["credentials","config"])
+    vm.runInNewContext(fs.readFileSync("plugin/src/"+module+".js","utf8"),{Scholar,Services:services,Components})
   const endpoints = ["one","two"].map(id=>({id, url:"https://example.invalid/v1", keyUsed:true}))
-  return { ...Scholar.credentials, entries, logins, endpoints }
+  return { ...Scholar.credentials, entries, logins, endpoints, prefs, Scholar }
 }
 
 test("same URL, different endpoints and paths never borrow credentials", async()=>{
@@ -71,4 +78,29 @@ test("locked manager and stale settings cannot erase a newer credential",async()
   assert.equal(locked.unavailable,true)
   await assert.rejects(locked.save([],()=>{saved=true}),/解锁/)
   assert.equal(saved,false)
+})
+
+test("configuration commits preferences with secrets and rolls both back on concurrent edits", async()=>{
+  const {Scholar,prefs,logins,entries}=fixture()
+  const pref=Scholar.core.CONFIG_PREF
+  const first=Scholar.editConfig()
+  const ep=first.state.endpoints[0]
+  Object.assign(ep,{url:"https://example.invalid/v1",keyUsed:true})
+  first.values.set(ep.id,"fixture-secret")
+  await first.save(first.state)
+  assert.equal(entries.size,1)
+  assert.ok(!prefs.get(pref).includes("fixture-secret"))
+  const pending=Scholar.editConfig()
+  assert.equal(pending.values.get(ep.id),"fixture-secret")
+  pending.values.set(ep.id,"fixture-changed")
+  let unlock
+  logins.initializationPromise=new Promise(resolve=>{unlock=resolve})
+  const save=pending.save(pending.state)
+  const newer=JSON.stringify({...first.state,localOnly:true})
+  prefs.set(pref,newer)
+  unlock()
+  await assert.rejects(save)
+  assert.equal(prefs.get(pref),newer)
+  assert.equal(Scholar.editConfig().values.get(ep.id),"fixture-secret")
+  await assert.rejects(pending.save(pending.state),/其他窗口/)
 })

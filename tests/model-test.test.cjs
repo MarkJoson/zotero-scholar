@@ -1,6 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
 const S={core:require("./core.cjs")};
-for(const module of ["settings","models","translator"])
+for(const module of ["config","models","translator"])
   new Function("Scholar","Services",fs.readFileSync("plugin/src/"+module+".js","utf8"))(S,{prefs:{getStringPref:()=>"{}"}});
 const spec={model:"selected",url:"https://test.invalid/v1/",apiKey:"fake-test-key"};
 function fixture(role,respond,opts={}){

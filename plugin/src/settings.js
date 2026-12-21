@@ -1,91 +1,15 @@
 (function (S) {
   "use strict";
-  const pref = "extensions.zotero.scholar.config";
-  S.el = (doc, tag, text = "", css = "") => {
-    const el = doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
-    el.style.cssText = css;
-    el.textContent = text;
-    return el;
-  };
-  S.alert = (win, message) => Services.prompt.alert(win, "Scholar", String(message));
-  S.dialog = (win, title, label, build, submit, {cancellable=false}={}) => {
-    const doc = win.document;
-    const el = (...args) => S.el(doc, ...args);
-    const d = el("dialog", "", "color-scheme:light dark;color:CanvasText;background:Canvas;border:1px solid #8886;border-radius:14px;box-shadow:0 20px 60px #0003;padding:22px;width:min(470px,80vw);max-height:84vh;overflow:auto;font:14px/1.55 system-ui");
-    d.className = "scholar-modal";
-    const body = el("div");
-    const error = el("p", "", "color:#d65c48");
-    const bar = el("div", "", "display:flex;justify-content:flex-end;gap:8px;margin-top:16px");
-    const cancel = el("button", "取消");
-    const ok = el("button", label, "background:#146c64;color:white");
-    for (const btn of [cancel, ok]) btn.style.cssText += ";appearance:none;border:1px solid #8885;border-radius:7px;padding:6px 14px;cursor:pointer";
-    bar.append(cancel, ok);
-    d.append(el("h2", title, "margin:0 0 12px;font-size:18px"), body, error, bar,el("style",S.activityCSS));
-    const head=d.firstChild;
-    head.prepend(S.icon(doc,"logo",25));
-    head.style.cssText+=";display:flex;align-items:center;gap:9px";
-    ok.className="scholar-submit";
-    error.setAttribute("role","alert");
-    build(body, el, error);
-    doc.documentElement.append(d);
-    let request;
-    cancel.onclick = () => {request?.abort();d.close();};
-    d.onclose = () => {request?.abort();d.remove();};
-    d.oncancel = event => {
-      if(cancel.disabled)event.preventDefault();
-      else request?.abort();
-    };
-    ok.onclick = async () => {
-      if (ok.disabled) return;
-      cancel.disabled = !cancellable;
-      if(cancellable)request=new doc.defaultView.AbortController();
-      error.textContent = "";
-      const busy=S.busyButton(ok,"正在保存");
-      try {
-        await submit(busy.phase,request?.signal);
-        d.close();
-      } catch (e) {
-        if(!request?.signal.aborted)error.textContent = e.message || String(e);
-        cancel.disabled = false;
-      } finally {busy.finish();}
-    };
-    d.showModal();
-    return d;
-  };
-
-  function core() {
-    if (!S.core) throw new Error("Scholar 核心尚未加载。");
-    return S.core;
-  }
-  // Adapters for existing callers. Protocol, preference, credential and
-  // network policy live in plugin/core/config.ts and are reached via S.core.
-  S.access = {
-    localOnly: () => core().readLocalOnly(Services.prefs.getStringPref(pref, "{}")),
-    check(url, enabled = false) {
-      const local = !enabled && S.access.localOnly();
-      return core().checkAccess(url, local, enabled);
-    }
-  };
-  S.endpoint = (value, local = false) => core().endpoint(value, local);
-  S.ocProvider = (url, protocol = "chat") => core().ocProvider(url, protocol);
-  S.config = () => core().config(Services.prefs.getStringPref(pref, "{}"),
-    endpoints => S.credentials.read(endpoints));
-  S.indexModels = (win, ep, secret, signal) => core().indexModels({
-    network: win, endpoint: ep, apiKey: secret, signal,
-    localOnly: S.access.localOnly()
-  });
-
   S.settings = (win,initialTab="models",role) => {
     let commit;
-    const initialConfig=Services.prefs.getStringPref(pref,"{}");
-    const coreConfig=core();
-    const state=coreConfig.readPreferences(initialConfig), eps=state.endpoints, routes=state.routes;
+    const draft=S.editConfig();
+    const {state,values}=draft;
+    const coreConfig=S.core;
+    const eps=state.endpoints, routes=state.routes;
     const roles=coreConfig.roles, protocols=coreConfig.protocols;
     const defaultConcurrency=coreConfig.DEFAULT_CONCURRENCY;
     const concurrencyLevels=coreConfig.CONCURRENCY_LEVELS;
     const usageLimitMax=coreConfig.USAGE_LIMIT_MAX;
-    const credentials=S.credentials.edit(eps);
-    const {values}=credentials;
     const saved=new Map(values), edited=new Set(), pending=new Map(), statuses=new Map();
     let current=eps.find(ep=>ep.id===routes[role]?.endpoint) || eps[0], closed=false;
     const dialog = S.dialog(win,"Scholar 设置","保存设置",(body,el,error)=>{
@@ -226,7 +150,7 @@
       forget.append("清除");
       auth.append(key,forget,fetchModels);
       status.setAttribute("role","status");
-      if(credentials.unavailable)editor.append(hint("无法读取 Zotero 登录管理器，请解锁后重新打开设置。"));
+      if(draft.unavailable)editor.append(hint("无法读取 Zotero 登录管理器，请解锁后重新打开设置。"));
       function protocolField(parent,id,selected){
         const row=grid("104px minmax(0,1fr)");
         const select=control("select",id,"OpenCode 协议");
@@ -619,8 +543,6 @@
       }
       commit=()=>{
         clearError();
-        if(initialConfig!==Services.prefs.getStringPref(pref,"{}"))
-          throw Error("设置已在其他窗口更改，请重新打开设置。");
         const parseUsage=(input,label)=>{
           const raw=input.value.trim();
           if(!/^\d+$/.test(raw) || Number(raw)>usageLimitMax)
@@ -661,10 +583,10 @@
         }
         const openCode={effort:effort.value,timeout:Number(timeout.value),auto:auto.checked,
           background:oc.background,instructions:instructions.value.trim()};
-        const json=JSON.stringify({...state,endpoints,openCode,translationConcurrency:Number(concurrency.value),
-          localOnly:localOnly.checked,maxTranslationRequests,maxTranslationChars});
+        const next={...state,endpoints,openCode,translationConcurrency:Number(concurrency.value),
+          localOnly:localOnly.checked,maxTranslationRequests,maxTranslationChars};
         body.inert=true;
-        return credentials.save(endpoints,()=>Services.prefs.setStringPref(pref,json))
+        return draft.save(next)
           .then(()=>S.reconfigureManaged?.(S.config().managed))
           .finally(()=>{body.inert=false;});
       };

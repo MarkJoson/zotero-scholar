@@ -298,7 +298,7 @@ test("indexModels uses the injected network adapter, protocol auth and local-onl
   }
 });
 
-test("settings adapters delegate protocol, config and model access without rendering a dialog", async () => {
+test("config adapters delegate protocol, config and model access without rendering a dialog", async () => {
   const S = {core};
   const preferences = new Map([[core.CONFIG_PREF, JSON.stringify({
     version: 3,
@@ -313,7 +313,7 @@ test("settings adapters delegate protocol, config and model access without rende
     URL,
     Services: {prefs: {getStringPref: key => preferences.get(key) ?? "{}"}}
   };
-  vm.runInNewContext(fs.readFileSync("plugin/src/settings.js", "utf8"), context);
+  vm.runInNewContext(fs.readFileSync("plugin/src/config.js", "utf8"), context);
   assert.equal(S.endpoint("https://api.test/v1/"), "https://api.test/v1");
   assert.equal(S.ocProvider("https://api.test", "anthropic").baseURL, "https://api.test/v1");
   assert.equal(S.config().managed, undefined);
@@ -338,4 +338,19 @@ test("settings adapters delegate protocol, config and model access without rende
 
   preferences.set(core.CONFIG_PREF, JSON.stringify({localOnly: true}));
   assert.throws(() => S.access.check("https://api.test/v1"), /仅本机访问/);
+});
+
+test("settings installs only its view, leaving shared controls and service adapters intact", () => {
+  const Scholar = {core};
+  const context = vm.createContext({Scholar});
+  for(const name of ["controls","config"]) {
+    vm.runInContext(fs.readFileSync("plugin/src/"+name+".js", "utf8"), context);
+  }
+  for(const name of ["el","dialog","alert","busyButton","buttonTask","editConfig","config","indexModels"]) {
+    assert.equal(typeof Scholar[name],"function");
+  }
+  const installed = {...Scholar};
+  vm.runInContext(fs.readFileSync("plugin/src/settings.js", "utf8"), context);
+  assert.equal(typeof Scholar.settings, "function");
+  assert.deepEqual({...installed, settings:Scholar.settings}, Scholar);
 });
