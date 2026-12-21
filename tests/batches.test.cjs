@@ -13,7 +13,7 @@ function fixture(data={},projects=new Map()){
   });
   const Zotero={Utilities:{randomString:id},Libraries:{get:()=>({filesEditable:true})},
     Items:{getByLibraryAndKey:(lib,key)=>items.get(key)?.libraryID===lib && items.get(key)}};
-  const S={lab:{data:()=>data,register:d=>S.feature=d},config:()=>({managed:true}),
+  const S={core:require("./core.cjs"),lab:{data:()=>data,register:d=>S.feature=d},config:()=>({managed:true}),
     targets:()=>selection,arxivID:p=>p.arxiv,capacity:{estimate:async()=>({requests:5,cached:2,basis:"sample"}),
       prioritize:key=>priorities.push(key)},
     store:{touch(){},async flush(){},entries:()=>projects.entries(),liveProject:project,
@@ -34,7 +34,7 @@ function fixture(data={},projects=new Map()){
       const info={id:id(),kind,library:1,parent:ctx.parent.key,status:"进行中",stage:"translate",stages:[]};
       const message={study:info};session.messages.push(message);
       let done;
-      const job={id:info.id,message,session,ctx,running:true,done:new Promise(resolve=>done=resolve),
+      const job={id:info.id,message,session,ctx,signal:new AbortController().signal,running:true,done:new Promise(resolve=>done=resolve),
         finish(error,approved=true){
           this.running=false;
           this.error=error;
@@ -198,7 +198,6 @@ test("a cross-paper batch launched from a reader binds each child to its own pro
 // Only the host items and upstream work are simulated.
 function pipeline(){
   const env=fixture(),{S,Zotero,jobs,items,margins,ctx}=env;
-  S.core=require("./core.cjs");
   ctx.win.AbortController=AbortController;
   const plans=new Map();
   S.store.plans=()=>plans;
@@ -308,4 +307,31 @@ test("V07 single-paper work shares slots with batches and in-flight requests dra
   assert.equal(S.tasks.taskStatus(job),"进行中");
   for(const job of jobs)job.finish();
   await Promise.all(jobs.map(j=>j.done));
+});
+test("V07 abort before admission consumes no run, human decisions yield and reacquire a seat",async()=>{
+  const {S,b,ctx,origin,jobs,selection,items}=pipeline();
+  const group=await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,5)));
+  const single=i=>S.startStudy({...ctx,session:S.store.createLive(ctx.key),parent:items.get(selection[i].key),
+    title:"Paper "+i},"full",{mode:"tex"});
+  const cancelled=single(5),next=single(6);
+  await tick();
+  S.tasks.control(cancelled,"stop");
+  await cancelled.done;
+  assert.equal(S.plans.get(cancelled.thread,cancelled.message).runs.length,0);
+  assert.equal(jobs.length,5);
+  let decide;
+  const wait=b.waitForDecision(jobs[0],new Promise(resolve=>decide=resolve));
+  await tick();
+  assert.equal(jobs[5],next);
+  assert.equal(b.snapshot(ctx)[0].rows[0].status,"等待确认");
+  decide();await tick();
+  assert.equal(S.tasks.taskStatus(jobs[0]),"排队中");
+  assert.equal(group.rows[0].state,"queued");
+  next.finish();await wait;
+  assert.equal(group.rows[0].state,"running");
+  assert.equal(S.tasks.taskStatus(jobs[0]),"进行中");
+  for(const job of jobs)job.finish();
+  await Promise.all(jobs.map(j=>j.done));
+  await tick();
+  assert.equal(S.feature.badge(ctx),0);
 });

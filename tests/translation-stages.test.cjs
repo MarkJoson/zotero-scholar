@@ -51,7 +51,7 @@ function fixture(){
     if(mode==="compile")files.set(path.join(dir,"chinese.pdf"),"%PDF-base");
     return {stdout:{readString(){const out=json;json="";return out;}},stderr:{readString(){return process.shift() || "";}},wait:()=>({exitCode:0})};
   }}})};
-  const S={
+  const S={core:require("./core.cjs"),
     config:()=>({managed:{url:"https://test",model:state.model},fullURL:"https://test",fullModel:state.full===false?"":"translate"}),
     endpoint:u=>u,parseArxiv:id=>id,refreshStudySessions(){},
     arxiv:{resolve:(_,id)=>id,file(job,id){
@@ -598,4 +598,82 @@ test("a confirmed warning alone can initiate repair, unless explicitly disabled"
     assert.equal(job.message.study.repairDecision.remaining,repair?0:1);
     assert.equal(job.message.study.status,"已完成");
   }
+});
+
+test("an interrupted 2.x receipt with no stage cursor resumes the saved trial without rebilling",async()=>{
+  const {S,ctx,state,calls,files,opts}=fixture();
+  state.adopt=true;
+  const job=S.startStudy(ctx,"full",opts);
+  await job.done;
+  const message=JSON.parse(JSON.stringify(job.message));
+  const {study}=message;
+  delete study.stage;
+  delete study.repairError;
+  delete study.error;
+  study.status="进行中";
+  study.stages.find(r=>r.key==="repair").state="running";
+  const fixturePath="/legacy.json";
+  files.set(fixturePath,JSON.stringify({version:1,projects:{[ctx.key]:{active:"old",sessions:[
+    {id:"old",status:"idle",backend:"chat",messages:[message]}
+  ]}}}));
+  await S.store.init(fixturePath);
+  const thread=S.store.liveProject(ctx.key).sessions[0],restored=thread.messages[0];
+  assert.equal(restored.study.status,"已中断");
+  assert.equal(restored.study.stages.find(s=>s.key==="repair").state,"waiting");
+  state.adopt=false;state.model="fixed";state.full=false;calls.length=0;
+  const retry=S.retryStudy(ctx,thread,restored,undefined,{resume:true});
+  await retry.done;
+  assert.equal(retry.error,undefined);
+  assert.equal(retry.flow.start,"repair");
+  assert.deepEqual(calls,["fixed:改译","publish:%PDF-repaired"]);
+});
+
+test("the typed workflow retains upstream data and isolates the retry from its original receipt",()=>{
+  const {stageWorkflow:core}=require("./core.cjs");
+  const info={mode:"tex",stage:"repair",inputHash:"a",main:"first.tex",mainChoices:["first.tex","second.tex"],
+    projectId:"original",repair:true,publication:{result:"item"},requests:{requests:4},error:"lost",
+    stages:[{key:"source",state:"done"},{key:"translate",state:"done",edition:"draft"},
+      {key:"compile",state:"done",edition:"base",pdf:true},{key:"repair",state:"waiting",edition:"fix",pdf:true},
+      {key:"publish",state:"pending"}]};
+  const opts={mode:"tex",newRevision:true,hint:"previous",saved:true};
+  const before=JSON.stringify({opts,info});
+  const {options}=core.retry({info,opts,stage:"compile"});
+  const flow=core.create(options,info);
+  assert.equal(flow.initial.edition,"draft");
+  assert.equal(flow.initial.inputHash,"a");
+  assert.equal(flow.initial.requests.requests,4);
+  assert.equal(flow.initial.previousRuns[0].error,"lost");
+  assert.equal(flow.initial.publication,undefined);
+  assert.equal(options.hint,undefined);
+  assert.equal(options.newRevision,undefined);
+  assert.equal(flow.row("repair").state,"invalid");
+  assert.equal(flow.row("repair").edition,undefined);
+  flow.save("new",true);
+  assert.equal(flow.begin("repair","compiled"),true);
+  assert.equal(flow.begin("repair"),false);
+  flow.finish("offline");
+  assert.equal(flow.row("repair").state,"waiting");
+  assert.equal(flow.row("publish").state,"pending");
+  const other=core.retry({info,opts,stage:"source",main:"second.tex"});
+  assert.equal(other.forkProject,true);
+  assert.equal(other.options.saved,false);
+  assert.equal(other.options.projectId,undefined);
+  assert.equal(JSON.stringify({opts,info}),before);
+  assert.throws(()=>core.retry({info,opts,stage:"publish"}),/不可重试/);
+});
+
+test("PDF workflows have no repair stage and publication resumes the exact PDF and page map",()=>{
+  const {stageWorkflow:core}=require("./core.cjs");
+  const info={mode:"current",stage:"publish",pageMap:[0,2],pdfPages:[{page:1},{page:2}],
+    publication:{result:"imported"},stages:[{key:"source",state:"done"},{key:"translate",state:"done"},
+      {key:"compile",state:"done",edition:"pdf",pdf:true},{key:"publish",state:"waiting"}]};
+  const {options}=core.retry({info,opts:{mode:"current"},resume:true});
+  const flow=core.create(options,info);
+  assert.equal(flow.row("repair"),undefined);
+  assert.throws(()=>flow.begin("repair"),/顺序/);
+  assert.equal(flow.initial.publication.result,"imported");
+  assert.deepEqual(flow.initial.pageMap,[0,2]);
+  assert.deepEqual(flow.restore("pdf","base",{baseEdition:"pdf",projectId:"local"}),{pdf:true,projectId:"local"});
+  flow.finish(undefined,"已入库");
+  assert.equal(flow.row("publish").summary,"已入库");
 });

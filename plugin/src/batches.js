@@ -6,12 +6,10 @@ const groups=()=>S.lab.data("batches").groups ||= [];
 const library=ctx=>ctx.libraryID || ctx.parent?.libraryID;
 const uid=()=>Zotero.Utilities.randomString(18);
 const get=(lib,key)=>Zotero.Items.getByLibraryAndKey(lib,key);
-const pending=new Map(),active=new Map(),saving=new Set();
-let closing=false,recovery;
-const seats=new Set(),owners=new WeakMap();
-const owner=job=>owners.get(job) || job;
-const slots=5;
-const reserved=row=>[...active.keys(),...pending.keys(),...saving].some(t=>t.key===row.key && t.library===row.library);
+const scheduler=new S.core.PaperScheduler();
+const active=new Map(),saving=new Set();
+let recovery;
+const reserved=row=>[...active.keys(),...scheduler.waiting,...saving].some(t=>t.key===row.key && t.library===row.library);
 function refresh(){
   S.store.touch();
   S.refreshStudySessions?.();
@@ -53,7 +51,7 @@ function status(row,group){
     const live=active.get(row)?.job;
     return live?.translation?.active || live?.pauseRequested && !live.resume?"暂停中":"已暂停";
   }
-  if(pending.has(row))return "排队中";
+  if(scheduler.queued(row))return "排队中";
   const {job,info}=find(row);
   if(row.session && !info)return "任务已移除";
   if(job?.running)return S.tasks.taskStatus(job);
@@ -182,13 +180,13 @@ async function execute(group,row,win,token){
       job=S.startStudy(ctx,"full",{mode:"tex",arxiv:row.arxiv,repair:group.repair,instruction:group.instruction});
       row.session=thread.id;row.job=job.id;
     }
-    task=job.message;token.job=job;owners.set(job,row);
+    task=job.message;token.job=job;scheduler.bind(job,row);
     if(row.priority)S.capacity.prioritize(job.id);
     refresh();
     await job.done;
     if(job.error)throw Error(job.error);
   }
-  const valid=()=>!closing && active.get(row)===token && row.state==="running" &&
+  const valid=()=>!scheduler.closed && active.get(row)===token && row.state==="running" &&
     !ctx.session.archived && ctx.session.messages.includes(task);
   if(!valid())return;
   const output=accepted(task.study);
@@ -214,7 +212,7 @@ async function execute(group,row,win,token){
   if(group.margin && !row.margin && stillCurrent()){
     row.phase="生成旁注预览";refresh();
     const job=S.startStudy({...ctx,item:output.pdf},"margin",{scope:"all"});
-    token.job=job;owners.set(job,row);
+    token.job=job;scheduler.bind(job,row);
     job.message.study.batchParent=row.job;
     job.message.study.batchVersion=row.version;
     row.margin=job.id;
@@ -224,101 +222,29 @@ async function execute(group,row,win,token){
   }
   if(valid())row.state="done";
 }
-// The seat belongs to a paper for the entire pipeline, including its preview.
-// A suspended continuation keeps its job, but must compete for a fresh seat.
-function pump(){
-  while(!closing && pending.size && seats.size<slots){
-    const row=[...pending.keys()].sort((a,b)=>(b.priority || 0)-(a.priority || 0))[0];
-    const {group,win,grant}=pending.get(row);
-    pending.delete(row);seats.add(row);
-    if(grant){grant();continue;}
-    row.state="running";row.phase="准备翻译";delete row.error;
+function schedule(group,rows,win){
+  scheduler.submit(rows,row=>{
+    row.phase="准备翻译";delete row.error;
     const token={};
     active.set(row,token);
     token.done=execute(group,row,win,token).catch(e=>{
       if(row.state!=="cancelled"){row.error=e.message;row.state="waiting";}
     }).finally(()=>{
       if(active.get(row)!==token)return;
-      active.delete(row);seats.delete(row);pending.delete(row);delete row.phase;
-      if(!closing){refresh();pump();}
+      active.delete(row);delete row.phase;
+      scheduler.finish(row);
+      if(!scheduler.closed)refresh();
     });
-  }
-}
-function enqueue(job,run){
-  const row=owner(job);
-  if(row!==job)row.state="queued";
-  job.queued=true;
-  pending.set(row,{grant(){
-    delete job.queued;
-    if(row!==job)row.state="running";
-    run();
-  }});
-  pump();
-}
-function acquire(job){
-  if(job.batchRow && active.has(job.batchRow)){
-    owners.set(job,job.batchRow);
-    return;
-  }
-  if(job.kind!=="full" || seats.size<slots && !pending.size && !closing){
-    if(job.kind==="full")seats.add(job);
-    return;
-  }
-  return new Promise(resolve=>{
-    const abort=()=>{pending.delete(job);resolve();};
-    job.signal.addEventListener("abort",abort,{once:true});
-    enqueue(job,()=>{job.signal.removeEventListener("abort",abort);resolve();});
   });
 }
 function release(job,win){
-  if(job.kind!=="full" || owners.has(job))return;
-  pending.delete(job);seats.delete(job);delete job.queued;
-  pump();
-  if(!job.signal.aborted && !job.error)adopted({win},job.thread,job.message);
-}
-async function waitForDecision(job,decision){
-  const row=owner(job);
-  if(!seats.delete(row))return decision;
-  job.awaitingDecision=true;
-  if(row!==job)row.state="waiting";
-  pump();
-  try{await decision;}
-  finally{delete job.awaitingDecision;}
-  if(job.signal.aborted)return;
-  await new Promise(resolve=>{
-    job.signal.addEventListener("abort",resolve,{once:true});
-    enqueue(job,()=>{
-      job.signal.removeEventListener("abort",resolve);
-      resolve();
-    });
-    job.notify();
-  });
-}
-function paused(job){
-  const row=owner(job);
-  if(row!==job)row.state="paused";
-  if(job.translation?.active || job.pauseRequested && !job.resume)return;
-  seats.delete(row);
-  pump();
-}
-function resume(job,run){
-  const row=owner(job);
-  if(job.queued)return;
-  if(seats.has(row) || row===job && job.kind!=="full"){
-    if(row!==job)row.state="running";
-    run();
-  }else enqueue(job,run);
-}
-function cancel(job){
-  const row=owner(job);
-  pending.delete(row);delete job.queued;
-  if(row!==job)row.state="cancelled";
+  if(scheduler.release(job) && !job.signal.aborted && !job.error)adopted({win},job.thread,job.message);
 }
 function adopted(ctx,session,message){
   for(const group of groups()){
     const row=group.rows.find(r=>r.session===session.id && r.job===message.study.id);
-    if(!row || row.state==="cancelled" || closing || reserved(row) || !needs(row,group))continue;
-    row.state="queued";pending.set(row,{group,win:ctx.win});pump();refresh();
+    if(!row || row.state==="cancelled" || scheduler.closed || reserved(row) || !needs(row,group))continue;
+    schedule(group,[row],ctx.win);refresh();
   }
 }
 async function submit(ctx,origin,plan,opts={}){
@@ -347,9 +273,8 @@ async function submit(ctx,origin,plan,opts={}){
     S.store.touch();
     throw e;
   }finally{for(const row of rows)saving.delete(row);}
-  if(!closing){
-    for(const row of rows)if(row.state==="queued")pending.set(row,{group,win:ctx.win});
-    pump();refresh();
+  if(!scheduler.closed){
+    schedule(group,rows.filter(row=>row.state==="queued"),ctx.win);refresh();
   }
   return group;
 }
@@ -363,41 +288,41 @@ function control(ctx,group,row,action){
     if(live?.running)S.capacity.prioritize(live.id);
   }else if(action==="cancel"){
     if(live?.running)S.tasks.control(live,"stop");
-    pending.delete(row);row.state="cancelled";
+    scheduler.withdraw(row);row.state="cancelled";
   }else if(action==="pause"){
     if(live?.running){
       if(live.queued)throw Error("此项已在等待继续。");
       S.tasks.control(live,"pause");
-      paused(live);
+      scheduler.paused(live);
     }
-    else if(!pending.has(row))throw Error("此项暂不可暂停。");
-    else {pending.delete(row);row.state="paused";}
+    else if(!scheduler.queued(row))throw Error("此项暂不可暂停。");
+    else {scheduler.withdraw(row);row.state="paused";}
   }else if(action==="resume"){
     if(live?.running && row.state==="paused"){
-      resume(live,()=>S.tasks.control(live,"resume"));
+      scheduler.resume(live,()=>S.tasks.control(live,"resume"));
     }
-    else if(!token && !pending.has(row)){
+    else if(!token && !scheduler.queued(row)){
       if(reserved(row))
         throw Error("这篇文献已有任务排队。");
       if(find(row).info?.result && !needs(row,group))throw Error("译稿已入库，无需重试。");
-      row.state="queued";pending.set(row,{group,win:ctx.win});
+      schedule(group,[row],ctx.win);
     }else throw Error("此项仍在执行。");
   }else throw Error("未知队列操作。");
-  pump();refresh();
+  refresh();
 }
 
 // Look for a durable publication intent left by a crash. Only relink a file
 // whose parent and digest match. All other restarts wait for explicit action.
 async function recover(){
   for(const group of groups())for(const row of group.rows){
-    if(closing || pending.has(row) || active.has(row) || row.state==="cancelled")continue;
+    if(scheduler.closed || scheduler.queued(row) || active.has(row) || row.state==="cancelled")continue;
     const {info,session,message}=find(row);
     const prior=info?.publication;
     if(info?.result || !prior || info.stage!=="publish" || !prior.sha256 ||
        prior.edition!==info.edition || S.studyBusy(message))continue;
     try{
       const pdf=await S.findImported(checkPaper(row),prior,prior.sha256);
-      if(!pdf || closing || message.study!==info || S.studyBusy(message) || row.state==="cancelled")continue;
+      if(!pdf || scheduler.closed || message.study!==info || S.studyBusy(message) || row.state==="cancelled")continue;
       prior.result=pdf.key;
       Object.assign(info,{result:pdf.key,failed:false,error:undefined,status:"已完成",caption:"已找回入库附件"});
       const publish=info.stages?.find(s=>s.key==="publish");
@@ -410,11 +335,11 @@ async function recover(){
   }
 }
 function start(){
-  closing=false;
+  scheduler.start();
   return recovery ||= recover().catch(e=>Zotero.logError(e));
 }
 function stop(){
-  closing=true;pending.clear();active.clear();saving.clear();seats.clear();recovery=null;
+  scheduler.stop();active.clear();saving.clear();recovery=null;
 }
 async function open(ctx,project,session,message){
   if(!session || !message || session.archived || message.study.library!==library(ctx) ||
@@ -508,7 +433,7 @@ function mount({ctx,root,button,el,session,close}){
         const action=(label,name)=>taskButton(label,()=>control(ctx,group,r,name));
         if(message)bar.append(jump(r.project,owner,message));
         if(state==="已暂停")bar.append(action("继续","resume"),action("取消","cancel"));
-        else if(pending.has(r) || active.get(r)?.job?.running){
+        else if(scheduler.queued(r) || active.get(r)?.job?.running){
           const live=active.get(r)?.job;
           bar.append(action("优先","priority"));
           if(!live?.queued && !live?.awaitingDecision && state!=="暂停中")bar.append(action("暂停","pause"));
@@ -593,7 +518,13 @@ async function invoke(ctx,session,args,workspace={}){
   control(ctx,group,row,args.action);
   return {batch:group.id,id:row.id,status:status(row,group)};
 }
-S.batches={start,stop,submit,estimate,control,snapshot,validate,acquire,release,waitForDecision,paused,resume,cancel,adopted};
+S.batches={start,stop,submit,estimate,control,snapshot,validate,release,adopted,
+  acquire:job=>scheduler.acquire(job),
+  waitForDecision:(job,decision)=>scheduler.waitForDecision(job,decision),
+  paused:job=>scheduler.paused(job),
+  resume:(job,run)=>scheduler.resume(job,run),
+  cancel:job=>scheduler.cancel(job)
+};
 S.lab.register({id:"batches",title:"任务队列",icon:"queue",mount,tools,invoke,
-  badge:ctx=>[...active.keys(),...pending.keys()].filter(r=>r.library===library(ctx)).length});
+  badge:ctx=>[...new Set([...active.keys(),...scheduler.waiting])].filter(r=>r.library===library(ctx)).length});
 })(Scholar);

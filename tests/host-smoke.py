@@ -646,12 +646,23 @@ if os.environ.get("SCHOLAR_TEST_CORE"):
 if len(sys.argv)>3:
     shutil.copyfile(sys.argv[3], ext/"Knowledge4Zotero@windingwind.com.xpi")
 version = json.loads((root/"plugin/manifest.json").read_text())["version"]
-with ZipFile(root/f"dist/scholar-{version}.xpi") as src, ZipFile(ext/"scholar@zotero-scholar.local.xpi","w") as dest:
-    for name in src.namelist():
-        data = src.read(name)
-        if name == "bootstrap.js":
-            data += b"\n" + script.read_bytes().replace(b":1234/", f":{server.server_port}/".encode())
-        dest.writestr(name,data)
+if os.environ.get("SCHOLAR_TEST_LIFECYCLE"):
+    shutil.copyfile(root/f"dist/scholar-{version}.xpi",ext/"scholar@zotero-scholar.local.xpi")
+    (work/"scholar-disposable").write_text(version)
+    observer = json.loads((root/"plugin/manifest.json").read_text())
+    observer.pop("icons")
+    observer["name"] = "Scholar lifecycle observer"
+    observer["applications"]["zotero"]["id"] = "observer@scholar.local"
+    with ZipFile(ext/"observer@scholar.local.xpi", "w") as bundle:
+        bundle.writestr("manifest.json", json.dumps(observer))
+        bundle.write(root/"tests/lifecycle-host.js", "bootstrap.js")
+else:
+    with ZipFile(root/f"dist/scholar-{version}.xpi") as src, ZipFile(ext/"scholar@zotero-scholar.local.xpi","w") as dest:
+        for name in src.namelist():
+            data = src.read(name)
+            if name == "bootstrap.js":
+                data += b"\n" + script.read_bytes().replace(b":1234/", f":{server.server_port}/".encode())
+            dest.writestr(name,data)
 env = dict(os.environ, PATH="/usr/bin:/bin", HOME=str(work), XDG_CONFIG_HOME=str(work/".config"), XDG_CACHE_HOME=str(work/".cache"),
            XDG_DATA_HOME=str(work/".local"), MOZ_ENABLE_WAYLAND="0", GDK_BACKEND="x11")
 def launch(log):
