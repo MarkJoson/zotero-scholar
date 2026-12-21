@@ -2,20 +2,21 @@
 
 作者　Scholar、OpenAI Codex
 
-**[构建并安装 Scholar 2.1.0](#build)　[研究工具与实测](docs/2.1.0/README.md)　[任务、版本与模板](docs/1.5.0/README.md)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
+**[构建并安装 Scholar 3.0.0](#build)　[研究工具与实测](docs/2.1.0/README.md)　[任务、版本与模板](docs/1.5.0/README.md)　[翻译引擎与实测](docs/0.9.0/README.md)**　[源码翻译实测](docs/0.8.0/README.md) · [双语阅读指南](docs/0.7.0/README.md) · [笔记与批注实测](docs/0.6.0/README.md) · [文件工具指南](docs/0.5.0/README.md) · [0.4.2 使用指南](docs/alpha.md)
 
-**[Scholar 3.0 重构计划](docs/3.0/README.md)** · [2.1 架构审计](docs/3.0/audit.md) · [功能缺口](docs/3.0/coverage.md) · [版本路线](docs/3.0/roadmap.md) · [验收矩阵](docs/3.0/acceptance.md)。3.0 处于设计阶段，当前构建版本仍为 2.1.0。
+**[Scholar 3.0 重构计划](docs/3.0/README.md)** · [2.1 架构审计](docs/3.0/audit.md) · [功能缺口](docs/3.0/coverage.md) · [版本路线](docs/3.0/roadmap.md) · [验收矩阵](docs/3.0/acceptance.md)。**[3.0 实测、升级与回退](docs/3.0/release.md)**
 
 <a id="build"></a>
 ## 构建与安装
 
-在仓库根目录运行以下命令。构建需要 Python 3 和 Node.js，无需安装 npm 依赖。
+在仓库根目录运行以下命令。从源码构建需要 Python 3、Node.js 和 npm。直接安装 XPI 无需构建依赖。
 
 ```sh
+npm ci --ignore-scripts
 python3 -B packaging/build.py
 ```
 
-脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-2.1.0.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。安装包和整篇论文译稿保存在本地 `dist/` 目录。
+脚本会检查插件代码并输出安装包路径。当前版本生成 `dist/scholar-3.0.0.xpi`。在 Zotero 10 中打开「工具 → 插件」，点击齿轮菜单，选择「从文件安装插件」，然后打开这个文件。首次启动从旧版会话文件导入到配置目录下的 `scholar-v3.sqlite`，保留原 JSON。升级前建议关闭 Zotero 并备份配置目录。
 
 在 Linux 上运行自动化测试时，LaTeX 和 PDF 相关用例还需要下文列出的排版依赖。
 
@@ -25,6 +26,8 @@ node --test tests/*.test.cjs tests/*.test.mjs
 ```
 
 ## 版本记录
+
+**3.0.0 任务与存储重构。** 研究范围在提交时固定。批次和单篇翻译共用队列，暂停、重试和用量可按轮次核对。删除聊天默认保留任务。支持本地 TeX、PDF 阅读版和可选英文 OCR。查看[变更、回退方式与实测边界](docs/3.0/release.md)。
 
 **2.1.0 持续研究。** 在跨论文研究中点「跟踪问题」，按分类或文库检查新增文献，可选跟踪指定 arXiv 的版本。默认手动检查、只提醒。选择自动比较后才会在检查时调用对话模型，笔记仍需预览并逐项采用。[操作步骤与实测范围](docs/2.1.0/README.md)
 
@@ -147,7 +150,7 @@ LaTeX 编译报告中的文字检查由本机规则完成。它可能把“四�
 
 从文库导入 arXiv，或在已识别 arXiv 编号的阅读页选择「全文翻译」，优先用 LaTeX 源码保留作者模板。默认只下载源码，用本地编译的英文稿核对版式，只挂中文 PDF。需要官方英文 PDF 时可点「添加原文」。引文、编号、漏译和排版错误会进入检查报告。配置托管 OpenCode 后可在修复会话查看修改和复验结果。
 
-普通 PDF 的「纯文字重排」会丢失图表与原版式。
+普通 PDF 重排会改变版式。3.0 对识别到图表题注的页附加原页缩略图，可能漏掉没有题注的图表。英文扫描页识别需要本机 Tesseract 和英文语言包。
 
 打开侧栏即可输入。第一条消息发出后才计入历史。文库默认使用 OpenCode，阅读器默认使用「对话」。首发前可在输入框左下角切换模式，保留草稿。归档或删除最后一条会话后仍可直接提问。
 
