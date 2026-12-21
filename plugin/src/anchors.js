@@ -92,11 +92,11 @@
 
   // Cached arXiv originals need not be Zotero attachments. Poppler can
   // extract these directly. Its page coordinates are not used for writing.
-  async function cachedRows(pdf,index){
+  async function cachedRows(pdf,index,lastIndex){
     const path=await pdf.getFilePathAsync();
     if(!path || !path.startsWith("/"))throw new Error("未找到 PDF 原文。");
     const {Subprocess}=ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
-    const page=index===null?[]:["-f",String(index+1),"-l",String(index+1)];
+    const page=index===null?[]:["-f",String(index+1),"-l",String(lastIndex+1)];
     const proc=await Subprocess.call({command:"/usr/bin/pdftotext",
       arguments:["-bbox-layout","-enc","UTF-8",...page,path,"-"],stderr:"pipe"});
     async function read(stream,collect){
@@ -120,7 +120,7 @@
     if(doc.querySelector("parsererror"))throw new Error("未能解析 PDF 文字。");
     const rows=[];
     Array.from(doc.querySelectorAll("page")).forEach((p,i)=>{
-      const pageIndex=index??i,h=Number(p.getAttribute("height"));
+      const pageIndex=(index??0)+i,h=Number(p.getAttribute("height"));
       let n=0;
       for(const b of p.querySelectorAll("block")){
         const lines=Array.from(b.querySelectorAll("line"));
@@ -137,15 +137,23 @@
     return rows;
   }
 
-  S.pdfParagraphs=async (_ctx,pdf,pageIndex=null)=>{
-    if(pageIndex!==null && (!Number.isSafeInteger(pageIndex)||pageIndex<0))throw new Error("页码无效。");
-    if(!pdf.id)return cachedRows(pdf,pageIndex);
+  // A range is evaluated against one SDT catalog. Preserve the physical
+  // page and row IDs even when the first requested page is not page one.
+  S.pdfParagraphs=async (_ctx,pdf,pageIndex=null,lastIndex=pageIndex,signal)=>{
+    if(pageIndex!==null && (!Number.isSafeInteger(pageIndex) || pageIndex<0 ||
+      !Number.isSafeInteger(lastIndex) || lastIndex<pageIndex))throw new Error("页码无效。");
+    if(!pdf.id)return cachedRows(pdf,pageIndex,lastIndex);
     const reader=await Zotero.SDT?.getReader(pdf.id,{isPriority:true});
     if(!reader)throw new Error("无法读取结构化文字，请检查 PDF 是否已下载或加密。");
     const {pages}=await reader.getCatalog();
-    const blocks=pageIndex===null?await reader.getBlocks(0,reader.getTopLevelBlockCount()-1):
-      await reader.getPageBlocks(pageIndex);
-    return rowsFromBlocks(pdf,pages,blocks,pageIndex);
+    if(pageIndex===null)return rowsFromBlocks(pdf,pages,await reader.getBlocks(0,reader.getTopLevelBlockCount()-1),null);
+    if(lastIndex>=pages.length)throw Error("页码超出范围，请指定第 1 到 "+pages.length+" 页。");
+    const rows=[];
+    for(let index=pageIndex;index<=lastIndex;index++){
+      if(signal?.aborted)throw Error("已停止");
+      rows.push(...rowsFromBlocks(pdf,pages,await reader.getPageBlocks(index),index));
+    }
+    return rows;
   };
 
   function range(row,runs,text){

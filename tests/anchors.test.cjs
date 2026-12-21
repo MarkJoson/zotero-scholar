@@ -88,3 +88,25 @@ test("cross-page text keeps its proper page, preformatted boxes cannot claim cha
   assert.equal(plain.precise,false);
   await assert.rejects(S.writeMark(pdf,plain,{kind:"migration",text:"test"}),/逐字坐标/);
 });
+
+test("closed physical page range keeps row IDs, omits neighboring pages and validates before extracting",async()=>{
+  const pages=[pg("i"),pg("ii"),pg("1"),pg("2")];
+  const shared=P("a b",[0,0,10,90,15,100,5],[0,1,10,90,15,100,5]);
+  const blocks=[shared,P("c",[0,2,10,90,15,100,5]),P("d",[0,3,10,90,15,100,5])];
+  const requested=[];
+  let catalogs=0;
+  Zotero.SDT.getReader=async()=>({
+    getCatalog:async()=>{catalogs++;return {pages};},
+    getPageBlocks:async p=>{requested.push(p);return [blocks[p-1]];}
+  });
+  const rows=await S.pdfParagraphs({},pdf,1,2);
+  assert.deepEqual(requested,[1,2]);
+  assert.equal(catalogs,1);
+  assert.deepEqual(json(rows.map(r=>[r.id,r.pageLabel,r.text])),[["p2.1","ii","b"],["p3.1","1","c"]]);
+  const note=await S.writeMark(pdf,rows[1],{kind:"margin",comment:"第三页"});
+  assert.equal(note.position.pageIndex,2);
+  await assert.rejects(S.pdfParagraphs({},pdf,2,1),/页码/);
+  await assert.rejects(S.pdfParagraphs({},pdf,1,4),/1 到 4/);
+  await assert.rejects(S.pdfParagraphs({},pdf,1,2,{aborted:true}),/已停止/);
+  assert.deepEqual(requested,[1,2]);
+});

@@ -290,3 +290,99 @@ test("O2 reopening with a queued revision waits for explicit continuation, then 
   assert.deepEqual(ctx.session.messages[0].study.pendingCommands,[]);
   await S.store.close();
 });
+
+test("a range is bound to physical pages, survives retry and reports actual pending, duplicate and sticky counts",async()=>{
+  const {S,ctx,session,pdf}=setup();
+  const document={libraryID:1,parentKey:ctx.parent.key,attachmentKey:pdf.key,version:2};
+  S.documents={open:()=>({item:pdf,parent:ctx.parent})};
+  const reads=[];
+  S.pdfParagraphs=async(_,item,start,end)=>{
+    reads.push([item.key,start,end]);
+    return Array.from({length:5},(_,i)=>({id:"p"+(i+3)+".1",text:"Row "+i,pageIndex:i+2}));
+  };
+  S.generate=async({messages,research:{invoke}})=>{
+    const {scope,pageFrom,pageTo}=JSON.parse(messages[1].content);
+    assert.deepEqual([scope,pageFrom,pageTo],["range",3,8]);
+    await propose(invoke,["p3.1","甲"],["p4.1","乙"],["p5.1",""],["p6.1","丙"]);
+    return "done";
+  };
+  const create=(pageFrom,pageTo)=>S.agents.delegate("margin_start",{ctx,session},{scope:"range",document,pageFrom,pageTo});
+  for(const r of [[0,3],[3,2],[3.5,7],[3,undefined]])assert.match(create(...r).error,/页码/);
+  assert.deepEqual(session.messages,[]);
+  const launched=create(3,8);
+  const m=session.messages.find(m=>m.study?.id===launched.job);
+  await S.studyJob(m).done;
+  assert.deepEqual(m.study.marginStats,{total:5,processed:4,pending:1,skipped:1,drafts:3,written:0,duplicates:0,sticky:0});
+  S.forgetStudy(m);
+  const retry=S.retryStudy({...ctx,item:{key:"other"}},session,m);
+  await retry.done;
+  assert.deepEqual(reads,[[pdf.key,2,7],[pdf.key,2,7]]);
+  S.writeMark=async(_,row)=>{
+    if(row.pageIndex===3)throw Object.assign(Error("duplicate"),{code:"DUPLICATE"});
+    return {annotationType:row.pageIndex===2?"note":"text"};
+  };
+  await S.changeMarks(retry,false);
+  assert.deepEqual(m.study.marginStats,{total:5,processed:4,pending:1,skipped:1,drafts:0,written:2,duplicates:1,sticky:1});
+  assert.match(m.study.writeReceipt,/1 条.*便签/);
+  assert.equal(m.study.state,"partial");
+});
+
+test("a changed adopted edition cannot redirect pending notes, keeping the original works without re-generating",async()=>{
+  const {S,pdf,ctx}=setup();
+  const document={libraryID:1,parentKey:ctx.parent.key,attachmentKey:pdf.key,taskId:"full",version:1,edition:"V1",followAdopted:true};
+  let latest=document,generated=0,written=0;
+  S.documents={current:()=>latest};
+  S.generate=async({research:{invoke}})=>{
+    generated++;
+    await propose(invoke,["p1","甲"],["p2","乙"],["p3",""]);
+    return "done";
+  };
+  S.writeMark=async item=>{
+    assert.equal(item,pdf);
+    written++;
+    return {annotationType:"text"};
+  };
+  const job=S.startStudy(ctx,"margin",{scope:"all",document});
+  await job.done;
+  assert.equal(S.tasks.versionChange(job.message.study),undefined);
+  latest={...document,version:2,edition:"V2",attachmentKey:"NEW"};
+  assert.equal(S.tasks.versionChange(job.message.study).version,2);
+  await S.changeMarks(job,false);
+  assert.match(job.error,/换版/);
+  assert.equal(written,0);
+  S.tasks.keepVersion(job.message);
+  assert.equal(S.tasks.versionChange(job.message.study),undefined);
+  assert.equal(job.opts.document.attachmentKey,pdf.key);
+  assert.equal(job.message.study.document.followAdopted,false);
+  await S.changeMarks(job,false);
+  assert.equal(generated,1);
+  assert.equal(written,2);
+});
+
+test("an explicit range is part of the operation key and survives a durable restore without another request",async()=>{
+  const {S,ctx,session,prompts}=await planFixture();
+  const windows=[];
+  S.markIndex=()=>({});
+  S.previewMark=()=>({});
+  S.pdfParagraphs=async(_,pdf,from,to)=>{
+    windows.push([pdf.key,from,to]);
+    return [{id:"p3.1",text:"row",pageIndex:from}];
+  };
+  const submit=pageTo=>S.plans.create(ctx,session,{template:"paper.margin",requestId:"pages",
+    target:{scope:"range",pageFrom:3,pageTo}});
+  const first=await submit(8);
+  await first.done;
+  assert.equal((await submit(8)).reused,true);
+  await assert.rejects(submit(9),/不同/);
+  await S.store.flush();
+  await S.store.init("store");
+  const entry=S.store.taskEntry(first.job);
+  const restored=S.tasks.restore({ctx,...entry});
+  await restored.done;
+  assert.ok(!restored.error,restored.error);
+  assert.equal(prompts.length,1);
+  assert.deepEqual(windows,[["PDF",2,7],["PDF",2,7]]);
+  assert.equal(entry.message.study.marginStats.drafts,1);
+  assert.match(S.reportText(entry.message),/第 3 到 8 页/);
+  await S.store.close();
+});

@@ -152,3 +152,38 @@ test("A/B recovery rebuilds native anchors, preserves user choices and discards 
   target.attachmentModificationTime++;
   await assert.rejects(restore("migration",saved),/目标 PDF 已变化/);
 });
+test("margin work started in a library translation conversation reopens the bound PDF without a reader",async()=>{
+  const {S,source,target,win}=runtime();
+  const session={id:"chat",messages:[]};
+  const parent={libraryID:1,key:"PAPER",id:source.parentID};
+  const document={libraryID:1,parentKey:parent.key,attachmentKey:source.key,taskId:"full",edition:"second",version:2,label:"中文稿 V2"};
+  S.documents={open(ref){
+    assert.deepEqual(ref,document);
+    return {parent,item:source,title:"AMAGO"};
+  }};
+  const ctx={win,session,key:"library:1",libraryID:1,...S.documents.open(document)};
+  S.generate=async({research:{invoke}})=>{
+    await invoke("margin_propose",{rows:[{id:"p1.1",comment:"A"},{id:"p1.2",comment:"B"}]});
+    return "done";
+  };
+  const launched=S.agents.delegate("margin_start",{ctx,session},{scope:"all",document});
+  const original=session.messages.find(m=>m.study?.id===launched.job);
+  await S.studyJob(original).done;
+  assert.equal(S.studyJob(original).ctx.key,"library:1");
+  assert.deepEqual(original.study.document,document);
+  S.forgetStudy(original);
+  session.messages=copy(session.messages);
+  const message=session.messages.find(m=>m.study);
+  const recovery=S.tasks.restore({ctx:{...ctx,item:target},session,message});
+  await recovery.done;
+  assert.ok(!recovery.error,recovery.error);
+  assert.equal(recovery.ctx.item,source);
+  assert.deepEqual(recovery.opts.document,document);
+  assert.equal(recovery.cards.length,2);
+  S.writeMark=async(pdf,row)=>{
+    assert.equal(pdf,source);
+    return {annotationType:"text",key:row.id};
+  };
+  await S.changeMarks(recovery,false);
+  assert.equal(message.study.written,2);
+});

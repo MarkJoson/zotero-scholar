@@ -28,6 +28,7 @@ function progress(job){
   if(job.reused && job.samples?.inline_fallback)return show("partial","部分未译");
   if(job.cards?.some(c=>!c.item && !c.duplicate && (c.p || c.note)))return show("waiting","待确认");
   if(job.cards?.some(c=>!c.duplicate && !c.p && !c.note))return show("waiting","有未定位项");
+  if(job.margin?.remaining())return show("partial",job.margin.remaining()+" 段未处理");
   return show("completed","已完成");
 }
 const taskStatus=job=>progress(job).status;
@@ -76,6 +77,15 @@ function resultKey(info){
 function describe(m){
   const info=m.study,job=jobFor(m);
   const status=job?.running?job.phase+" · "+taskStatus(job):info.status;
+  if(info.kind==="margin"){
+    const stats=info.marginStats;
+    const scope=info.scope==="range"?"第 "+info.pageFrom+" 到 "+info.pageTo+" 页":
+      info.scope==="all"?"全文":Number.isInteger(info.pageIndex)?"第 "+(info.pageIndex+1)+" 页":"";
+    return [info.document?.label,scope,status,info.error,stats?
+      "已处理 "+stats.processed+"/"+stats.total+" 段，待写 "+stats.drafts+"，已写 "+stats.written+
+      "（含便签 "+stats.sticky+"），重复 "+stats.duplicates+"，跳过 "+stats.skipped+"，待处理 "+stats.pending:info.caption]
+      .filter(Boolean).join("\n");
+  }
   return [resultKey(info)?"中文 PDF 已入库。":info.result?"已入库的中文附件已移除或移动。":status,info.main?"TeX 主文件 · "+info.main:info.mainChoices && info.phase,
     info.error,info.repairError!==info.error && info.repairError,info.layoutNote,
     requestStats(job?.translation || info.requests),info.summary || digest(job?.report),info.caption].filter(Boolean).join("\n");
@@ -252,6 +262,7 @@ S.startStudy=(ctx,kind,opts,retry)=>{
   const message=retry || {role:"assistant",local:true,text:task.label};
   message.agent=task.agent;
   message.study={id,kind,startedAt:Date.now(),title:ctx.title,library:parent.libraryID,parent:parent.key,item:ctx.item?.key,
+    document:opts.document,pageFrom:opts.pageFrom,pageTo:opts.pageTo,
     remoteIds:prior?.remoteIds || [],choice:opts.choice,scope:opts.scope,pageIndex:opts.pageIndex,
     instruction:opts.instruction,target:opts.target?.key,mode:opts.mode,repair:opts.repair,arxiv:opts.arxiv,status:"进行中",
     saved:opts.saved,localOnly:opts.localOnly,baseEdition:opts.baseEdition,balance:opts.balance,hint:opts.hint,
@@ -307,15 +318,31 @@ function discard(session,message){
   S.store.plans().delete(session.id+"/"+message.study.id);
   S.store.removeTask?.(message);
 }
+function versionChange(info){
+  const ref=info?.document;
+  if(!ref?.followAdopted)return;
+  const now=S.documents.current(ref);
+  if(now && (now.attachmentKey!==ref.attachmentKey || now.edition!==ref.edition))return now;
+}
+function keepVersion(message){
+  const info=message.study,job=jobFor(message);
+  if(!info.document?.followAdopted || info.forkOwner || busy(job))return;
+  info.document={...info.document,followAdopted:false,adopted:false};
+  if(job)job.opts.document=info.document;
+  S.store.touch({task:info.id});
+  S.conversations?.publish(job?.ctx.key);
+}
 function inputs(ctx,info,live){
+  const file=info.kind==="margin" && info.document && S.documents.open(info.document);
   const itemFor=key=>key && Zotero.Items.getByLibraryAndKey(info.library,key);
   const local=info.kind==="full" && info.mode==="tex" && !info.arxiv && /^local-[a-f0-9]{64}$/.test(info.item);
-  const parent=itemFor(info.parent),target=itemFor(info.target);
-  const item=local?{key:info.item}:live?.ctx.item || itemFor(info.item);
+  const parent=file?.parent || itemFor(info.parent),target=itemFor(info.target);
+  const item=local?{key:info.item}:file?.item || live?.ctx.item || itemFor(info.item);
   if(!parent || parent.deleted)throw Error("原文献已移除，请重新选择文献。");
-  if(info.mode!=="tex" && info.item && (!item || item.deleted))throw Error("原附件已移除，请重新选择 PDF。");
+  if(info.mode!=="tex" && (info.item || info.kind==="margin") && (!item || item.deleted))throw Error("原附件已移除，请重新选择 PDF。");
   if(info.target && (!target || target.deleted))throw Error("目标 PDF 已移除。");
-  const opts={...(live?.opts || {choice:info.choice,scope:info.scope,pageIndex:info.pageIndex,mode:info.mode,instruction:info.instruction,repair:info.repair,
+  const opts={...(live?.opts || {choice:info.choice,scope:info.scope,pageIndex:info.pageIndex,document:info.document,pageFrom:info.pageFrom,pageTo:info.pageTo,
+    mode:info.mode,instruction:info.instruction,repair:info.repair,
     arxiv:info.arxiv,ocr:info.ocr,main:info.main,saved:info.saved,localOnly:info.localOnly,baseEdition:info.baseEdition,balance:info.balance,hint:info.hint,target})};
   return {context:{...ctx,parent,item,title:info.title},opts};
 }
@@ -507,6 +534,7 @@ S.agents?.register({id:"tasks",label:"任务进度",commands:{
   status:({session},q)=>S.reportText(reportFor(session,q)) || "当前对话没有对应任务。"
 }});
 S.tasks={
+  versionChange,keepVersion,
   get:id=>S.store.book?.get(id),
   list:(key,filter)=>S.store.book?.list(key,filter) || [],
   observe:(id,seq,listener)=>S.store.book.observe(id,seq,listener),

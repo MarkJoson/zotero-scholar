@@ -120,7 +120,10 @@ S.changeMarks=async(job,undo)=>{
     // The preview can sit open while a manual or Agent step runs.
     for(const verify of undo?job.validators.slice(-1):job.validators)await verify();
     check(job);
-    if(!undo)S.batches?.validate(job.thread,job.message);
+    if(!undo){
+      S.batches?.validate(job.thread,job.message);
+      if(S.tasks?.versionChange?.(job.message.study))throw Error("译稿已换版，请保留原版旁注或按新稿重新生成。");
+    }
     const change=S.agents.task(job.kind)?.change;
     if(change)await change(job,selected,undo,check);
     else for(const c of selected){
@@ -136,7 +139,9 @@ S.changeMarks=async(job,undo)=>{
       progress.done++;
     }
     const skipped=selected.filter(c=>c.duplicate).length;
-    job.receipt="已"+progress.action+" "+(progress.done-skipped)+" 条"+(skipped?" · 跳过 "+skipped+" 条重复批注":"");
+    const sticky=job.kind==="margin" && !undo && selected.filter(c=>c.item?.annotationType==="note").length;
+    job.receipt="已"+progress.action+" "+(progress.done-skipped)+" 条"+(skipped?" · 跳过 "+skipped+" 条重复批注":"")+
+      (sticky?" · 其中 "+sticky+" 条因页边空间不足已改为便签":"");
   }catch(e){job.error=e.message;}
   finally{
     if(job.message?.study)Object.assign(job.message.study,{written:job.cards.filter(c=>c.item).length,writeReceipt:job.receipt});

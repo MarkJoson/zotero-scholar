@@ -2,8 +2,11 @@
 "use strict";
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
 const string={type:"string"};
-const startTool={name:"margin_start",description:"委托旁注 Agent 生成段落旁注预览。selected 是当前选段，page 是当前页，all 是全文。resume 修订本会话最近一次旁注预览，保持原范围。instruction 传递用户要求。",
-  inputSchema:object({scope:{type:"string",enum:["selected","page","all","resume"]},instruction:string},["scope"])};
+const pageNumber={type:"integer",minimum:1};
+const startTool={name:"margin_start",description:"为指定 PDF 生成段落旁注预览。all 是全文，range 传 pageFrom 和 pageTo（PDF 页码从 1 起，含首尾）。两者可直接在翻译会话后台处理已采用的中文稿，无需打开阅读器。可指定 attachmentKey、paperKey、翻译任务 job 和版本 version，原文传 original=true。selected 和 page 使用当前选段或当前页。resume 修订本会话最近一次旁注预览，保持原范围。instruction 传递用户要求。",
+  inputSchema:object({scope:{type:"string",enum:["selected","page","range","all","resume"]},instruction:string,
+    pageFrom:pageNumber,pageTo:pageNumber,
+    attachmentKey:string,paperKey:string,job:string,version:{type:"integer",minimum:1},original:{type:"boolean"}},["scope"])};
 S.marginTools=[
   {name:"margin_read",description:"读取原范围内的段落、原始顺序 number、页码、旁注 comment、勾选状态 checked 和处理状态 state。可按 id 定位，按 query 搜索正文，pendingOnly 只看未处理项。offset 从 0 开始，nextOffset 用于翻页。",
     inputSchema:object({id:string,query:string,pendingOnly:{type:"boolean"},offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1}})},
@@ -64,6 +67,18 @@ function preview(rows){
     job.caption=cards.length+" 条旁注 · "+(drafts.size-cards.length)+" 段跳过";
     if(remaining())job.warning="有 "+remaining()+" 段尚未处理，可用 /继续旁注 补充要求。";
   }
+  function stats(){
+    const result={total:rows.length,processed:drafts.size,pending:remaining(),skipped:0,drafts:0,written:0,duplicates:0,sticky:0};
+    for(const card of drafts.values()){
+      if(card.item){
+        result.written++;
+        if(card.item.annotationType==="note")result.sticky++;
+      }else if(card.duplicate)result.duplicates++;
+      else if(card.options.comment)result.drafts++;
+      else result.skipped++;
+    }
+    return result;
+  }
   function snapshot(){
     return Array.from(drafts,([id,c])=>({id,comment:c.options.comment,checked:c.checked,
       userChecked:c.userChecked,saved:!!(c.item || c.duplicate)}));
@@ -92,7 +107,7 @@ function preview(rows){
       }
     }
   }
-  return {rows,remaining,describe,propose,workspace,refresh,snapshot,restore};
+  return {rows,remaining,describe,propose,workspace,refresh,snapshot,restore,stats};
 }
 
 // Direct chat has no durable remote session. Supply editable drafts alongside
@@ -132,7 +147,8 @@ async function run(job,followUp){
   try{
     if(job.authRole==="chat")await direct(job,followUp);
     else await S.agentTurn(job,{agent:"margin",tools:S.agents.tools("margin"),workspace,prompt,
-      request:{title:job.ctx.title,scope:job.opts.scope,count:rows.length,instruction:job.opts.instruction,followUp}});
+      request:{title:job.ctx.title,document:job.opts.document,scope:job.opts.scope,pageFrom:job.opts.pageFrom,pageTo:job.opts.pageTo,
+        count:rows.length,instruction:job.opts.instruction,followUp}});
   }finally{refresh(job);}
   await S.plans?.boundary(job,"review");
 }
@@ -141,10 +157,12 @@ async function prepare({job,api},saved){
   const file=await api.identify(job,pdf);
   if(saved)api.ensure(saved.version===1 && file.key===saved.file.key && file.library===saved.file.library &&
     file.parent===saved.file.parent && file.stamp===saved.file.stamp,"旁注原稿已变化，请重新生成。");
-  const page=opts.scope==="all"?null:opts.pageIndex;
+  const range=opts.scope==="range";
+  const page=opts.scope==="all"?null:range?opts.pageFrom-1:opts.pageIndex;
+  const last=range?opts.pageTo-1:page;
   api.ensure(page===null || Number.isInteger(page) && page>=0,"当前页未就绪。");
-  job.update(page===null?"提取全文段落":"读取第 "+(page+1)+" 页段落");
-  const blocks=await S.pdfParagraphs(ctx,pdf,page);
+  job.update(page===null?"提取全文段落":"读取第 "+(page+1)+(last!==page?" 到 "+(last+1):"")+" 页段落");
+  const blocks=await S.pdfParagraphs(ctx,pdf,page,last,job.signal);
   api.check(job);
   const rows=opts.scope!=="selected"?blocks:saved?blocks.filter(r=>r.id===saved.selected):
     S.selectedParagraph(blocks,opts.selection);
@@ -168,8 +186,9 @@ const task={kind:"margin",label:"段落旁注",role:"chat",
   async run(scope){await prepare(scope);return run(scope.job);},
   restore:prepare,
   entries:job=>job.margin?.rows.map(job.margin.describe) || [],
-  checkpoint({margin,opts}){
+  checkpoint({margin,opts,message}){
     if(!margin)return;
+    if(message)message.study.marginStats=margin.stats();
     return {version:1,file:margin.file,revision:margin.revision,count:margin.rows.length,selected:opts.scope==="selected"?margin.rows[0].id:undefined,
       drafts:margin.snapshot(),retry:margin.retry && {...margin.retry}};
   },
@@ -182,26 +201,29 @@ function resume({ctx,session,origin,message=session.messages.findLast(m=>m.study
   if(message?.study?.kind!=="margin")return "请先在本会话生成旁注预览。";
   return S.tasks.continue({ctx,session,message},hint);
 }
-function start({ctx,session,source,page},{scope,instruction,choice}){
+function start({ctx,session,source,page},{scope,instruction,choice,document,pageFrom,pageTo}){
   if(scope==="resume"){
     const job=resume({ctx,session},instruction);
     return typeof job==="string"?{error:job}:{agent:"margin",job:job.id,background:true};
   }
-  if(!ctx.item)return {error:"请在阅读器中打开目标 PDF。"};
-  if(!["selected","page","all"].includes(scope))return {error:"请指定 selected、page、all 或 resume。"};
+  if(!ctx.item)return {error:"请选择需要生成旁注的 PDF。"};
+  if(!["selected","page","range","all"].includes(scope))return {error:"请指定 selected、page、range、all 或 resume。"};
+  if(scope==="range" && (!Number.isSafeInteger(pageFrom) || !Number.isSafeInteger(pageTo) || pageFrom<1 || pageTo<pageFrom))
+    return {error:"请按顺序指定起止页码，从第 1 页开始。"};
   if(scope==="selected" && !source)return {error:"请先选择正文。"};
   if(source && scope==="selected" && source.attachmentKey!==ctx.item.key)return {error:"选段与当前附件不符。"};
   const pageIndex=scope==="selected"?source.pageIndex:scope==="page"?page-1:undefined;
   if(scope==="page" && !(pageIndex>=0))return {error:"尚未加载当前页。"};
-  const job=S.startStudy({...ctx,session},"margin",{scope,selection:source,pageIndex,instruction,choice});
-  return {agent:"margin",job:job.id,background:true};
+  const job=S.startStudy({...ctx,session},"margin",{scope,selection:source,pageIndex,pageFrom,pageTo,instruction,choice,document});
+  return {agent:"margin",job:job.id,background:true,document,scope,pageFrom,pageTo};
 }
 S.agents.register({id:"margin",label:"旁注 Agent",task,tools:[startTool],once:{margin_start:true},commands:{
   旁注:{action:"start",hint:"选段、当前页或全文，可附加要求"},
   继续旁注:{action:"resume",hint:"修订本次预览，例如只改第 2 段",matches:(_,q)=>/^继续旁注/.test(q)}
 },actions:{resume,margin_start:start,start({ctx,session,origin},text){
   const page=S.readingPage(ctx);
-  const scope=text.startsWith("全文")?"all":text.startsWith("选段") || ctx.selection && !text.startsWith("当前页")?"selected":"page";
+  const scope=text.startsWith("全文")?"all":text.startsWith("当前页")?"page":
+    text.startsWith("选段") || ctx.selection?"selected":ctx.reader?"page":"all";
   if(S.plans?.create)return S.plans.create(ctx,session,{template:"paper.margin",target:{scope},instructions:text},{origin,page,source:ctx.selection});
   const result=start({ctx,session,source:ctx.selection,page},{scope,instruction:text});
   return result.error;

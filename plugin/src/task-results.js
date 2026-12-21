@@ -26,6 +26,8 @@ function summary(m,allowed=true){
   const t=m.study,live=S.studyJob(m);
   const status={job:t.id,kind:t.kind,title:t.title,agent:m.agent,source:t.item,target:t.target,arxiv:t.arxiv,
     status:live?S.tasks.taskStatus(live):t.status,parent:t.parent};
+  if(t.kind==="margin")Object.assign(status,{document:t.document,scope:t.scope,page:t.pageIndex==null?undefined:t.pageIndex+1,
+    pageFrom:t.pageFrom,pageTo:t.pageTo,marginStats:t.marginStats});
   if(!allowed)return status;
   return {...status,phase:live?.phase || t.phase,goal:t.goal,waitingReason:t.waitingReason,inspection:t.inspection,
     repairOutcome:t.repairDecision?.outcome,
