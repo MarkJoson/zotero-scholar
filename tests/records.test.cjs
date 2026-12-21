@@ -344,3 +344,20 @@ test("V12 schema 3 orphan rows are preserved for inspection, never silently drop
   assert.deepEqual(retry.migration,first.migration);
   assert.match(retry.migration.issues[0],/orphan/);
 });
+
+test("V12 never switch schema before validating the source dataset version and referenced rows",async()=>{
+  const database=db();
+  database.rows=schema3();
+  const m=JSON.parse(database.rows.get("manifest"));
+  m.fields.version=42;
+  database.rows.set("manifest",JSON.stringify(m));
+  const unknown=new Map(database.rows);
+  await assert.rejects(new core.Records(database).open(null),/旧会话数据版本/);
+  assert.deepEqual(database.rows,unknown);
+  database.rows=schema3();
+  database.rows.delete('["task","s","t"]');
+  const damaged=new Map(database.rows);
+  await assert.rejects(new core.Records(database).open(null),/缺失记录/);
+  assert.deepEqual(database.rows,damaged);
+  assert.equal(database.writes.length,0);
+});

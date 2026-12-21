@@ -324,7 +324,9 @@ class LegacyRows extends Map<string,string>{
 }
 function fromSchema3(rows:Rows){
   const source=new LegacyRows(rows)
-  const state=migrateTasks(decode(source))
+  const raw=decode(source)
+  if(raw.version!==1)throw Error("无法识别旧会话数据版本，已停止升级。")
+  const state=migrateTasks(raw)
   if(source.unseen.size){
     const migration:Migration=state.migration ||= {issues:[],aliases:[],quarantined:[]}
     for(const sourceKey of source.unseen){
