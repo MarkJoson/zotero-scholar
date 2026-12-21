@@ -14,7 +14,101 @@
 
   let idCounter = 0;
   let projects = new Map();
-  const book = S.core && new S.core.TaskBook();
+  const book = S.core && new S.core.TaskBook(row=>plans.get(row.owner+"/"+row.id));
+  const links = new Map(), detached = new Map();
+  let migration;
+
+  // A link is a runtime presentation handle only. The saved task row owns
+  // the checkpoint. Opening it needs no conversation and sends no prompt.
+  function registerTask(session,message,key) {
+    const study=message.study;
+    if(!book || !study?.id || study.forkOwner)return;
+    const known=book.record(study.id);
+    const projectId=key ?? known?.projectId ?? [...projects].find(([,p])=>p.sessions.includes(session))?.[0];
+    if(projectId==null)return;
+    const row=book.register({id:study.id,projectId,owner:session.id,backend:session.backend,effort:session.effort,study});
+    message.study=row.study;
+    message.taskRef={taskId:row.id};
+    links.set(row.id,{session,message});
+    return row;
+  }
+  function taskEntries(project){
+    const key=typeof project==="string"?project:project && [...projects].find(([,v])=>v===project)?.[0];
+    if(!book || project && key===undefined)return;
+    return [...book.records(key)].map(row=>links.get(row.id)).filter(Boolean);
+  }
+  function removeTask(message){
+    const id=message.study?.id;
+    if(!id || message.study.forkOwner || links.get(id)?.message!==message)return;
+    const {session}=links.get(id);
+    links.delete(id);
+    book.remove(id);
+    if(detached.has(session.id) && !session.messages.some(m=>links.get(m.study?.id)?.session===session))
+      detached.delete(session.id);
+  }
+  function taskRow(row){
+    const {session,message}=links.get(row.id);
+    const {study,taskRef,...view}=message;
+    const data={...row,view,backend:session.backend,effort:session.effort};
+    delete data.detachedUsage;
+    if(detached.has(session.id) && session.usage)data.detachedUsage=session.usage;
+    return data;
+  }
+  function loadTasks(raw,recovered){
+    book?.reset();links.clear();detached.clear();
+    if(!book)return;
+    const owners=new Map();
+    for(const project of projects.values())for(const session of project.sessions)owners.set(session.id,session);
+    for(const row of raw.tasks || []){
+      const {id,owner,projectId,study,view,backend,effort,detachedUsage}=row;
+      if(!study?.id || !projects.has(projectId))throw Error("任务缺少项目或编号");
+      const task=book.register({id,owner,projectId,study,backend,effort});
+      const original=owners.get(owner);
+      const link=original?.messages.find(m=>m.taskRef?.taskId===id && !m.taskRef.readOnly);
+      const message=link || {...view,role:"assistant",local:true,taskRef:{taskId:id}};
+      let session=original;
+      if(!link){
+        session=detached.get(owner);
+        if(!session){
+          session={id:owner,backend,effort,title:study.title || "项目任务",status:"idle",draft:"",
+            messages:[],usage:detachedUsage,remoteId:null,remoteIds:[],pending:true,taskView:true};
+          detached.set(owner,session);
+        }
+        session.messages.push(message);
+      }
+      message.study=task.study;
+      if(interruptTranscript([message]))recovered.count++;
+      links.set(id,{session,message});
+    }
+  }
+  function openTask(key,session,message){
+    const project=projects.get(key);
+    if(!project || book?.record(message.study?.id)?.projectId!==key || links.get(message.study.id)?.session!==session)return false;
+    if(!session.taskView)return select(key,session.id);
+    project.active=null;
+    project.taskView=session;
+    return true;
+  }
+  function detach(key,session,receipts){
+    if(!remove(key,session.id))return false;
+    const owned=new Set(receipts.map(m=>m.study.id));
+    const messages=session.messages.filter(m=>receipts.includes(m) || owned.has(m.batchNote));
+    const {id,backend,effort,usage}=session;
+    const costs={};
+    for(const {study} of receipts)for(const bucket of study.costs || []){
+      for(const [kind,counts] of Object.entries(S.usage.normalize(bucket.usage,false) || {})){
+        const total=costs[kind] ||= {};
+        for(const [field,n] of Object.entries(counts))total[field]=(total[field]||0)+n;
+      }
+    }
+    for(const [kind,total] of Object.entries(costs))
+      total.calls=Object.fromEntries(Object.entries(usage?.[kind]?.calls || {}).filter(([,call])=>owned.has(call.task)));
+    for(const prop of Object.keys(session))delete session[prop];
+    Object.assign(session,{id,backend,effort,messages,usage:costs,status:"idle",draft:"",pending:true,taskView:true,
+      title:receipts[0].study.title || "项目任务",remoteId:null,remoteIds:[]});
+    detached.set(id,session);
+    return true;
+  }
   let plans = new Map(), templates = [], research = {};
   let statePath = null;
   let dirty = false, journal, records, migrationNotice = "";
@@ -35,7 +129,7 @@
       if(intent.kind==="model" && sessionId){
         if(!records.hasOwner(sessionId,taskId))return records.save(snapshot(),[edit]);
         if(receipt && !save){
-          const session=S.store.allSessions().find(s=>s.id===sessionId);
+          const session=links.get(taskId)?.session || S.store.allSessions().find(s=>s.id===sessionId);
           const task=taskId && session?.messages.find(m=>m.study?.id===taskId)?.study;
           if(session?.usage && (!taskId || task))
             return records.saveUsage(sessionId,S.usage.normalize(session.usage),task,edit);
@@ -332,12 +426,16 @@
     return result;
   }
 
-  function exportSession(session) {
+  function exportSession(session, persist=false) {
     return {
       id: session.id,
       title: session.title,
       backend: session.backend,
-      messages: sanitizeValue(session.messages, 0, []),
+      messages: sanitizeValue(persist ? session.messages.map(m=>{
+        if(!m.taskRef || m.taskRef.readOnly)return m;
+        const {study,...link}=m;
+        return link;
+      }) : session.messages, 0, []),
       ...(session.usage?{usage:S.usage.normalize(session.usage)}:{}),
       ...(session.papers?.length?{papers:S.papers.normalize(session.papers)}:{}),
       archived: session.archived,
@@ -356,7 +454,7 @@
     projects.forEach(function (project, key) {
       const sessionsOut = [];
       for (let i = 0; i < project.sessions.length; i++) {
-        sessionsOut.push(exportSession(project.sessions[i]));
+        sessionsOut.push(exportSession(project.sessions[i],true));
       }
       const saved = { sessions: sessionsOut, active: project.active };
       if (project.composer) {
@@ -366,12 +464,10 @@
       }
       defineOwn(projectsOut, key, saved);
     });
-    // Commit plans, templates and their conversation references atomically.
-    const refs = new Set();
-    for (const project of projects.values()) for (const session of project.sessions)
-      for (const message of session.messages) if (message.study?.id) refs.add(session.id + "/" + message.study.id);
-    const records = Array.from(plans).filter(([key]) => refs.has(key)).map(([,value]) => value);
+    const records = Array.from(plans.values());
     return { version: VERSION, projects: projectsOut,
+      ...(migration?{migration}:{}),
+      ...(book?{tasks:[...book.records()].map(taskRow)}:{}),
       ...(!journal?.operations && operations.size ? {operations:[...operations]} : {}),
       ...(Object.keys(research).length ? {research} : {}),
       ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) };
@@ -463,7 +559,11 @@
     operations = journal?.operations ? await journal.operations() : new Map(raw.operations || []);
     intents = journal?.lookup ? intentWriter(journal) : null;
     const recovered = { count: 0 };
+    if(S.core?.migrateTasks)raw=S.core.migrateTasks(raw);
+    migration=raw.migration;
+    if(migration?.issues?.length)migrationNotice=[migrationNotice,...migration.issues].filter(Boolean).join(" ");
     projects = normalizeLoaded(raw, recovered);
+    loadTasks(raw,recovered);
     research = isPlainObject(raw.research) ? raw.research : {};
     // Legacy requests lack a reliable binding to the actual selection. Reserve
     // their numbers without treating an absent digest as permission to replay.
@@ -504,8 +604,8 @@
     if(!records && S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
       await IOUtils.copy(path,path+".pre-plans",{noOverwrite:true});
     }
-    book?.reset();
     S.plans?.recover(projects);
+    if(detached.size)S.plans?.recover([{sessions:[...detached.values()]}]);
     if (records && !opened.state) {
       if (legacy && digest !== await IOUtils.computeHexDigest(path,"sha256"))
         throw Error("导入时旧会话文件已变更，请重新启动。");
@@ -590,6 +690,7 @@
     if (!BACKENDS.includes(backend)) return null;
     const entry=ensureProject(key);
     if (!entry) return null;
+    delete entry.taskView;
     const draft=entry.composer ||= blank(backend,effort,collectIds());
     if (draft.backend!==backend) {
       draft.backend=backend;
@@ -602,6 +703,16 @@
   // Preserve object identity for callbacks, across views and the first send.
   function promote(key, draft) {
     const entry=projects.get(key);
+    if(entry?.taskView===draft && detached.get(draft.id)===draft){
+      delete entry.taskView;
+      delete draft.taskView;
+      delete draft.pending;
+      detached.delete(draft.id);
+      entry.sessions.unshift(draft);
+      entry.active=draft.id;
+      touch();
+      return;
+    }
     if (!entry || entry.active!==null || entry.composer!==draft) throw new Error("当前草稿已切换。");
     delete draft.pending;
     entry.composer=null;
@@ -656,6 +767,7 @@
     if (!entry) return false;
     const session = findSession(entry, id);
     if (!session || session.archived) return false;
+    delete entry.taskView;
     if (entry.active === id) return true;
     entry.active = id;
     touch();
@@ -735,7 +847,10 @@
     interruptTranscript(messages);
     for(const m of messages){
       if(m.choice)delete m.choice.undo;
-      if(S.plans && m.study?.id)m.study.forkOwner=m.study.forkOwner || source.id;
+      if(m.study?.id && book){
+        m.study.forkOwner ||= source.id;
+        m.taskRef={taskId:m.study.id,readOnly:true,revisionId:m.study.edition};
+      }
       if(S.plans && m.editionRef)m.editionRef.forkOwner=m.editionRef.forkOwner || source.id;
     }
 
@@ -760,7 +875,10 @@
   }
 
   S.store = {
-    book, init, close, touchDraft, operation, acceptOperation,
+    book, registerTask, removeTask, detach, openTask, taskEntries,
+    taskEntry:id=>links.get(id),
+    taskOwners:()=>[...S.store.allSessions(),...detached.values()],
+    init, close, touchDraft, operation, acceptOperation,
     get intents(){return intents;},
     readPersisted: () => records.read(),
     get migrationNotice() {return migrationNotice;},

@@ -25,8 +25,12 @@ const waiting=new WeakMap(),extras=new Map();
 function event(plan,type,fields={}){
   S.core.appendEvent(plan,type,fields,Date.now());
   S.store.touch();
+  S.store.book?.notify?.(plan.id,plan.seq);
 }
 function init(session,message,custom){
+  const existing=get(session,message);
+  if(existing)return existing;
+  S.store.registerTask?.(session,message);
   const t=message.study;
   const [template,title,steps]=builtin[t.kind] || [custom?.template || t.templateSnapshot?.id,t.title,[]];
   const rows=steps.filter(([k])=>k!=="repair" || t.mode==="tex");
@@ -34,14 +38,14 @@ function init(session,message,custom){
     id,title,executor,retryKey,native:true,dependsOn:i?[rows[i-1][0]]:[]
   }));
   const plan={owner:session.id,id:t.id,title,template,templateVersion:t.templateSnapshot?.version || 1,
-    status:t.status,version:1,seq:0,phases:phases.map(p=>({...p,state:"pending"})),runs:[],events:[],revisions:[],
+    readOnly:!!t.forkOwner,status:t.status,version:1,seq:0,phases:phases.map(p=>({...p,state:"pending"})),runs:[],events:[],revisions:t.revisions || [],
     target:{library:t.library,parent:t.parent,item:t.item,target:t.target,arxiv:t.arxiv},instructions:t.instruction};
   S.store.plans().set(key(session,message),plan);
   event(plan,"task.created",{template,phases:copy(plan.phases)});
   return plan;
 }
 function overlay(session,message,steps){
-  const p=get(session,message);
+  const p=init(session,message);
   if(!steps?.length)return;
   const merged=[];
   for(const anchor of [...p.phases,null]){
@@ -60,20 +64,14 @@ function overlay(session,message,steps){
 }
 function get(session,message){
   if(!message?.study?.id || !session)return;
-  S.store.book?.bind(session.id,message);
-  const p=S.store.plans().get(key(session,message)) || init(session,message);
-  const t=message.study,live=S.studyJob?.(message);
-  p.status=extras.has(message)?t.status:live?S.tasks.taskStatus(live):t.status;
-  p.revisions=t.revisions || [];
-  p.readOnly=!!t.forkOwner;
-  return p;
+  return S.store.plans().get(key(session,message));
 }
 function recover(projects){
   for(const project of projects.values())for(const session of project.sessions){
     for(const m of session.messages){
       if(!m.study?.id)continue;
       const known=S.store.plans().has(key(session,m));
-      const p=get(session,m);
+      const p=init(session,m);
       if(!known)sync(session,m);
       for(const phase of p.phases)if(phase.state==="running")phase.state="waiting";
       if(p.runs.at(-1)?.end==null && p.runs.length){
@@ -89,8 +87,9 @@ function mark(p,phase,state,summary){
   event(p,"phase."+state,{id:phase.id,summary});
 }
 function sync(session,message,job){
-  const t=message.study,p=get(session,message);
-  if(!p)return;
+  const t=message.study,p=init(session,message);
+  p.status=job && !extras.has(message)?S.tasks.taskStatus(job):t.status;
+  p.revisions=t.revisions || [];
   const phase=id=>p.phases.find(q=>q.id===id && q.native);
   if(t.kind==="full"){
     const stages=t.stages || [];
@@ -128,7 +127,7 @@ function sync(session,message,job){
   }
 }
 function beginRun(session,message){
-  const p=get(session,message),t=message.study;
+  const p=init(session,message),t=message.study;
   // Keep the retry counter for revision policy. Every actual dispatch,
   // including a continuation, gets a separate accounting identity.
   t.runNumber=p.runs.length+1;
@@ -147,6 +146,8 @@ function beginRun(session,message){
 function finishRun(session,message,status){
   const p=get(session,message),run=p.runs.at(-1),t=message.study;
   if(!run || run.end)return;
+  p.status=t.status;
+  p.revisions=t.revisions || [];
   Object.assign(run,{end:Date.now(),status:status || t.status,error:t.error,edition:t.edition,result:t.result,requests:t.requests});
   event(p,"run.finished",{status:status || t.status,error:t.error,edition:t.edition});
   if(t.repairDecision)run.repairDecision={...t.repairDecision};
@@ -328,6 +329,6 @@ function control(ctx,session,m,action,instruction){
   if(action==="resume" && !job?.running)return S.retryStudy(ctx,session,m,undefined,{resume:true,hint:instruction});
   return S.tasks.control(job,action,instruction);
 }
-S.plans={event,builtin,overlay,runExtra,extra:m=>extras.has(m),busy:id=>[...extras.values()].some(j=>j.thread.id===id),
+S.plans={init,event,builtin,overlay,runExtra,extra:m=>extras.has(m),busy:id=>[...extras.values()].some(j=>j.thread.id===id),
   stopAll(){for(const job of extras.values())job.abort.abort();},get,edit,recover,control,sync,boundary,checkpoint,createCustom,beginRun,finishRun};
 })(Scholar);

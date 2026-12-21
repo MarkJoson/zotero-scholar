@@ -13,7 +13,7 @@ function fixture(kind="full"){
   const session={id:"session",messages:[message]};
   const job={thread:session,message,kind,ctx:{},opts:{},validators:[],cards:[{checked:true,p:{}}],
     abort,signal:abort.signal,update(){},refresh(){S.plans.sync(session,message,job);}};
-  const plan=S.plans.get(session,message);
+  const plan=S.plans.init(session,message);
   const edit=op=>S.plans.edit(session,message,plan.version,op);
   const query=(action,args={})=>S.agents.delegate("plan",{session},{job:"task",action,version:plan.version,...args});
   return {S,plan,message,session,job,edit,query};
@@ -108,4 +108,19 @@ test("R06 appended checks execute on the original paper once, without running tr
   assert.equal(job.message.study.phaseResults.qa,"已查证");
   message.study.forkOwner="origin";
   await assert.rejects(S.plans.runExtra({},session,message),/原会话/);
+});
+
+test("reading an unknown task or an existing plan never registers it or mutates its snapshot",()=>{
+  const {S,session,message,plan}=fixture();
+  const miss={study:{id:"missing"}};
+  const before=JSON.stringify(plan);
+  S.store.registerTask=()=>assert.fail("registered during read");
+  S.store.touch=()=>assert.fail("write during read");
+  message.study.revisions=[{number:1}];
+  for(let n=0;n<100;n++){
+    assert.equal(S.plans.get(session,miss),undefined);
+    assert.equal(S.plans.get(session,message),plan);
+  }
+  assert.equal(JSON.stringify(plan),before);
+  assert.equal(S.store.plans().size,1);
 });

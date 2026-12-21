@@ -13,7 +13,7 @@ async function startup(){
     }
   }}};
   const {Scholar,startup}=new Function("Services","PathUtils","Zotero","ChromeUtils",
-    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}},{importESModule:()=>({Sqlite:{shutdown:{addBlocker(){},removeBlocker(){}},openConnection:()=>({execute(){}})}})});
+    fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}},{importESModule:()=>({Sqlite:{shutdown:{addBlocker(){},removeBlocker(){}},openConnection:()=>({execute(){return [];},executeTransaction:fn=>fn(),close(){}})}})});
   Scholar.core=require("./core.cjs");
   await startup({id:"test",rootURI:"plugin/"});
   return Scholar;
@@ -124,7 +124,7 @@ test("V14 quit during initial SQLite read closes once without mounting UI",async
     store:{async init(_,db){journal=db;},async close(){await journal.close();}}});
   const ready=host.startup({id:"fixture",version:"3.0.0",rootURI:"."});
   const earlyQuit=blocker();
-  finish({async execute(){},async close(){closed++;}});
+  finish({async execute(){return [];},executeTransaction:fn=>fn(),async close(){closed++;}});
   await Promise.all([ready,earlyQuit,host.shutdown()]);
   assert.equal(closed,1);
   assert.equal(started,0);

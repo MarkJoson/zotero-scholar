@@ -170,6 +170,7 @@ test("a saved translation calls the native workflow once with the new paper and 
   const old={study:{kind:"full",id:"OLDID",parent:"OLDPAPER",result:"OLDKEY01",arxiv:"2310.09971v4",
     instructions:"do not copy",mode:"tex"}};
   session.messages.push(old);
+  S.plans.init(session,old);
   const t=T.save(T.fromTask(session,old));
   assert.equal(t.phases[0].tool,"paper.translate");
   assert.doesNotMatch(JSON.stringify(t),/OLD|2310|do not copy/);
@@ -269,7 +270,7 @@ test("native steps keep their positions and dependencies while discarding runtim
   const {S,T,ctx,session}=fixture();
   const msg={study:{kind:"full",mode:"tex",library:1,parent:"OLDPAPER",id:"T"}};
   session.messages.push(msg);
-  const plan=S.plans.get(session,msg);
+  const plan=S.plans.init(session,msg);
   S.plans.edit(session,msg,plan.version,{action:"add",id:"q1",title:"查找术语",executor:"tool",tool:"grep",
     instruction:"rollout",after:"translate",dependsOn:["translate"]});
   S.plans.edit(session,msg,plan.version,{action:"add",id:"q2",title:"核对",executor:"user",parentId:"review",dependsOn:["q1"]});
@@ -307,7 +308,7 @@ test("copying a native plan restores its added tool between translate and compil
   const {S,T,ctx,session,calls}=fixture();
   const old={study:{id:"source",kind:"full",mode:"tex",library:1,parent:"FIRSTDOC"}};
   session.messages.push(old);
-  const original=S.plans.get(session,old);
+  const original=S.plans.init(session,old);
   S.plans.edit(session,old,original.version,{action:"add",id:"reviewer",title:"读取当前题录",
     executor:"tool",tool:"read",after:"translate",dependsOn:["translate"]});
   const template=T.save(T.fromTask(session,old));

@@ -59,7 +59,9 @@ function track(thread,message){
 }
 function reindex(){
   sources=new Map();
-  for(const thread of S.store.allSessions())for(const message of thread.messages)track(thread,message);
+  const rows=S.store.taskEntries?.();
+  if(rows)for(const {session,message} of rows)track(session,message);
+  else for(const thread of S.store.allSessions())for(const message of thread.messages)track(thread,message);
 }
 function* tasks(parent,source){
   if(!sources)reindex();
@@ -171,7 +173,7 @@ async function preferred(parent,{arxiv,mode,item,inputHash,main,ocr,cache}){
 }
 function emit(session,message,type,r){
   if(!S.plans?.event || !session)return;
-  S.plans.event(S.plans.get(session,message),type,{
+  S.plans.event(S.plans.init(session,message),type,{
     number:r.number,base:r.base,edition:r.edition,result:r.result,pages:r.pages});
 }
 function record(job,report){

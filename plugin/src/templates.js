@@ -164,7 +164,7 @@ function localArgs(phase,selected){
     default:throw Error("当前工具不可用，请更换执行者或跳过本步骤。");
   }
 }
-const findMessage=id=>S.store.allSessions().flatMap(s=>s.messages).find(m=>m.study?.id===id && !m.study.forkOwner);
+const findMessage=id=>(S.store.taskOwners?.() || S.store.allSessions()).flatMap(s=>s.messages).find(m=>m.study?.id===id && !m.study.forkOwner);
 async function child(run,phase,target,selected,onContextInput){
   const {ctx,session,message,signal}=run,info=message.study;
   const existing=info.children?.[phase.id];

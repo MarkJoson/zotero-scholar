@@ -115,7 +115,7 @@ test("M8 removing chat keeps only owned tasks, linked previews, task costs and r
   Object.assign(session,{backend:"opencode",status:"idle",title:"private chat",draft:"secret draft",
     endpoint:"managed:model",remoteId:"ses_private",remoteIds:["ses_private"],effort:"high"});
   project.sessions.push(session);project.active=session.id;
-  S.store.book.bind(session.id,message);
+  S.store.registerTask(session,message,ctx.key);
   Object.assign(info,{title:"task",status:"已完成"});
   const linked={batchNote:info.id,text:"preview"};
   session.messages.unshift({role:"user",text:"private question"},{role:"assistant",text:"private answer"});
@@ -135,9 +135,12 @@ test("M8 removing chat keeps only owned tasks, linked previews, task costs and r
   assert.equal(session.messages[0].study,info);
   assert.doesNotMatch(saved,/private|secret draft|elsewhere/);
   await S.store.init("store");
-  const [retained]=S.store.liveProject(ctx.key).sessions;
+  assert.equal(S.store.liveProject(ctx.key).sessions.length,0);
+  const {session:retained,message:card}=S.store.taskEntry(info.id);
+  assert.equal(S.store.openTask(ctx.key,retained,card),true);
+  assert.equal(S.store.liveProject(ctx.key).sessions.length,0);
   assert.equal(retained.id,"user");
-  assert.match(retained.title,/保留任务/);
+  assert.equal(retained.title,"task");
   assert.equal(retained.draft,"");
   assert.equal(retained.remoteId,null);
   assert.equal(retained.usage.full.total,60);

@@ -1,6 +1,6 @@
 (function(S){
 "use strict";
-const jobs=S.store?.book || new Map(),subscribers=new Set();
+const jobs=S.store?.book?.jobs || new Map(),subscribers=new Set();
 const labels=Object.fromEntries((S.agents?.tasks() || []).map(t=>[t.kind,t.label]));
 labels.library="文库整理";
 const roleFor=kind=>S.agents.task(kind)?.role || "chat";
@@ -55,7 +55,11 @@ function digest(report){
 function latest(session){
   return session.messages.findLast(m=>m.study?.kind==="full");
 }
-const jobFor=m=>jobs.get(m) || null;
+function jobFor(m){
+  if(!m?.study || m.study.forkOwner)return null;
+  const job=jobs.get(m.study.id);
+  return job?.message.study===m.study?job:null;
+}
 function requestStats(t){
   if(!t)return "";
   const extra=[t.supplements && "补译 "+t.supplements,t.splits && "拆批 "+t.splits,
@@ -137,13 +141,13 @@ S.studyActive=id=>{
   return false;
 };
 S.studyBusy=message=>busy(jobFor(message)) || !!S.plans?.extra(message) || !!S.templates?.active(message) || !!S.revisions?.publishing(message);
-S.forgetStudy=message=>{if(!S.studyBusy(message))jobs.delete(message);};
+S.forgetStudy=message=>{if(!S.studyBusy(message))jobs.delete(message.study.id);};
 S.stopStudy=()=>{S.plans?.stopAll();S.templates?.stopAll();for(const job of jobs.values())job.abort.abort();jobs.clear();};
 
 // The receipt belongs to one transcript. A fork may contain a copy of the
 // same public ID, but it must never take over another job or its model turn.
 function createJob(ctx,session,message,opts){
-  S.store.book?.bind(session.id,message);
+
   const info=message.study,task=definition(info.kind);
   const context={parent:ctx.parent,item:ctx.item,title:info.title,key:ctx.key};
   const sameThread=info.bindingOwner===session.id;
@@ -184,7 +188,7 @@ function execute(job,win,phase,operation){
   Object.assign(job,{win,config:S.config(),abort,signal:abort.signal,started:Date.now(),running:true,
     error:undefined,warning:"",receipt:"",missingKey:false,fraction:undefined,phase});
   Object.assign(info,{status:"进行中",phase,error:undefined,failed:false});
-  jobs.set(job.message,job);
+  jobs.set(job.id,job);
   const seat=S.batches?.acquire?.(job);
   if(!seat && !job.restoring)S.plans?.beginRun(job.thread,job.message);
   job.previewReady=false;
@@ -215,7 +219,7 @@ function execute(job,win,phase,operation){
       job.running=false;job.config=null;job.win=null;
       if(job.restoring){
         // A failed rebind never overwrites the recoverable snapshot.
-        jobs.delete(job.message);
+        jobs.delete(job.id);
         Object.assign(info,{status:"等待处理",failed:true,error:job.error});
         S.store.touch();
       }else {job.refresh();S.plans?.finishRun(job.thread,job.message);}
@@ -240,7 +244,7 @@ S.startStudy=(ctx,kind,opts,retry)=>{
   const parent=ctx.parent;
   if(retry && busy(jobFor(retry)))throw Error("任务仍在运行。");
   if(!retry && task.openSession)session=task.openSession(ctx,session,opts);
-  const prior=retry?.study;
+  const prior=retry?.study && {...retry.study};
   const id=prior?.id || Zotero.Utilities.randomString(18);
   const message=retry || {role:"assistant",local:true,text:task.label};
   message.agent=task.agent;
@@ -262,17 +266,19 @@ S.startStudy=(ctx,kind,opts,retry)=>{
       prior.bindingOwner===session.id && prior.remoteId){
     Object.assign(message.study,{remoteId:prior.remoteId,remoteKeys:prior.remoteKeys,bindingOwner:prior.bindingOwner,provider:prior.provider});
   }
+  if(retry)S.store.registerTask?.(session,message,ctx.key);
   const job=createJob(ctx,session,message,opts);
   function apply(){
     ctx.operation?.newSession?.apply();
-    if(session.pending)S.store.promote(ctx.key,session);
+    if(session.pending && !session.taskView)S.store.promote(ctx.key,session);
     if(!retry){
       if(!session.messages.length && !task.openSession)session.title=task.label+" · "+ctx.title.slice(0,26);
       session.messages.push(message);
+      S.store.registerTask?.(session,message,ctx.key);
     }
     task.initialize?.(job,prior);
     if(!prior && ctx.planOverlay)S.plans.overlay(session,message,ctx.planOverlay.phases);
-    else if(ctx.operation)S.plans.get(session,message);
+    else S.plans?.init?.(session,message);
   }
   function dispatch(){
     execute(job,ctx.win,"读取文献",task.run);
@@ -296,7 +302,7 @@ function discard(session,message){
   const index=session.messages.indexOf(message);
   if(index>=0)session.messages.splice(index,1);
   S.store.plans().delete(session.id+"/"+message.study.id);
-  S.store.book?.drop(message);
+  S.store.removeTask?.(message);
 }
 function inputs(ctx,info,live){
   const itemFor=key=>key && Zotero.Items.getByLibraryAndKey(info.library,key);
@@ -496,7 +502,11 @@ S.agents?.register({id:"tasks",label:"任务进度",commands:{
 },actions:{
   status:({session},q)=>S.reportText(reportFor(session,q)) || "当前对话没有对应任务。"
 }});
-S.tasks={resultKey,discard,enqueue,continue:continueTask,restore,canRestore,canResume,select,control,labels,names,digest,taskStatus,roleFor,requestStats,latest,
+S.tasks={
+  get:id=>S.store.book?.get(id),
+  list:(key,filter)=>S.store.book?.list(key,filter) || [],
+  observe:(id,seq,listener)=>S.store.book.observe(id,seq,listener),
+  resultKey,discard,enqueue,continue:continueTask,restore,canRestore,canResume,select,control,labels,names,digest,taskStatus,roleFor,requestStats,latest,
   subscribe(emit){subscribers.add(emit);return ()=>subscribers.delete(emit);}
 };
 })(Scholar);

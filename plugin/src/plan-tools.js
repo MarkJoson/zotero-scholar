@@ -94,7 +94,7 @@ function replay(ctx,session,receipt,operation){
     S.choiceCards.open(ctx,session,receipt);
     return {...receipt,pending:!proposal.done,status:proposal.done || "待确认",message:proposal.done || "请核对所选文献。"};
   }
-  const owner=receipt.translationSession?S.store.allSessions().find(s=>s.id===receipt.translationSession):session;
+  const owner=receipt.translationSession?(S.store.taskOwners?.() || S.store.allSessions()).find(s=>s.id===receipt.translationSession):session;
   const message=owner?.messages.find(m=>m.study?.id===receipt.taskId && !m.study.forkOwner);
   if(!message)return {...receipt,status:"任务已移除",error:"原任务已移除。"};
   const info=message.study,live=S.studyJob?.(message),queued=info.pendingCommands?.some(c=>c.id===receipt.operationId);

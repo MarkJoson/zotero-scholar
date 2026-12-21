@@ -18,6 +18,51 @@
    try{await db.commit(new Map([["bad",null]]),["id"]);}catch{failed=true;}
    if(!failed || (await db.read()).get("id")!=="one")throw Error("rollback");
    await db.close();
+   // Freeze the old schema before opening the upgraded journal. Exercise
+   // Gecko's numeric bindings and rollback of failed table migration.
+   const oldDB=await Sqlite.openConnection({path});
+   const legacyRows={
+     manifest:{schema:3,legacy:"frozen",fields:{version:1},projects:["p"],research:[],plans:[["s","t"]]},
+     '["project","p"]':{attrs:{active:"s"},sessions:["s"],composer:false},
+     '["session","s"]':{info:{title:"Archived",backend:"chat"},count:1},
+     '["draft","p","s"]':"pending",
+     '["message","s",0]':{body:{role:"assistant",text:"ready"},task:"t"},
+     '["task","s","t"]':{id:"t",revisions:[{number:1,adopted:true}]},
+     '["plan","s","t"]':{plan:{owner:"s",id:"t",seq:1,phases:[]},events:1,runs:1},
+     '["event","s","t",0]':{seq:1},
+     '["run","s","t",0]':{number:1}
+   };
+   await oldDB.execute("DELETE FROM records");
+   for(const [key,row] of Object.entries(legacyRows))
+     await oldDB.execute("INSERT INTO records(key,value) VALUES(:key,:value)",{key,value:JSON.stringify(row)});
+   await oldDB.close();
+   db=await open();
+   const previous=await db.read();
+   let rolledBack=false;
+   try{await db.upgrade(previous,new Map([["bad",null]]));}catch{rolledBack=true;}
+   if(!rolledBack || (await db.read()).get("manifest")!==previous.get("manifest"))throw Error("upgrade rollback");
+   const records=new Scholar.core.Records(db);
+   const migrated=(await records.open("frozen")).state;
+   if(!migrated.tasks[0].study.revisions[0].adopted ||
+      migrated.projects.p.sessions[0].messages[0].taskRef.taskId!=="t")throw Error("task migration");
+   const messages=Array.from({length:55},(_,i)=>({sessionId:"s",seq:i+1,body:{text:String(i+1)}}));
+   const plan=migrated.plans[0];
+   for(let i=0;i<55;i++)plan.events.push({seq:++plan.seq});
+   if(!await records.commit({messages,plans:[plan]}))throw Error("incremental write");
+   const last=await records.messages("s");
+   if(last.length!==50 || last[0].seq!==6 || (await records.messages("s",6)).at(-1).body.text!=="5" ||
+      (await records.events("t",54))[1].seq!==56 || (await records.sessions("p"))[0].title!=="Archived")
+     throw Error("numeric pages");
+   const reopened=(await records.open("frozen")).state;
+   reopened.projects.p.sessions=[];
+   reopened.projects.p.active=null;
+   await records.save(reopened);
+   await db.close();
+   db=await open();
+   const detached=(await new Scholar.core.Records(db).open("frozen")).state;
+   if(detached.tasks[0].id!=="t" || detached.projects.p.sessions.length || detached.plans[0].events.length!==56)
+     throw Error("detached restart");
+   await db.close();
    const legacy=PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json");
    const store=Scholar.store;
    const digest=()=>IOUtils.computeHexDigest(legacy,"sha256");

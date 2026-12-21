@@ -3,10 +3,11 @@
   function rows(project, query = "") {
     const q = String(query ?? "").toLowerCase();
     const out = [];
-    (project?.sessions || []).forEach((session) => {
+    const entries=S.store?.taskEntries?.(project) ?? (project?.sessions || []).flatMap(session=>
+      (session.messages || []).slice().reverse().map(message=>({session,message})));
+    entries.forEach(({session,message}) => {
       if (session?.archived) return;
-      const messages = Array.isArray(session?.messages) ? session.messages.slice().reverse() : [];
-      messages.forEach((message) => {
+
         const info = message?.study;
         if (!info || !info.id || info.forkOwner) return;
         const job = S.studyJob(message);
@@ -19,7 +20,6 @@
         const fields = [title, agent, phase, status, session.title, info.id, info.kind];
         if (q && !fields.some((v) => String(v ?? "").toLowerCase().includes(q))) return;
         out.push({session,message,title,agent,phase,status,active,waiting});
-      });
     });
     const rank = (r) => r.active ? 0 : r.waiting ? 1 : 2;
     return out.sort((a, b) => rank(a) - rank(b) || (b.message.study.startedAt || 0) - (a.message.study.startedAt || 0));

@@ -421,7 +421,7 @@
     function state() {
       const project = store.liveProject(key);
       const session = project.sessions.find(s => s.id === project.active && !s.archived) ||
-        project.composer || compose(ctx.libraryID?"opencode":"chat");
+        project.taskView || project.composer || compose(ctx.libraryID?"opencode":"chat");
       const task=running.get(session?.id) || S.agents?.progress(session) || S.repairProgress?.(session);
       return {progress:task?.install || task?.phase, startedAt:task?.startedAt,
         title:ctx.title, library:!!ctx.libraryID, project, session, selection:ctx.selection, busyCount:running.size};
@@ -510,9 +510,10 @@
         case "create": compose(value); break;
         case "openStudy": {
           const {session:thread,message}=value;
-          if(!store.liveProject(key).sessions.includes(thread) || thread.archived ||
-            !thread.messages.includes(message) || !message.study)return;
-          store.select(key,thread.id);
+          if(!message.study || !thread.messages.includes(message) || thread.archived)return;
+          if(store.openTask){
+            if(!store.openTask(key,thread,message))return;
+          }else if(!store.select(key,thread.id))return;
           persist();
           ctx.study?.reveal(message.study.id);
           return;

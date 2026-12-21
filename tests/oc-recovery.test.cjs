@@ -54,6 +54,7 @@ async function interrupted(db){
   const S=await open(db),session=S.store.createLive("p","opencode");
   const task={id:"job",stage:"repair",runId:"r1",runNumber:1};
   session.messages.push({role:"assistant",text:"任务",study:task});
+  S.store.registerTask(session,session.messages.at(-1));
   await assert.rejects(S.usage.dispatchCall({usageOwner:session,usageScope:S.usage.attribution(task,true)},
     {kind:"opencode",model:"mock",remoteId:room.id},async ticket=>{
       await ticket.queued(queued.id);

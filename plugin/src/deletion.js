@@ -67,7 +67,7 @@ function unshared(session,plan,pending=[]){
       raw.delete(t.arxiv);
     }
   }
-  for(const other of S.store.allSessions()){
+  for(const other of (S.store.taskOwners?.() || S.store.allSessions())){
     // The repair mirror belongs to this translation. The inverse is not true.
     if(other!==session && !mirrors.has(other.id) && managed(other)){
       for(const id of ids(other))if(remotes.delete(id))shared=true;
@@ -106,7 +106,7 @@ async function cacheEntries(dir){
   return files;
 }
 function unlinkRemote(id){
-  for(const session of S.store.allSessions()){
+  for(const session of (S.store.taskOwners?.() || S.store.allSessions())){
     const clear=obj=>{
       if(obj.remoteId===id)obj.remoteId=null;
       if(obj.remoteIds?.includes(id))obj.remoteIds=obj.remoteIds.filter(v=>v!==id);
@@ -140,42 +140,17 @@ async function removeRemote(win,remotes,available){
     }
   });
 }
-function checkTarget(ctx,session,message,plan){
-  if(!S.store.liveProject(ctx.key).sessions.includes(session) ||
+function checkTarget(ctx,session,message,plan,keep){
+  if(!S.store.liveProject(ctx.key).sessions.includes(session) && !(message && session.taskView && S.store.taskEntry(message.study.id)?.session===session) ||
     (message && !session.messages.includes(message)))throw Error("记录已变更，请重新打开。");
   if(!message && session.messages.filter(m=>m.study).length!==plan.receipts.length ||
       plan.receipts.some((m,i)=>!session.messages.includes(m) || plan.studies[i]!==m.study))
     throw Error("任务已更新，请重新选择要删除的记录。");
-  if(message?S.studyBusy(message):session.status==="running" || S.studyActive(session.id) || plan.receipts.some(m=>S.studyBusy(m)))
+  if(message?S.studyBusy(message):session.status==="running" || !keep && (S.studyActive(session.id) || plan.receipts.some(m=>S.studyBusy(m))))
     throw Error("请先停止运行中的任务。");
-  for(const other of S.store.allSessions()){
+  for(const other of (S.store.taskOwners?.() || S.store.allSessions())){
     if(other.status==="running" && ids(other).some(id=>plan.remotes.has(id)))throw Error("关联的 OpenCode 会话正在运行。");
   }
-}
-// TaskBook, batch rows, plans and external references use the owner ID.
-// Retain that identity while discarding the transcript and its remote binding.
-function retainTasks(session,owned){
-  const taskIds=new Set(owned.map(m=>m.study.id));
-  const messages=session.messages.filter(m=>owned.includes(m) || taskIds.has(m.batchNote));
-  const totals={};
-  for(const m of owned){
-    for(const bucket of m.study.costs || []){
-      for(const [kind,usage] of Object.entries(S.usage?.normalize(bucket.usage,false) || {})){
-        const sum=totals[kind] ||= {};
-        for(const [field,n] of Object.entries(usage))sum[field]=(sum[field] || 0)+n;
-      }
-    }
-  }
-  for(const [kind,row] of Object.entries(totals)){
-    row.calls=Object.fromEntries(Object.entries(session.usage?.[kind]?.calls || {})
-      .filter(([,call])=>taskIds.has(call.task)));
-  }
-  const {id,backend,effort}=session;
-  const title="保留任务 · "+(owned.length===1?owned[0].study.title || owned[0].study.id:owned.length+" 项");
-  for(const key of Object.keys(session))delete session[key];
-  Object.assign(session,{id,title,backend,effort,messages,status:"idle",archived:false,draft:"",
-    remoteId:null,remoteIds:[],endpoint:null});
-  if(Object.keys(totals).length)session.usage=totals;
 }
 function conversationRemotes(session,owned){
   const retained=new Set(owned.flatMap(m=>ids(m.study)));
@@ -199,7 +174,7 @@ async function erase(ctx,session,message,plan,checked){
   const cleanup=keep.length?{...plan,attachments:new Map(),caches:new Set(),
     remotes:conversationRemotes(session,keep),studies:[],receipts:[]}:plan;
   const available=()=>{
-    checkTarget(ctx,session,message,plan);
+    checkTarget(ctx,session,message,plan,keep.length);
     return unshared(session,cleanup,pending);
   };
   const selected=available();
@@ -240,15 +215,14 @@ async function erase(ctx,session,message,plan,checked){
   if(checked.raw)for(const id of selected.raw){
     if(available().raw.has(id))await S.arxiv?.purge?.(id);
   }
-  checkTarget(ctx,session,message,plan);
+  checkTarget(ctx,session,message,plan,keep.length);
   if(message)session.messages.splice(session.messages.indexOf(message),1);
-  else if(keep.length)retainTasks(session,keep);
-  else if(!S.store.remove(ctx.key,session.id))throw Error("会话已变更，请重试。");
+  else if(!(keep.length?S.store.detach(ctx.key,session,keep):S.store.remove(ctx.key,session.id)))throw Error("会话已变更，请重试。");
   for(const m of plan.receipts){
     if(keep.includes(m))continue;
     S.revisions?.forget?.(m);
     S.forgetStudy(m);
-    S.store.book?.drop(m);
+    S.store.removeTask?.(m);
     S.store.plans?.().delete(session.id+"/"+m.study.id);
   }
   S.store.touch();
@@ -327,7 +301,7 @@ S.confirmDeletion=async(ctx,anchor,session,message)=>{
       option("tasks","同时删除关联任务",owned.length,"勾选后可另选清理译文附件、缓存和任务的 OpenCode 记录");
     }
     if(owned.length){
-      const references=S.store.allSessions().filter(other=>other!==session && other.messages.some(m=>
+      const references=(S.store.taskOwners?.() || S.store.allSessions()).filter(other=>other!==session && other.messages.some(m=>
         taskIds.has(m.study?.id) || taskIds.has(m.editionRef?.id) || taskIds.has(m.revisionRef?.id) ||
         taskIds.has(m.parentTask) || taskIds.has(m.study?.batchParent)));
       if(references.length)options.append(el("div","引用会话 · "+references.map(s=>s.title || s.id).join("、")));

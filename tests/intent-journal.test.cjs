@@ -97,6 +97,7 @@ test("a second instance sees unknown billing during an outstanding HTTP call, no
   const db=database(),S=await load(db),owner=S.store.createLive("p","chat");
   const task={id:"t",kind:"full",round:4,runId:"r",stage:"translate"};
   owner.messages.push({role:"assistant",text:"task",study:task});
+  S.store.registerTask(owner,owner.messages.at(-1));
   let posts=0;
   await assert.rejects(submit(S,owner,async()=>{
     posts++;
@@ -194,6 +195,7 @@ function batchFixture(S,storage,fetch,mode="tex"){
   const owner=S.store.allSessions()[0] || S.store.createLive("p","chat");
   if(!owner.messages.length)owner.messages.push({role:"assistant",text:"translate",
     study:{id:"translation-1",kind:"full",round:1,stage:"translate",runId:"run-1"}});
+  S.store.registerTask(owner,owner.messages[0]);
   const win={AbortController,TextDecoder,TextEncoder,crypto:webcrypto,fetch};
   const job={id:"translation-1",thread:owner,message:owner.messages[0],win,opts:{mode},update(){},
     config:{fullModel:"test",fullURL:"https://model.invalid",fullEndpointId:"test-ep",translationConcurrency:1},

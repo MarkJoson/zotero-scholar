@@ -341,7 +341,7 @@ test("TaskBook rebinds the local TeX project and preserves OCR intent across a s
   assert.equal(fresh.ctx.item.key,item.key);
   assert.equal(fresh.message.study.item,item.key);
   assert.equal(fresh.message.study.inputHash,hash);
-  assert.equal(S.store.book.get(tm),fresh);
+  assert.equal(S.store.book.jobs.get(tm.study.id),fresh);
   assert.equal(calls.filter(c=>c==="translate").length,1);
   assert.ok(!calls.includes("download"));
   const [ps,pm]=reload(pdf);

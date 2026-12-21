@@ -86,18 +86,31 @@ test("implicit translation selection is frozen before waiting, same number canno
   assert.equal(replay.reused,true);
   assert.deepEqual(started,["A"]);
 });
-test("Receipt aliases see the same live task but forks have no authority",()=>{
-  const book=new TaskBook();
-  const m={study:{id:"t"}},alias={study:{id:"t"}},fork={study:{id:"t",forkOwner:"a"}};
-  book.bind("a",m);book.bind("a",alias);book.bind("b",fork);
-  book.set(m,123);m.study={id:"t",round:2};
-  assert.equal(alias.study.round,2);
-  assert.equal(book.get(alias),123);
-  assert.equal(book.get(fork),undefined);
-  assert.throws(()=>book.set(fork,1));
-  book.drop(m);
-  assert.equal(book.get(alias),undefined);
-  assert.equal(m.study.round,2);
+test("Tasks own identity without a transcript, with immutable reads and ordered resumable updates",()=>{
+  const plan={events:[],runs:[],seq:0,version:2};
+  const book=new TaskBook(()=>plan);
+  const task={id:"t",owner:"a",projectId:"library",study:{id:"t",projectId:"tex",kind:"full"}};
+  book.register(task);
+  const link=task.study;
+  book.register({...task,study:{...link,round:2}});
+  assert.equal(link.round,2);
+  const [view]=book.list("library",{kind:"full"});
+  assert.equal(view.workspaceId,"tex");
+  view.round=9;
+  assert.equal(book.get("t").round,2);
+  assert.throws(()=>book.register({...task,owner:"b"}));
+  for(let n=0;n<104;n++)appendEvent(plan,"item",{},n);
+  const seen=[];
+  const off=book.observe("t",3,e=>{
+    seen.push(e.seq);
+    if(e.seq===4){appendEvent(plan,"during replay",{},0);book.notify("t");}
+  });
+  assert.deepEqual(seen,Array.from({length:102},(_,i)=>i+4));
+  off();
+  appendEvent(plan,"later",{},0);book.notify("t");
+  assert.equal(seen.at(-1),105);
+  book.remove("t");
+  assert.equal(book.get("t"),undefined);
 });
 test("Event queries resume by sequence, cannot forge sequence or mutate prior entries",()=>{
   const p={events:[],seq:15,version:2,runs:[{}]};

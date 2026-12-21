@@ -16,7 +16,7 @@ function refresh(){
 }
 function find(row){
   if(!row.session)return {};
-  const session=S.store.liveProject(row.project)?.sessions.find(s=>s.id===row.session);
+  const session=S.store.taskEntry?.(row.job)?.session || S.store.liveProject(row.project)?.sessions.find(s=>s.id===row.session);
   const message=session?.messages.find(m=>m.study?.id===row.job && !m.study.forkOwner);
   if(!message || message.study.library!==row.library || message.study.parent!==row.key)return {};
   return {session,message,info:message.study,job:S.studyJob(message)};
@@ -334,7 +334,7 @@ async function recover(){
     if(!pending.has(key))pending.set(key,[]);
     pending.get(key).push(payload);
   }
-  for(const session of S.store.allSessions())for(const message of session.messages){
+  for(const session of (S.store.taskOwners?.() || S.store.allSessions()))for(const message of session.messages){
     const info=message.study;
     if(info?.kind!=="full" || info.forkOwner || S.studyBusy(message))continue;
     const key=slot(session.id,info.id),row=rows.get(key);

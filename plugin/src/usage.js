@@ -228,7 +228,7 @@ function locate(session,owner){
 function recover(pending){
   backlog={ledger:S.store.intents,items:new Map()};
   if(!pending.length)return;
-  const sessions=new Map(S.store.allSessions().map(s=>[s.id,s]));
+  const sessions=new Map((S.store.taskOwners?.() || S.store.allSessions()).map(s=>[s.id,s]));
   for(const {id,owner,payload} of pending){
     const target=locate(sessions.get(owner.sessionId),owner);
     if(!target)continue;
@@ -254,7 +254,7 @@ async function reconcile(batch,read){
     const {remoteId,promptId}=payload;
     const reply=await read(remoteId,promptId).catch(()=>null);
     if(!reply || !valid())continue;
-    const target=locate(S.store.allSessions().find(s=>s.id===owner.sessionId),owner);
+    const target=locate((S.store.taskOwners?.() || S.store.allSessions()).find(s=>s.id===owner.sessionId),owner);
     if(!target)continue;
     const {session,scope}=target;
     const row=session.usage?.opencode,unknown=row?.calls?.["call/"+id];

@@ -549,6 +549,7 @@ test("unrendered translations stay visible until the adopted PDF really uses the
   const job=S.startStudy(ctx,"full",opts);
   await job.done;
   const {message,thread}=job,info=message.study;
+  const initialAttachment=info.result;
   assert.ok(info.result);
   assert.equal(info.status,"1 段未译");
   assert.match(info.summary,/缺少 \$x\$/);
@@ -560,7 +561,7 @@ test("unrendered translations stay visible until the adopted PDF really uses the
   await repaired.done;
   await adoptLatest(S,ctx,thread,repaired.message);
   assert.equal(repaired.message.study.status,"已完成");
-  assert.notEqual(repaired.message.study.result,info.result);
+  assert.notEqual(repaired.message.study.result,initialAttachment);
   assert.deepEqual((await S.editions.load(repaired.message.study)).fallbacks,[]);
   assert.equal(calls.filter(c=>c==="translate").length,1);
   assert.equal(calls.filter(c=>c==="source").length,1);
