@@ -209,6 +209,15 @@ test('deep nested groups validate and reopen without exhausting the call stack',
   assert.equal(updated[0].state,'pending');
   assert.equal(updated.at(-1).state,'invalid');
   assert.ok(updated.every(row=>!Object.hasOwn(row,'summary')));
-  assert.deepEqual(planGraph.schedule(updated).ready,[groups.at(-1).id]);
+  assert.deepEqual(planGraph.schedule(updated).ready,[]);
+  assert.deepEqual(planGraph.schedule(planGraph.reopen(updated,"0")).ready,[groups.at(-1).id]);
   assert.ok(groups.every(p=>p.state==='done' && p.summary==='previous'));
+});
+
+test("an explicit retry never dispatches unrelated historical invalidations",()=>{
+  const phases=[mk("old","invalid"),mk("selected","done"),mk("dependent","done",{dependsOn:["selected"]})];
+  const next=planGraph.reopen(phases,"selected");
+  assert.deepEqual(planGraph.schedule(next).ready,["selected"]);
+  assert.deepEqual(planGraph.schedule(planGraph.edit(next,{action:"complete",id:"selected"})).ready,["dependent"]);
+  assert.equal(next[0].state,"invalid");
 });

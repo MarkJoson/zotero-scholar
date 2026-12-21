@@ -564,3 +564,28 @@ test("queue snapshots are data only and commands re-resolve the live task by ID"
   b.command(ctx,batch.batch,row.id,"cancel");
   await tick();
 });
+test("a direct translation cancelled before its first seat can retry the same stage exactly once",async()=>{
+  const {S,ctx,jobs,items,selection,Zotero}=pipeline();
+  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/translation-stages.js","utf8"))(S,Zotero);
+  const task=S.agents.task("full");
+  S.revisions.carry=()=>{};
+  Object.assign(task,{initialize:S.translationStages.prepare,retry:S.translationStages.retry});
+  const direct=i=>S.startStudy({...ctx,parent:items.get(selection[i].key),session:S.store.createLive(ctx.key),
+    title:"Paper "+i},"full",{mode:"tex"});
+  const busy=Array.from({length:5},(_,i)=>direct(i));
+  const pending=direct(5);
+  await tick();
+  assert.equal(pending.queued,true);
+  S.tasks.control(pending,"stop");
+  await pending.done;
+  const {thread,message}=pending;
+  assert.equal(message.study.queueState,"cancelled");
+  assert.equal(S.plans.get(thread,message).runs.length,0);
+  const retry=S.retryStudy(ctx,thread,message);
+  busy[0].finish();await tick();
+  assert.equal(jobs[5],retry);
+  assert.equal(message.study.queueState,undefined);
+  assert.equal(S.plans.get(thread,message).runs.length,1);
+  for(const job of jobs)job.finish();
+  await Promise.all(jobs.map(j=>j.done));
+});

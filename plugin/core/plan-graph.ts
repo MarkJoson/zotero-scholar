@@ -97,13 +97,13 @@ function schedule(phases: readonly Node[]) {
   for (const p of phases) {
     if (p.state === "done" || p.state === "skipped") stats[p.state]++
     else if (p.state === "running") active.push(p.id)
-    else if (p.state !== "waiting" && ready(p.id)) available.push(p.id)
+    else if ((p.state === "pending" || p.state === undefined) && ready(p.id)) available.push(p.id)
     else blocked.push(p.id)
   }
   return stats
 }
 
-function edit(phases: readonly Phase[], op: Edit): Phase[] {
+function edit(phases: readonly Phase[], op: Edit, reactivate=false): Phase[] {
   const {action, id} = op
   const clone: Phase[] = phases.map(p => ({...p, dependsOn: [...dependencies(p)]}))
   let phase = clone.find(p => p.id === id)
@@ -162,7 +162,7 @@ function edit(phases: readonly Phase[], op: Edit): Phase[] {
     for (const row of clone) {
       if (!stale.has(row.id)) continue
       if (row.state === "running") throw Error("请先暂停关联的执行步骤")
-      row.state = row === phase ? "pending" : "invalid"
+      row.state = row === phase || reactivate ? "pending" : "invalid"
       delete row.summary
     }
     return clone
@@ -179,4 +179,10 @@ function edit(phases: readonly Phase[], op: Edit): Phase[] {
   return clone
 }
 
-export const planGraph = {edit, schedule, validate}
+// Only an explicit redo reactivates the dependency closure. Ordinary
+// scheduling never treats stale work as a fresh request.
+function reopen(phases: readonly Phase[], id: string){
+  return edit(phases,{action:"reopen",id},true)
+}
+
+export const planGraph = {edit, schedule, validate, reopen}

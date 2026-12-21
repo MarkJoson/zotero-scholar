@@ -19,6 +19,7 @@ const done=p=>p.state==="done" || p.state==="skipped";
 const copy=value=>JSON.parse(JSON.stringify(value));
 const waiting=new WeakMap(),extras=new Map();
 function event(plan,type,fields={}){
+  if(plan.readOnly)return;
   S.core.appendEvent(plan,type,fields,Date.now());
   S.store.touch({task:plan.id});
   S.store.book?.notify?.(plan.id,plan.seq);
@@ -36,6 +37,10 @@ function init(session,message,custom){
   const plan={owner:session.id,id:t.id,title,template,templateVersion:t.templateSnapshot?.version || 1,
     readOnly:!!t.forkOwner,status:t.status,version:1,seq:0,phases:phases.map(p=>({...p,state:"pending"})),runs:[],events:[],revisions:t.revisions || [],
     target:{library:t.library,parent:t.parent,item:t.item,target:t.target,arxiv:t.arxiv},instructions:t.instruction};
+  if(t.forkOwner){
+    (message.taskRef ||= {taskId:t.id,readOnly:true}).snapshot=plan;
+    return plan;
+  }
   S.store.plans().set(key(session,message),plan);
   event(plan,"task.created",{template,phases:copy(plan.phases)});
   return plan;
@@ -60,12 +65,13 @@ function overlay(session,message,steps){
 }
 function get(session,message){
   if(!message?.study?.id || !session)return;
-  return S.store.plans().get(key(session,message));
+  return message.taskRef?.snapshot || S.store.plans().get(key(session,message));
 }
 function recover(projects){
   for(const project of projects.values())for(const session of project.sessions){
     for(const m of session.messages){
       if(!m.study?.id)continue;
+      if(m.study.forkOwner && m.taskRef?.snapshot)continue;
       const known=S.store.plans().has(key(session,m));
       const p=init(session,m);
       const t=m.study;
@@ -175,7 +181,7 @@ function edit(session,message,version,op){
   if(op.executor==="tool" && !current?.native && !op.tool && !current?.tool)op.tool="ls";
   if(op.tool && p.template && !p.template.startsWith("custom.") && !["ls","read","grep","catalog"].includes(op.tool))
     throw Error("内置任务内请使用资料工具。");
-  const next=S.core.planGraph.edit(p.phases,op);
+  const next=op.action==="reopen"?S.core.planGraph.reopen(p.phases,op.id):S.core.planGraph.edit(p.phases,op);
   const changed=next.find(row=>row.id===op.id);
   if(changed?.native && op.action==="skip"){
     if(changed.id!=="repair")throw Error("此步骤由实际工具结果确认。");
@@ -197,12 +203,7 @@ function edit(session,message,version,op){
 function reopen(job,id){
   const plan=get(job.thread,job.message);
   if(!plan?.phases.some(p=>p.native && p.id===id))return;
-  const previous=new Map(plan.phases.map(q=>[q.id,q.state]));
-  const updated=S.core.planGraph.edit(plan.phases,{action:"reopen",id});
-  for(const row of updated){
-    if(row.state==="invalid" && !row.native && previous.get(row.id)!=="invalid")row.state="pending";
-  }
-  plan.phases=updated;
+  plan.phases=S.core.planGraph.reopen(plan.phases,id);
   event(plan,"plan.reopened",{id});
 }
 function createCustom(ctx,session,opts){

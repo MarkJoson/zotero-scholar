@@ -286,8 +286,11 @@ function launch(ctx,session,message,resuming){
         if(phases.every(finished)){
           info.status="已完成";info.phase="全部步骤已处理";break;
         }
-        const {ready}=S.core.planGraph.validate(phases);
-        current=phases.find(p=>!finished(p) && ready(p.id));
+        // A resumed run may retry a waiting tool, but its dependencies still
+        // have to be satisfied. Manual steps continue to require confirmation.
+        const pending=phases.map(p=>p.state==="waiting"?{...p,state:"pending"}:p);
+        const {ready}=S.core.planGraph.schedule(pending);
+        current=phases.find(p=>p.id===ready[0]);
         if(!current)throw Error("当前步骤的依赖不可满足，请调整计划。");
         if(current.executor==="user"){
           info.status="待确认";info.phase=current.instruction || current.title;

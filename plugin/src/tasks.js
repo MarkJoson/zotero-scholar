@@ -4,32 +4,35 @@ const jobs=S.store?.book?.jobs || new Map(),subscribers=new Set();
 const labels=Object.fromEntries((S.agents?.tasks() || []).map(t=>[t.kind,t.label]));
 labels.library="文库整理";
 const roleFor=kind=>S.agents.task(kind)?.role || "chat";
-function taskStatus(job){
-  if(!job)return "";
-  if(job.saving)return job.writeProgress.action+"中";
-  if(job.adding)return "添加原文中";
-  if(job.signal.aborted)return job.running?"停止中":"已停止";
-  if(job.queued)return "排队中";
-  if(job.awaitingDecision)return "等待确认";
-  if(job.pauseRequested && !job.resume)return "暂停中";
-  if(job.planPause)return job.translation?.active?"暂停中":"已暂停";
-  if(job.resume)return "已暂停";
+function progress(job){
+  const show=(state,status)=>({state,status});
+  if(!job)return show("idle","");
+  if(job.saving)return show("writing",job.writeProgress.action+"中");
+  if(job.adding)return show("writing","添加原文中");
+  if(job.signal.aborted)return show("cancelled",job.running?"停止中":"已停止");
+  if(job.queued)return show("queued","排队中");
+  if(job.awaitingDecision)return show("waiting","等待确认");
+  if(job.pauseRequested && !job.resume)return show("paused","暂停中");
+  if(job.planPause)return show("paused",job.translation?.active?"暂停中":"已暂停");
+  if(job.resume)return show("paused","已暂停");
   if(job.running){
-    if(job.fraction>0 && job.fraction<1)return Math.floor(job.fraction*100)+"%";
-    return "进行中";
+    if(job.fraction>0 && job.fraction<1)return show("running",Math.floor(job.fraction*100)+"%");
+    return show("running","进行中");
   }
-  if(job.error && job.pipeline)return "等待处理";
-  if(job.error)return job.missingKey?"待配置":/\b401\b/.test(job.error)?"HTTP 401":"未完成";
-  if(job.message?.study?.stages?.find(s=>s.key==="source")?.state==="choice")return "待选择";
-  if(job.message?.study?.stages?.at(-1)?.state==="choice")return "待采用";
+  if(job.error && job.pipeline)return show("waiting","等待处理");
+  if(job.error)return show("waiting",job.missingKey?"待配置":/\b401\b/.test(job.error)?"HTTP 401":"未完成");
+  if(job.message?.study?.stages?.find(s=>s.key==="source")?.state==="choice")return show("waiting","待选择");
+  if(job.message?.study?.stages?.at(-1)?.state==="choice")return show("waiting","待采用");
   const remaining=job.reused?.untranslated ?? S.untranslatedIds?.(job.report).length;
-  if(remaining)return remaining+(job.message?.study?.pdfPages?" 页未译":" 段未译");
-  if(job.reused && job.samples?.inline_fallback)return "部分未译";
-  if(job.cards?.some(c=>!c.item && !c.duplicate && (c.p || c.note)))return "待确认";
-  if(job.cards?.some(c=>!c.duplicate && !c.p && !c.note))return "有未定位项";
-  return "已完成";
+  if(remaining)return show("partial",remaining+(job.message?.study?.pdfPages?" 页未译":" 段未译"));
+  if(job.reused && job.samples?.inline_fallback)return show("partial","部分未译");
+  if(job.cards?.some(c=>!c.item && !c.duplicate && (c.p || c.note)))return show("waiting","待确认");
+  if(job.cards?.some(c=>!c.duplicate && !c.p && !c.note))return show("waiting","有未定位项");
+  return show("completed","已完成");
 }
+const taskStatus=job=>progress(job).status;
 function update(job){
+  Object.assign(job.message.study,progress(job));
   S.plans?.sync(job.thread,job.message,job);
   for(const emit of subscribers)emit(job);
 }
@@ -123,7 +126,7 @@ function checkpoint(job){
     const {requests,initial,supplements,splits,retries,causes,saved,cached,inputChars}=job.translation;
     info.requests={requests,initial,supplements,splits,retries,causes,saved,cached,inputChars};
   }
-  Object.assign(info,{status:taskStatus(job),caption:job.caption || "",result:job.result?.key,
+  Object.assign(info,{...progress(job),caption:job.caption || "",result:job.result?.key,
     untranslated:job.reused?.untranslated ?? (job.report && S.untranslatedIds?.(job.report).length),
     phase:job.phase,baseEdition:job.opts.baseEdition,saved:job.opts.saved,localOnly:job.opts.localOnly,summary:job.reused?.summary || digest(job.report),samples:job.samples,error:job.error,
     repairError:job.repairError,layoutNote:job.layoutNote,balanceAvailable:job.balanceAvailable,warning:job.warning,
@@ -141,7 +144,7 @@ S.studyActive=id=>{
   return false;
 };
 S.studyBusy=message=>busy(jobFor(message)) || !!S.plans?.extra(message) || !!S.templates?.active(message) || !!S.revisions?.publishing(message);
-S.forgetStudy=message=>{if(!S.studyBusy(message))jobs.delete(message.study.id);};
+S.forgetStudy=message=>{if(jobFor(message) && !S.studyBusy(message))jobs.delete(message.study.id);};
 S.stopStudy=()=>{S.plans?.stopAll();S.templates?.stopAll();for(const job of jobs.values())job.abort.abort();jobs.clear();};
 
 // The receipt belongs to one transcript. A fork may contain a copy of the
@@ -191,7 +194,8 @@ function execute(job,win,phase,operation){
   Object.assign(info,{status:"进行中",phase,error:undefined,failed:false});
   jobs.set(job.id,job);
   const seat=S.paperQueue?.acquire?.(job);
-  if(!seat && !job.restoring)S.plans?.beginRun(job.thread,job.message);
+  if(seat)info.queueState="queued";
+  else if(!job.restoring)S.plans?.beginRun(job.thread,job.message);
   job.previewReady=false;
   S.store.touch({task:info.id});
   S.refreshStudySessions();
@@ -201,6 +205,7 @@ function execute(job,win,phase,operation){
       if(seat){
         await seat;
         S.studyAPI.check(job);
+        delete info.queueState;
         if(!job.restoring)S.plans?.beginRun(job.thread,job.message);
       }
       if(job.kind!=="full" && !job.restoring)await S.plans?.boundary(job,"prepare");
@@ -218,7 +223,7 @@ function execute(job,win,phase,operation){
       if(job.restoring){
         // A failed rebind never overwrites the recoverable snapshot.
         jobs.delete(job.id);
-        Object.assign(info,{status:"等待处理",failed:true,error:job.error});
+        Object.assign(info,{state:"waiting",status:"等待处理",failed:true,error:job.error});
         S.store.touch({task:info.id});
       }else {job.refresh();S.plans?.finishRun(job.thread,job.message);}
       S.paperQueue?.release?.(job,win);
@@ -416,6 +421,7 @@ function control(job,action,instruction,keys){
   if(!job?.running || job.committing)throw Error("任务不在可控制的运行阶段。");
   if(action==="guide")return {job:job.id,guide:S.guidance.relay(job,instruction,keys),status:"已排队"};
   if(action==="stop"){
+    if(job.queued)job.message.study.queueState="cancelled";
     S.paperQueue?.cancel?.(job);
     job.abort.abort();job.refresh();
     return {job:job.id,status:"已请求停止"};
