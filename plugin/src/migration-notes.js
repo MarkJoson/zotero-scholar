@@ -177,7 +177,7 @@
       const body=parser(state.note);
       redirectLinks(references(body,source),target,links);
       const expected=await content(body,state.note);
-      intent=await S.noteWrites.begin(id,"copy",owner,entry?.intent.payload || {
+      intent=await begin(id,owner,entry?.intent.payload || {
         library:target.libraryID,parent:target.parentID,source:source.key,target:target.key,note:state.note.key,
         sourceDigest:await S.noteWrites.digest(state.version),expected,key:S.noteWrites.key(),
         known:children(target.parentItem).map(n=>n.key)});
@@ -231,7 +231,7 @@
       const {id,owner,payload}=saved.intent;
       if(owner.taskId!==job?.id || owner.sessionId!==job?.thread?.id || job.message?.study?.forkOwner)
         throw Error("仅原迁移任务可以撤销这篇笔记。");
-      undo=await S.noteWrites.begin(id+"/undo","copy",owner,{...payload,undo:true});
+      undo=await begin(id+"/undo",owner,{...payload,undo:true});
     }
     await Zotero.DB.executeTransaction(async()=>{
       if(!written.has(note) || note.deleted || !note.isEditable() || note.parentItem?.deleted ||
@@ -270,5 +270,6 @@
     }
     return keys;
   }
-  S.migrationNotes={plan,apply,undo,children,read,referenced,recover,restore};
+  const begin=S.noteWrites.register("copy",{recover});
+  S.migrationNotes={plan,apply,undo,children,read,referenced,restore};
 })(Scholar);

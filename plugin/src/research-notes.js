@@ -179,7 +179,7 @@ async function decide(ctx,card,undo){
     let intent;
     if(S.store.intents){
       entry.id ||= "section/"+S.noteWrites.next();
-      intent=await S.noteWrites.begin(entry.id+(undo?"/undo":""),"section",{},
+      intent=await begin(entry.id+(undo?"/undo":""),{},
         {library:entry.library,key:entry.note,parent:entry.parent,slot,section,outline:entry.outline,
           before:expected || null,after:next || null});
     }
@@ -338,7 +338,8 @@ function mount({ctx,root,el,button,options={}}){
   root.append(evidence,notes,locations,prepare,button("打开笔记",()=>open(ctx,notes.value)),status,result);
   return {destroy(){dead=true;}};
 }
-S.researchNotes={list,sections,preview,apply,undo,open,recover};
+const begin=S.noteWrites.register("section",{recover});
+S.researchNotes={list,sections,preview,apply,undo,open};
 const str={type:"string"};
 S.lab.register({id:"notes",title:"研究笔记",icon:"note",mount,invoke,tools:[{
   name:"research_notes",description:"把 evidence 证据表逐篇写入研究笔记。list 列笔记，sections 传 note 键查看标题序号与上下文。preview 传 snapshot、note 和 section，生成差异供用户逐条采用，不自动写入。重复标题需用户明确位置，0 为明确选择笔记末尾。open 用 Better Notes 或原生编辑器打开。",

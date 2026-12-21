@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 
 const vm=require('node:vm'),fs=require('node:fs');
 const S={};
-vm.runInNewContext(fs.readFileSync('plugin/src/changes.js','utf8'),{Scholar:S});
+for(const name of ["note-receipts","changes"])
+  vm.runInNewContext(fs.readFileSync("plugin/src/"+name+".js","utf8"),{Scholar:S});
 
 test('validateEdit accepts create and insert paths', () => {
   assert.ok(S.validateEdit({ action: 'create', path: 'papers/ABCD1234/', text: 'x' }));
@@ -62,8 +63,8 @@ test("V10 a saved reply can be undone after restart only in its owning session a
   async function boot(){
     const S={noteHTML:async()=>"<p>reply</p>",store:{allSessions:()=>sessions,research:()=>journal,touch(){},async flush(){}},
       studyAPI:{fingerprint:async(_,text)=>require("node:crypto").createHash("sha256").update(text).digest("hex")}};
-    new Function("Scholar","Zotero",fs.readFileSync("plugin/src/changes.js","utf8"))(S,Zotero);
     require("./host-intents.cjs")(S,Zotero,ledger);
+    new Function("Scholar","Zotero",fs.readFileSync("plugin/src/changes.js","utf8"))(S,Zotero);
     await S.recoverNotes();
     return S;
   }
@@ -127,4 +128,29 @@ test("interrupted comment edit restores only its inverse and owner, without repe
   assert.equal(mark.annotationComment,"initial");
   assert.equal(writes,2);
   assert.equal(ledger.entries.get(card.receipt+"/undo").receipt.key,mark.key);
+});
+
+test("note recovery is extensible, scoped to the plugin instance and completes before restoring handles",async()=>{
+  const ledger={},errors=[],log=[],attach=require("./host-intents.cjs");
+  const host={logError:e=>errors.push(e.message)},previous={},next={};
+  attach(previous,host,ledger);
+  for(const purpose of ["old","custom","future"]){
+    const begin=previous.noteWrites.register(purpose,{recover:()=>assert.fail("old instance")});
+    await begin(purpose+"-id",{sessionId:"origin"},{key:purpose});
+  }
+  attach(next,host,ledger);
+  next.noteWrites.register("old",{recover(){throw Error("unavailable");}});
+  next.noteWrites.register("custom",{
+    async recover(intent){
+      assert.equal(intent.owner.sessionId,"origin");
+      assert.equal(intent.owner.purpose,"custom");
+      await next.noteWrites.finish(intent,{key:intent.payload.key});
+      log.push("reconciled");
+    },
+    restore(){log.push("restored");}
+  });
+  await next.recoverNotes();
+  assert.deepEqual(log,["reconciled","restored"]);
+  assert.deepEqual(errors,["unavailable"]);
+  assert.deepEqual((await next.store.intents.pending("note")).map(i=>i.id),["old-id","future-id"]);
 });

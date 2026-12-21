@@ -1,5 +1,5 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs");
-const code=["changes","research-notes"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n");
+const code=["note-receipts","changes","research-notes"].map(name=>fs.readFileSync("plugin/src/"+name+".js","utf8")).join("\n");
 // Minimal DOM for these fixtures. The Zotero host test exercises Gecko parsing.
 const escape=text=>String(text).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
 class Node{

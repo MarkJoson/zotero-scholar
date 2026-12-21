@@ -21,6 +21,6 @@ module.exports=function attach(S,Zotero,f={}){
   const library={};
   new Function("Scholar","Zotero",fs.readFileSync("plugin/src/library.js","utf8"))(library,Zotero);
   S.reservedItem=library.reservedItem;
-  new Function("Scholar","Zotero",fs.readFileSync("plugin/src/note-receipts.js","utf8"))(S,Zotero);
+  if(!S.noteWrites)new Function("Scholar","Zotero",fs.readFileSync("plugin/src/note-receipts.js","utf8"))(S,Zotero);
   return f;
 };

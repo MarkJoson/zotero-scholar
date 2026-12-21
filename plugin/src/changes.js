@@ -254,7 +254,7 @@
     const parent=create && parentID && Zotero.Items.get(parentID);
     const before=undo?state.digest:!create?await w.digest(base):null;
     const expected=undo?(create?null:base):comment?JSON.stringify([after,...JSON.parse(base).slice(1)]):after;
-    return w.begin(id,"change",{sessionId:owner?.id},{libraryID,parentID,key,create,comment:!!comment,undo,
+    return begin(id,{sessionId:owner?.id},{libraryID,parentID,key,create,comment:!!comment,undo,
       before,expected:undo && state.patch?state.before:await w.digest(expected),receipt:card.receipt,
       known:create && parent && !undo?parent.getNotes().map(id=>Zotero.Items.get(id).key):undefined,
       patch:!create && !undo?inverse(base,expected):undefined});
@@ -270,7 +270,7 @@
     if(payload.undo){live.delete(card);return;}
     live.set(card,{...payload,digest:receipt.digest});
   }
-  S.restoreNoteChanges=async()=>{
+  async function restore(){
     for(const session of S.store.allSessions())for(const m of session.messages)for(const card of m.changes || []){
       if(!card.receipt?.startsWith("edit/") || live.has(card) || card.status==="undone")continue;
       const entry=await S.store.intents.lookup(card.receipt);
@@ -282,7 +282,7 @@
         card.error="上次写入未确认，请重新读取笔记后核对。";
       }
     }
-  };
+  }
   async function reconcile(intent,card){
     const p=intent.payload;
     const item=S.noteWrites.find(p.libraryID,p.key);
@@ -299,7 +299,7 @@
     await S.noteWrites.finish(intent,receipt);
     return true;
   }
-  S.recoverNoteChange=intent=>reconcile(intent,findCard(intent));
+  const begin=S.noteWrites.register("change",{recover:intent=>reconcile(intent,findCard(intent)),restore});
   async function commit(state,undo,ctx,intent){
     const {libraryID,parentID,create,comment}=state;
     if(!undo)for(const ref of state.sources.values())await S.resolveCitation({libraryID},ref);

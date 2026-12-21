@@ -7,23 +7,31 @@ const digest=value=>S.studyAPI.fingerprint(Zotero.getMainWindow?.() || globalThi
 const find=(library,key)=>Zotero.Items.getByLibraryAndKey(library,key);
 const next=()=>Zotero.Utilities.randomString(18);
 const key=()=>Zotero.Utilities.generateObjectKey();
-async function begin(id,purpose,owner,payload){
-  const entry=await S.store.intents.begin({id,kind:"note",owner:{...owner,purpose},
-    inputDigest:await digest(payload),payload});
-  return entry.intent;
+// A writer binds its persistent discriminator and its reconciler together.
+// Each plugin instance owns its registrations, including after hot reload.
+const handlers=new Map();
+function register(purpose,{recover,restore}){
+  handlers.set(purpose,{recover,restore});
+  return async function begin(id,owner,payload){
+    const entry=await S.store.intents.begin({id,kind:"note",owner:{...owner,purpose},
+      inputDigest:await digest(payload),payload});
+    return entry.intent;
+  };
 }
-async function finish(intent,receipt){
+function finish(intent,receipt){
   return S.store.intents.finish(intent.id,receipt,{snapshot:true});
 }
-S.noteWrites={digest,find,next,key,begin,finish};
+S.noteWrites={digest,find,next,key,register,finish};
 S.recoverNotes=async()=>{
   const db=S.store.intents;
   if(!db)return;
-  const handlers={change:S.recoverNoteChange,section:S.researchNotes?.recover,copy:S.migrationNotes?.recover};
   for(const intent of await db.pending("note")){
-    try{await handlers[intent.owner.purpose]?.(intent);}
+    const handler=handlers.get(intent.owner.purpose);
+    if(!handler)continue;
+    try{await handler.recover(intent);}
     catch(error){Zotero.logError?.(error);}
   }
-  await S.restoreNoteChanges?.();
+  // Restore live handles only after interrupted writes have been reconciled.
+  for(const {restore} of handlers.values())if(restore)await restore();
 };
 })(Scholar);

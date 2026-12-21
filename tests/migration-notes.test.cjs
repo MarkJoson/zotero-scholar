@@ -62,7 +62,7 @@ function setup(shared=false){
     n.setTags([{tag:"理论",type:0}]);await n.save();return n;
   }
   const S={pdfLink:(p,i)=>"zotero://open-pdf/library/items/"+p.key+"?page="+(i+1)};
-  for(const name of ["changes","migration-notes"])vm.runInNewContext(fs.readFileSync("plugin/src/"+name+".js","utf8"),{Scholar:S,Zotero,DOMParser,URL});
+  for(const name of ["note-receipts","changes","migration-notes"])vm.runInNewContext(fs.readFileSync("plugin/src/"+name+".js","utf8"),{Scholar:S,Zotero,DOMParser,URL});
   const links=new Map([["OLD",{key:"NEW",parentID:dst.id,annotationPosition:'{"pageIndex":8,"rects":[[1,2,4,5]]}',
     annotationColor:"#ff00ff",annotationPageLabel:"ix"}]]);
   const plan=(from=src,to=dst)=>S.migrationNotes.plan(from,to);
