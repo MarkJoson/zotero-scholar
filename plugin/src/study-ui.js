@@ -441,7 +441,7 @@ S.studyDock=ctx=>{
         try{
           if(focus)await S.focus.openDocument(ref,ctx,owner);
           else{
-            const target={scope:scope.value,attachmentKey:ref.attachmentKey};
+            const target={scope:scope.value,paperKey:ref.parentKey};
             if(scope.value==="range"){
               target.pageFrom=Number(from.value);target.pageTo=Number(to.value);
               if(!Number.isSafeInteger(target.pageFrom) || target.pageFrom<1 ||
@@ -449,6 +449,8 @@ S.studyDock=ctx=>{
                 hint.textContent="请输入有效的起始页和结束页，第一页填 1。";return;
               }
             }
+            if(ref.libraryID!==(ctx.libraryID || ctx.parent?.libraryID))throw Error("目标文库已变化，请重新选择。");
+            if(ref.taskId)target.job=ref.taskId;
             if(ref===chosen && ref.followAdopted && ref.taskId && ["all","range"].includes(scope.value)){
               if(!S.documents.isCurrent(ref)){
                 const resolution=S.documents.resolve(ctx,owner,{job:ref.taskId,scope:scope.value});
@@ -457,11 +459,13 @@ S.studyDock=ctx=>{
                 showPlan("margin",Object.assign(initial,values),!!documentPlan);
                 return;
               }
-              delete target.attachmentKey;
-              target.job=ref.taskId;
+            }else{
+              target.attachmentKey=ref.attachmentKey;
+              if(ref.version!=null)target.version=ref.version;
             }
+            S.documents.open(ref);
             const receipt=await S.plans.create(ctx,owner,{template:"paper.margin",target,
-              instructions:instruction.value.trim(),requestId:initial.requestId},{panel:true,page,source:selection});
+              instructions:instruction.value.trim(),requestId:initial.requestId},{panel:true,page,source:selection,origin:initial.origin});
             if(receipt?.error)throw Error(receipt.error);
             if(receipt?.pending)return;
           }
