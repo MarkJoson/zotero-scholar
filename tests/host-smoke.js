@@ -719,7 +719,7 @@
       assert(selectedMargin.pending && !job.cards[0].checked,"agent can revise the preview selection");
       S.forgetStudy(previousMargin.message);
       previousMargin.message.study=JSON.parse(JSON.stringify(previousMargin.message.study));
-      S.refreshStudySessions();
+      S.conversations.publish();
       const restoredPreview=await S.agents.delegate("task_read",marginScope,{job:previousMargin.id});
       job=S.studyJob(previousMargin.message);
       assert(job && job!==previousMargin && !job.error && !job.cards[0].checked &&
@@ -802,7 +802,7 @@
       const previousMigration=job;
       S.forgetStudy(job.message);
       previousMigration.message.study=JSON.parse(JSON.stringify(previousMigration.message.study));
-      S.refreshStudySessions();
+      S.conversations.publish();
       job=S.tasks.restore({ctx,session:previousMigration.thread,message:previousMigration.message});
       await job.done;
       assert(job!==previousMigration && !job.error && job.cards.length===previousMigration.cards.length,

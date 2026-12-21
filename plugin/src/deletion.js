@@ -226,7 +226,7 @@ async function erase(ctx,session,message,plan,checked){
     S.store.plans?.().delete(session.id+"/"+m.study.id);
   }
   S.store.touch();
-  S.refreshStudySessions();
+  S.conversations?.publish();
   await S.store.flush();
   return skipped;
 }

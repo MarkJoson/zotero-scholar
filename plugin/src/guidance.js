@@ -4,7 +4,7 @@
 "use strict";
 const active=new Map();
 let seq=0;
-const notify=()=>{S.store?.touch();S.refreshStudySessions?.();};
+const notify=()=>{S.store?.touch();S.conversations?.publish();};
 const stateLabels={deferred:"待下一次执行时应用",initial:"已随任务请求发送",queued:"等待发送",sending:"正在续问",tool:"已随工具结果返回",follow:"已作为续问发送",batch:"已用于后续批次",
   cancelled:"已取消",missed:"未送达",interrupted:"送达状态未知"};
 function open({session,mirror,agent,mode,label,signal,jobId,onContextInput}){

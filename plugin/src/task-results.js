@@ -6,7 +6,7 @@
 const job={type:"string",description:"本会话中已有的任务 id。"};
 const number={type:"integer",minimum:1,description:"原始段落、批注或诊断序号，从 1 开始。"};
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
-const read={name:"task_read",description:"查看同一会话的任务与实际进度。不填 job 列出任务（最新在前）。指定 job 读取旁注、迁移预览或排版诊断。number 查看某项，offset 和 nextOffset 用于分页。checked 表示当前勾选，written 才是已写入。请勿轮询。",
+const read={name:"task_read",description:"查看本会话及当前项目保留的任务与实际进度。不填 job 列出任务（最新在前）。指定 job 读取旁注、迁移预览或排版诊断。number 查看某项，offset 和 nextOffset 用于分页。checked 表示当前勾选，written 才是已写入。请勿轮询。",
   inputSchema:object({job,number,offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1}})};
 const revise={name:"task_continue",description:"用户要求修改已有的旁注或迁移预览时，按 job 精确委托原 Agent 续聊，instruction 传达用户要求。已有任务运行中时转交要求。重启后先从本机恢复。修订预览不写入，不重复启动。",
   inputSchema:object({job,instruction:{type:"string"}},["job","instruction"])};
@@ -17,6 +17,9 @@ const messages=session=>session.messages.filter(m=>m.study?.id).reverse();
 function locate(scope,id){
   const {session}=scope;
   if(!id || messages(session).some(m=>m.study.id===id))return session;
+  const project=scope.ctx?.key;
+  const entry=project && S.store?.taskEntry?.(id,project);
+  if(entry?.session?.taskView)return entry.session;
   return S.projects?.linked(scope).find(l=>l.message.study.id===id)?.thread || session;
 }
 function summary(m,allowed=true){
@@ -45,7 +48,13 @@ function replay(scope,message){
 function inspect(scope,{job,number,offset,limit}={}){
   const session=locate(scope,job);
   const all=messages(session);
-  if(!job)for(const link of S.projects?.linked(scope) || [])all.push(link.message);
+  if(!job){
+    for(const link of S.projects?.linked(scope) || [])all.push(link.message);
+    const key=scope.ctx?.key;
+    if(key)for(const item of S.store?.taskEntries?.(key) || []){
+      if(item.session.taskView && !all.some(m=>m.study.id===item.message.study.id))all.push(item.message);
+    }
+  }
   if(!job){
     const page=S.pdfText.page(all,offset,limit);
     return {...page,rows:page.rows.map(m=>summary(m,replay(scope,m)))};
@@ -111,7 +120,7 @@ async function handle(scope,{job,action,instruction,stage,main,numbers,checked})
       const result=await run;
       return {job,status:result?.status || info.extraError || info.status,background:!!result?.background};
     }
-    run.catch(()=>S.refreshStudySessions());
+    run.catch(()=>S.conversations?.publish());
     return {job,status:"执行附加步骤",background:true};
   }
   if(info.kind==="library" && action==="resume"){

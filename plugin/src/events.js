@@ -42,7 +42,7 @@ function toolStatus(result){
 }
 function changed(refresh,change){
   S.store?.touch?.(change);
-  (refresh || S.refreshStudySessions)?.();
+  if(refresh)refresh();else S.conversations?.publish();
 }
 function progress(target,text,refresh){
   if(!target || !text)return;
@@ -89,7 +89,7 @@ function recorder({target,agent,goal,refresh,job,batch=false,change}){
     function stream({stdout="",stderr="",sandbox}){
       if(event.status!=="running")return;
       event.result=snapshot({stdout:streamText(stdout,secrets),stderr:streamText(stderr,secrets),sandbox},secrets);
-      (refresh || S.refreshStudySessions)?.();
+      if(refresh)refresh();else S.conversations?.publish(job?.ctx?.key);
     }
     return Object.assign(finish,{event,owner,stream});
   }

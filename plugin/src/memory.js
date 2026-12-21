@@ -45,7 +45,7 @@ const watchers=new Set();
 function changed(){
   for(const validate of watchers)validate();
   S.store.touch();
-  S.refreshStudySessions?.();
+  S.conversations?.publish();
 }
 function save(ctx,session,fields,collection=current(ctx)){
   const place=locations(ctx,collection).find(p=>p.scope===fields.scope);

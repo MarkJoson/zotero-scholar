@@ -172,7 +172,7 @@ S.studyDock=ctx=>{
     if(currentSession?.choicePlan || currentSession?.arxivPlan){
       delete currentSession.choicePlan;
       delete currentSession.arxivPlan;
-      S.refreshStudySessions();
+      S.conversations?.publish();
     }
     const view=ctx.reader?._internalReader;
     const page=(view?._lastView || view?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;

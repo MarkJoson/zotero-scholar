@@ -59,7 +59,7 @@ function open(ctx,session,{kind,proposal,proposalId,command,value="",message,num
   ctx.study?.clearPlan?.();
   delete session.arxivPlan;
   session.choicePlan=plan;
-  S.refreshStudySessions();
+  S.conversations?.publish(ctx.key);
   const panel=ctx.root?.querySelector(".zs-choice-card");
   panel?.scrollIntoView({block:"nearest"});
   panel?.querySelector("input,select")?.focus();
@@ -72,7 +72,7 @@ function form(doc,session,api){
   const error=el("div","zs-work-error");
   function close(){
     if(session.choicePlan===plan)delete session.choicePlan;
-    S.refreshStudySessions();
+    S.conversations?.publish();
   }
   if(plan.message)body.append(el("small",null,(plan.message.study || plan.message.editionRef).title));
   let field,number,page,folderName;
@@ -195,7 +195,7 @@ async function submit(ctx,session,{plan,value,folder}){
   if(plan.message && !session.messages.includes(plan.message))throw Error("原任务已移除。");
   delete session.choicePlan;
   if(command){
-    S.refreshStudySessions();
+    S.conversations?.publish(ctx.key);
     return S.agents.perform(ctx,session,command.name,value,plan.message);
   }
   return run(ctx,session,plan,value,folder);
@@ -220,7 +220,7 @@ async function run(ctx,session,plan,value,folder){
   if(message.study){S.plans.beginRun(session,message);S.plans.sync(session,message);}
   const control=new ctx.win.AbortController();
   active.set(choice,{owner:session.id,control});
-  S.store.touch();S.refreshStudySessions();
+  S.store.touch();S.conversations?.publish(ctx.key);
   try{
     if(targets && S.store.intents){
       const same=previous?.kind===kind && (kind==="tag"?previous.value===value:
@@ -262,7 +262,7 @@ async function run(ctx,session,plan,value,folder){
       S.plans.sync(session,message);S.plans.finishRun(session,message);
     }
     active.delete(choice);
-    S.store.touch();S.refreshStudySessions();
+    S.store.touch();S.conversations?.publish(ctx.key);
   }
 }
 async function undoSubmit(ctx,session,plan){
@@ -291,7 +291,7 @@ async function undoSubmit(ctx,session,plan){
   }catch(e){
     origin.text=[origin.text,"撤销失败："+e.message].filter(Boolean).join("\n");
   }finally{
-    active.delete(plan);S.store.touch();S.refreshStudySessions();
+    active.delete(plan);S.store.touch();S.conversations?.publish(ctx.key);
   }
 }
 function reviewUndo(ctx,session,message){
@@ -303,7 +303,7 @@ function reviewUndo(ctx,session,message){
   const plan={kind:"undo",title:(undo.kind==="tag"?"撤销标签":"撤销归类")+" · "+name,undoRef:undo,origin:message,libraryID,
     targets:undo.rows.map(r=>({key:r.key,title:r.title})),selected:new Set(undo.rows.map(r=>r.key))};
   ctx.study?.clearPlan?.();delete session.arxivPlan;session.choicePlan=plan;
-  S.refreshStudySessions();
+  S.conversations?.publish(ctx.key);
   const panel=ctx.root?.querySelector(".zs-choice-card");
   panel?.scrollIntoView({block:"nearest"});panel?.querySelector("input,select")?.focus();
 }

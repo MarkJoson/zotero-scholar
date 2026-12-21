@@ -75,7 +75,7 @@ function publish(session,agent,text,extra={}){
   const message={role:"assistant",agent,local:true,text,...extra};
   session.messages.push(message);
   S.store.touch();
-  S.refreshStudySessions?.();
+  S.conversations?.publish();
   return message;
 }
 function toolset(names){
@@ -196,13 +196,13 @@ function runCommand(ctx,session,command,arg,text,keepDraft,message){
   if(!keepDraft)session.draft="";
   if(command.openSession){
     session=command.openSession(ctx,session,arg);
-    if(!session){S.store.touch();S.refreshStudySessions();return true;}
+    if(!session){S.store.touch();S.conversations?.publish(ctx.key);return true;}
   }
   if(session.pending)S.store.promote(ctx.key,session);
   if(!command.openSession && !session.messages.length)session.title=command.name+" · "+ctx.title.slice(0,26);
   session.messages.push({role:"user",text,local:true,to:command.agent});
   S.store.touch();
-  S.refreshStudySessions();
+  S.conversations?.publish(ctx.key);
   const reply=(body,extra)=>publish(session,command.agent,body,extra);
   return (async()=>{
     let task;
@@ -210,7 +210,7 @@ function runCommand(ctx,session,command,arg,text,keepDraft,message){
       if(command.phase){
         task={phase:command.phase,startedAt:Date.now(),controller:new ctx.win.AbortController()};
         active.set(session,task);
-        session.status="running";S.refreshStudySessions();
+        session.status="running";S.conversations?.publish(ctx.key);
       }
       const scope={ctx,session,message,reply,origin,signal:task?.controller.signal};
       const result=await invoke(command.agent,command.action,scope,arg);
@@ -220,7 +220,7 @@ function runCommand(ctx,session,command,arg,text,keepDraft,message){
       if(task){
         active.delete(session);
         session.status=task.controller.signal.aborted?"stopped":"idle";
-        S.store.touch();S.refreshStudySessions();
+        S.store.touch();S.conversations?.publish(ctx.key);
       }
     }
     return true;

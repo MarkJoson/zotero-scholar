@@ -628,6 +628,7 @@ test("an interrupted 2.x receipt with no stage cursor resumes the saved trial wi
   await job.done;
   const message=JSON.parse(JSON.stringify(job.message));
   const {study}=message;
+  delete study.state; // 2.x stored a localized status only.
   delete study.stage;
   delete study.repairError;
   delete study.error;

@@ -160,7 +160,7 @@ function create(ctx,paint,selection=ctx.selection,visible=selection?.pageIndex ?
     await valid();
     if(owner.pending)S.store.promote(ctx.key,owner);
     owner.messages.push(message);
-    S.store.touch({session:owner,messages:[message]});S.refreshStudySessions();
+    S.store.touch({session:owner,messages:[message]});S.conversations?.publish(ctx.key);
     notice="已在对话中生成笔记预览，请确认后保存。";paint();
   }
   function state(){

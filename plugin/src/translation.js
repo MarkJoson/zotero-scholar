@@ -262,13 +262,13 @@ async function repairDraft(work){
   function progress(){
     finishProgress();
     live=job.stream=S.agents.stream(job,"repair",job.repair);
-    S.refreshStudySessions?.();
+    S.conversations?.publish(job.ctx?.key);
     return ({steps,text,phase})=>{
       if(!live || job.signal.aborted)return;
       live.update({steps,text});
       if(phase==="执行工具中" && job.phase.includes("编译"))job.refresh();
       else job.update("OpenCode · "+phase);
-      S.refreshStudySessions?.();
+      S.conversations?.publish(job.ctx?.key);
     };
   }
   function event(role,text){
@@ -278,7 +278,7 @@ async function repairDraft(work){
       job.refresh();
     }else job.repair.messages.push({role,text,local:true,agent:"repair"});
     S.store.touch();
-    S.refreshStudySessions?.();
+    S.conversations?.publish(job.ctx?.key);
   }
   async function compile(current,layout,mode="trial",signal=job.signal){
     check(job);
@@ -349,7 +349,7 @@ async function repairDraft(work){
           event("assistant",job.signal.aborted?"已停止修复":e.message);
           check(job);
           job.repairError=e.message || String(e);
-        }finally{delete job.trialProject;S.store.touch();S.refreshStudySessions?.();}
+        }finally{delete job.trialProject;S.store.touch();S.conversations?.publish(job.ctx?.key);}
       }else if(repair){
         job.repairError=cfg?.missingKey?"OpenCode 接入点缺少密钥。":"请先配置 OpenCode 接入点和模型。";
       }

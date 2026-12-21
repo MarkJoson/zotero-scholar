@@ -300,53 +300,6 @@
       }
     }
   };
-  S.activityCSS=`
- .zs-tool-result{font-size:12px;line-height:1.5;color:var(--zs-muted);overflow-wrap:anywhere;margin:0 0 6px 19px}
-@keyframes zs-turn{to{transform:rotate(360deg)}}
-:is(.zs-ui,.scholar-modal) button:not(:disabled):active{filter:brightness(.9);transform:translateY(1px)}
-:is(.zs-ui,.scholar-modal) button[aria-busy=true]{opacity:1;cursor:progress!important}
-.zs-activity{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;font-variant-numeric:tabular-nums}
-.zs-activity::before{content:"";width:.86em;height:.86em;box-sizing:border-box;flex:none;border:1.6px solid currentColor;border-right-color:transparent;border-radius:50%;animation:zs-turn .85s linear infinite}
-@media(prefers-reduced-motion:reduce){.zs-activity::before{animation:none}:is(.zs-ui,.scholar-modal) button:not(:disabled):active{transform:none}}
-`;
-  // Keep the original nodes (including icons and listeners) across a request.
-  S.busyButton=(button,label)=>{
-    const doc=button.ownerDocument, win=doc.defaultView;
-    const children=Array.from(button.childNodes);
-    const indicator=doc.createElementNS(XHTML,'span');
-    indicator.className='zs-activity';
-    indicator.setAttribute('role','status');
-    button.disabled=true;
-    button.setAttribute('aria-busy','true');
-    button.replaceChildren(indicator);
-    const started=Date.now();
-    const tick=()=>{
-      const seconds=Math.floor((Date.now()-started)/1000);
-      indicator.textContent=label+(seconds>=2?' · '+seconds+' 秒':'…');
-    };
-    tick();
-    const timer=win.setInterval(()=>{
-      if(!indicator.isConnected)win.clearInterval(timer);
-      else tick();
-    },1000);
-    return {
-      phase(next){label=next;tick();},
-      finish(){
-        win.clearInterval(timer);
-        if(indicator.parentNode!==button)return;
-        button.removeAttribute('aria-busy');
-        button.disabled=false;
-        button.replaceChildren(...children);
-      }
-    };
-  };
-  S.buttonTask=async(button,label,run)=>{
-    if(button.disabled)return;
-    const busy=S.busyButton(button,label);
-    try{return await run(busy.phase);}
-    finally{busy.finish();}
-  };
-
   var CSS = `
 .zs-ui{
  --zs-sans:system-ui,"Noto Sans CJK SC","Microsoft YaHei UI",sans-serif;--zs-serif:var(--zs-sans);
@@ -1149,9 +1102,9 @@
         }
         if (!exists) renameState = null;
       }
-      show(switchRow, !renameState && sessions.length>0);
+      show(switchRow, !renameState && (sessions.length>0 || st.hasTasks));
       show(moreBtn, !session.pending);
-      show(newBtn, !session.pending);
+      show(newBtn, !session.pending || session.taskView);
       show(renameRow, !!renameState);
       if (renameState && renameFocusPending) {
         renameFocusPending = false;
@@ -1159,15 +1112,15 @@
         if (renameInput.select) renameInput.select();
       }
 
-      setText(curLabel, session.title || '未命名会话');
+      setText(curLabel, !sessions.length && st.hasTasks && !session.taskView ? "项目任务" : session.title || '未命名会话');
       setText(curMeta, session.pending ? '' : backendLabel(session.backend));
       curBtn.title = session.title + ' · 打开会话列表';
       curBtn.setAttribute('aria-label', curBtn.title);
       curDot.setAttribute('class', 'zs-dot ' + statusClass(session));
       show(curDot,!session.pending);
       moreBtn.setAttribute('aria-label', '管理会话 ' + session.title);
-      setText(allBtn.lastChild,sessions.length);
-      allBtn.title = '显示全部 ' + sessions.length + ' 个会话';
+      setText(allBtn.lastChild,!sessions.length && st.hasTasks ? "任务" : sessions.length);
+      allBtn.title = !sessions.length && st.hasTasks ? '查看项目任务' : '显示全部 ' + sessions.length + ' 个会话';
       allBtn.setAttribute('aria-expanded', historyOpen ? 'true' : 'false');
       curBtn.setAttribute('aria-expanded', historyOpen ? 'true' : 'false');
       newBtn.setAttribute('aria-expanded', newOpen ? 'true' : 'false');
@@ -1709,7 +1662,7 @@
       updateSteerTip();
       var draft = session && typeof session.draft === 'string' ? session.draft : '';
       if (textarea.value !== draft) textarea.value = draft;
-      show(backendSel.parentElement,!!session.pending);
+      show(backendSel.parentElement,!!session.pending && !session.taskView);
       renderPinned(session);
       backendSel.value=session.backend;
       var canChat = !session.archived;
@@ -1860,7 +1813,7 @@
       closePopups();
       historyAnchor=anchor;
       historyOpen=true;
-      historyFilter="all";
+      historyFilter=api.state().project.sessions.length?"all":"tasks";
       historySearch.value="";
       historySig=null;
       show(historyEl,true);

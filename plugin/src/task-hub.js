@@ -80,7 +80,7 @@
         target=S.panel(reader);
       }
     }
-    S.refreshStudySessions();
+    S.conversations?.publish(project);
     target.study?.reveal(message.study.id);
   }
   function summary(t){

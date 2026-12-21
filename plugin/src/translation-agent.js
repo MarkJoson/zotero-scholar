@@ -61,7 +61,7 @@ async function draft({job,edition,signal,session,from},{id,instruction=""}){
     throw error;
   }finally{
     delete turn.partial;
-    S.store.touch();S.refreshStudySessions();
+    S.store.touch();S.conversations?.publish(job.ctx?.key);
   }
 }
 const type={type:"string"};

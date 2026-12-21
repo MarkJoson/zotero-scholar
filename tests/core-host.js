@@ -108,6 +108,17 @@
      ticket.usage({total_tokens:123});
    });
    if((await store.readPersisted()).projects.legacy.sessions[0].usage.chat.total!==123)throw Error("usage projection");
+   // A fork freezes a read-only revision, without a second (taskId,seq)
+   // event stream. Force SQLite commit and reopen to catch UNIQUE violations.
+   const taskSession=store.createLive("branch-test","chat","default");
+   const taskMessage={role:"assistant",text:"task",study:{id:"branch-origin",kind:"margin",status:"已完成",title:"shared"}};
+   taskSession.messages.push(taskMessage,{role:"assistant",text:"branch here"});
+   const sourcePlan=Scholar.plans.init(taskSession,taskMessage);
+   const frozen=sourcePlan.seq;
+   const fork=store.fork("branch-test",taskSession.id,1);
+   if(!fork)throw Error("missing fork");
+   Scholar.plans.event(sourcePlan,"phase.done",{id:"draft"});
+   await store.flush();
    const samples=[];
    for(let i=0;i<50;i++){
      const start=win.performance.now();
@@ -117,6 +128,10 @@
      samples.push(win.performance.now()-start);
    }
    await store.init(legacy);
+   const branch=store.liveProject("branch-test").sessions.find(s=>s.id===fork.id);
+   const copy=Scholar.plans.get(branch,branch.messages[0]);
+   if(!copy.readOnly || copy.seq!==frozen || store.taskEntries("branch-test").length!==1 ||
+      store.plans().get(taskSession.id+"/branch-origin").seq!==frozen+1)throw Error("fork cursor or owner");
    const done=await store.intents.begin(intent);
    if(done.state!=="done" || done.receipt.result!=="key" || store.operation("operation/one")?.fingerprint!=="same" ||
       store.liveProject("legacy").sessions[0].title!=="published")throw Error("ledger reopen");

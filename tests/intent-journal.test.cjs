@@ -23,7 +23,7 @@ function database(){
 }
 async function load(db){
   const S={core},io={exists:async()=>false,readUTF8(){},writeUTF8(){throw Error("unexpected JSON write")}};
-  for(const name of ["usage","models","study","store","agent-turn","translator"])
+  for(const name of ["store","usage","models","study","agent-turn","translator"])
     new Function("Scholar","IOUtils",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,io);
   await S.store.init("fixture",db);
   return S;

@@ -20,6 +20,8 @@ import installEvents from "./src/events.js"
 import installModels from "./src/models.js"
 import installUi from "./src/ui.js"
 import installCredentials from "./src/credentials.js"
+import installConfig from "./src/config.js"
+import installControls from "./src/controls.js"
 import installSettings from "./src/settings.js"
 import installLibrary from "./src/library.js"
 import installArxiv from "./src/arxiv.js"
@@ -71,12 +73,15 @@ import installController from "./src/controller.js"
 import installHost from "./src/host.js"
 
 export function compose(instance) {
-  Object.assign(instance, {core}, workers)
+  Object.assign(instance, {core, conversations:new core.Conversations()}, workers)
   installIcons(instance)
+  installControls(instance)
   installPapers(instance)
-  installUsage(instance)
   installStore(instance)
+  installUsage(instance)
   installColumns(instance)
+  installCredentials(instance)
+  installConfig(instance)
   installRuntime(instance)
   installFiles(instance)
   installContext(instance)
@@ -90,7 +95,6 @@ export function compose(instance) {
   installEvents(instance)
   installModels(instance)
   installUi(instance)
-  installCredentials(instance)
   installSettings(instance)
   installLibrary(instance)
   installArxiv(instance)

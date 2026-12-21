@@ -1,6 +1,6 @@
 (function (S) {
   "use strict";
-  const conversations = new S.core.Conversations();
+  const conversations = S.conversations ?? new S.core.Conversations();
   const catalogProgress={
     count:"统计文献中",search:"检索文库中",online:"准备 arXiv 检索",
     tag:"核对所选文献",folder:"核对所选文献"
@@ -35,11 +35,10 @@
     messages.push(...S.core.conversationHistory(session.messages));
     return messages;
   }
-  function persist(change) {
+  function persist(change, project) {
     S.store.touch(change);
-    conversations.publish();
+    conversations.publish(project);
   }
-  S.refreshStudySessions=()=>conversations.publish();
   S.abortAll = () => {
     S.agents?.stopAll();
     S.arxivCard?.stopAll();
@@ -181,7 +180,7 @@
         const summary=receiptText(receipts)+(auto && !allowed?"\n研究记忆已改变，自动续问已停止。请重新发送。":"");
         session.messages.push({role:"assistant",agent:"reader",local:true,delegation:true,text:summary,childTasks,
           contextUsage:{keys}});
-        persist({session,messages:[session.messages.at(-1)]});
+        persist({session,messages:[session.messages.at(-1)]},ctx.key);
         if(!allowed || auto!==true || session.archived || session.status!=="idle" || conversations.get(session.id))return;
         try {
           const project=S.store.liveProject(ctx.key);

@@ -198,7 +198,7 @@ function execute(job,win,phase,operation){
   else if(!job.restoring)S.plans?.beginRun(job.thread,job.message);
   job.previewReady=false;
   S.store.touch({task:info.id});
-  S.refreshStudySessions();
+  S.conversations?.publish(job.ctx?.key);
   update(job);
   job.done=(async()=>{
     try{
@@ -227,7 +227,7 @@ function execute(job,win,phase,operation){
         S.store.touch({task:info.id});
       }else {job.refresh();S.plans?.finishRun(job.thread,job.message);}
       S.paperQueue?.release?.(job,win);
-      S.refreshStudySessions();
+      S.conversations?.publish(job.ctx?.key);
     }
   })();
   return job;
@@ -393,7 +393,7 @@ function drain(ctx,session,message,through){
       if(typeof job==="string"){
         info.warning="续改待处理 · "+job;
         if(live){live.warning=info.warning;live.notify();}
-        S.store.touch({task:info.id});S.refreshStudySessions();return;
+        S.store.touch({task:info.id});S.conversations?.publish(ctx.key);return;
       }
       info.pendingCommands.shift();
       S.store.touch({task:info.id});

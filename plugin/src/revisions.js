@@ -248,7 +248,7 @@ function note(session,info,r,text){
 }
 function refresh(){
   S.store.touch();
-  S.refreshStudySessions?.();
+  S.conversations?.publish();
 }
 async function publish(ctx,session,message,revision,signal,adoptOnly=false,choice){
   const info=message.study;
@@ -312,6 +312,7 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false,choic
     S.batches?.adopted(ctx,session,message);
   }
 }
+S.store?.onOpen?.(reindex);
 S.revisions={tasks,reindex,track,forget,inventory,resolveDelivery,attachment,list,latest,adopted,carry,record,reuse,reader,preferred,published,restoreAdopted,compare,open,publish,publishing:m=>writers.has(m)};
 async function invoke(scope,{job,action,number,from,offset=0,instruction}){
   const {ctx,signal}=scope;

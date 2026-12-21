@@ -244,13 +244,14 @@ function outcome(goal:Goal, facts:{changed:boolean,declined:boolean,inspected:bo
   return "unchanged"
 }
 
-function adopt(info:Receipt & {status:string,waitingReason?:string,stages:Step[],failed?:boolean,untranslated?:number},
+function adopt(info:Receipt & {status:string,state?:string,waitingReason?:string,stages:Step[],failed?:boolean,untranslated?:number},
                caption:string,untranslated?:number) {
-  const blocked=info.stage!=="publish" && (info.failed || info.repairError || info.status==="已中断")
+  const blocked=info.stage!=="publish" && (info.failed || info.repairError || info.state==="interrupted" || !info.state && info.status==="已中断")
   if(blocked)return false
   const stage=info.stages?.find(s=>s.key==="publish")
   if(stage)Object.assign(stage,{state:"done",summary:caption})
   delete info.waitingReason
+  info.state=untranslated?"partial":"completed"
   info.status=untranslated ? untranslated+(info.pdfPages?" 页未译":" 段未译"):"已完成"
   info.failed=false
   delete info.error

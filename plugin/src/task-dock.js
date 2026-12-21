@@ -151,7 +151,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
       await S.plans.edit(owner,message,version,op);
       closeEditor();
       render();
-      S.refreshStudySessions();
+      S.conversations?.publish();
     }
     function form(action,parentId){
       const fields=el("div","zs-task-edit"),title=el("input"),instruction=el("input"),executor=el("select");
@@ -427,7 +427,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     }
     select.value=id;
     render();
-    if(explicit){expand(true);S.refreshStudySessions();}
+    if(explicit){expand(true);S.conversations?.publish();}
   }
   function sync(owner,items){
     session=owner;slots=items;

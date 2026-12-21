@@ -108,7 +108,7 @@ test("M8 removing chat keeps only owned tasks, linked previews, task costs and r
   S.core=require("./core.cjs");
   let saved;
   Object.assign(io,{exists:p=>p==="store"?!!saved:true,readUTF8:()=>saved,writeUTF8:(_,data)=>{saved=data;}});
-  for(const name of ["usage","store","task-hub"])
+  for(const name of ["store","usage","task-hub"])
     new Function("Scholar","Zotero","IOUtils",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,Zotero,io);
   await S.store.init("store");
   const project=S.store.liveProject(ctx.key);

@@ -17,6 +17,21 @@
   const book = S.core && new S.core.TaskBook(row=>plans.get(row.owner+"/"+row.id));
   const links = new Map(), detached = new Map();
   let migration, migrationChanges=[];
+  // Services register when the application is assembled. Restorers operate
+  // on hydrated records before the initial import commit. Open observers
+  // can then query the journal. Commit listeners only see durable writes.
+  const restoring=new Set(),openedListeners=new Set(),committed=new Set();
+  let accounting;
+  function listen(list,fn){
+    list.add(fn);
+    return ()=>list.delete(fn);
+  }
+  function notifyCommit(change){
+    for(const listener of committed){
+      try{listener(change);}
+      catch(error){globalThis.Zotero?.logError?.(error);}
+    }
+  }
 
   // A link is a runtime presentation handle only. The saved task row owns
   // the checkpoint. Opening it needs no conversation and sends no prompt.
@@ -43,18 +58,10 @@
     const {session}=links.get(id);
     links.delete(id);
     book.remove(id);
-    if(detached.has(session.id) && !session.messages.some(m=>links.get(m.study?.id)?.session===session))
+    if(detached.has(session.id) && !session.messages.some(m=>links.get(m.study?.id)?.session===session)){
       detached.delete(session.id);
-  }
-  function addTaskCosts(costs,study,usage){
-    for(const bucket of study.costs || []){
-      for(const [kind,counts] of Object.entries(S.usage.normalize(bucket.usage,false) || {})){
-        const total=costs[kind] ||= {};
-        for(const [field,n] of Object.entries(counts))total[field]=(total[field]||0)+n;
-      }
+      for(const project of projects.values())if(project.taskView===session)delete project.taskView;
     }
-    for(const [kind,total] of Object.entries(costs))
-      Object.assign(total.calls ||= {},Object.fromEntries(Object.entries(usage?.[kind]?.calls || {}).filter(([,call])=>call.task===study.id)));
   }
   function taskRow(row){
     const {session,message}=links.get(row.id);
@@ -62,7 +69,8 @@
     const data={...row,view,backend:session.backend,effort:session.effort};
     delete data.detachedUsage;
     if(detached.has(session.id)){
-      addTaskCosts(data.detachedUsage={},study,session.usage);
+      accounting?.addTaskCosts(data.detachedUsage={},study,session.usage);
+      data.taskDraft=session.draft;
       data.notes=session.messages.filter(m=>m.batchNote===row.id);
     }
     return data;
@@ -83,12 +91,12 @@
       if(!link){
         session=detached.get(owner);
         if(!session){
-          session={id:owner,backend,effort,title:study.title || "项目任务",status:"idle",draft:"",
+          session={id:owner,backend,effort,title:study.title || "项目任务",status:"idle",draft:row.taskDraft || "",
             messages:[],usage:{},remoteId:null,remoteIds:[],pending:true,taskView:true};
           detached.set(owner,session);
         }
         session.messages.push(message,...(row.notes || []));
-        addTaskCosts(session.usage,study,detachedUsage);
+        accounting?.addTaskCosts(session.usage,study,detachedUsage);
       }
       message.study=task.study;
       if(interruptTranscript([message]))recovered.count++;
@@ -109,7 +117,7 @@
     const messages=session.messages.filter(m=>receipts.includes(m) || owned.has(m.batchNote));
     const {id,backend,effort,usage}=session;
     const costs={};
-    for(const {study} of receipts)addTaskCosts(costs,study,usage);
+    for(const {study} of receipts)accounting?.addTaskCosts(costs,study,usage);
     for(const prop of Object.keys(session))delete session[prop];
     Object.assign(session,{id,backend,effort,messages,usage:costs,status:"idle",draft:"",pending:true,taskView:true,
       title:receipts[0].study.title || "项目任务",remoteId:null,remoteIds:[]});
@@ -159,15 +167,15 @@
       const {intent,receipt}=edit.entry;
       const {sessionId,taskId}=intent.owner;
       if(intent.kind==="model" && sessionId){
-        if(!records.hasOwner(sessionId,taskId))return records.save(snapshot(),[edit]);
+        if(!records.hasOwner(sessionId,taskId))return persist([edit]);
         if(receipt && !save){
           const session=links.get(taskId)?.session || S.store.allSessions().find(s=>s.id===sessionId);
           const task=taskId && session?.messages.find(m=>m.study?.id===taskId)?.study;
-          if(session?.usage && (!taskId || task))
-            return records.saveUsage(sessionId,S.usage.normalize(session.usage),task,edit);
+          if(accounting && session?.usage && (!taskId || task))
+            return records.saveUsage(sessionId,accounting.normalize(session.usage),task,edit);
         }
       }
-      return save ? records.save(snapshot(), [edit]) : db.commit(new Map(), [], [edit]);
+      return save ? persist([edit]) : db.commit(new Map(), [], [edit]);
     });
     return Object.fromEntries(["begin","update","finish","pending","lookup"].map(name=>[
       name, (...args)=>serialize(()=>actions[name](...args))
@@ -175,10 +183,11 @@
   }
 
   async function persist(edits=[]) {
-    if (records) return records.save(snapshot(),edits);
-    await IOUtils.writeUTF8(statePath, JSON.stringify(snapshot()), {
+    if (records) await records.save(snapshot(),edits);
+    else await IOUtils.writeUTF8(statePath, JSON.stringify(snapshot()), {
       tmpPath: statePath + ".tmp", flush: true
     });
+    notifyCommit({full:true});
   }
 
   function operation(id) {
@@ -307,7 +316,9 @@
         message.guide.state = 'interrupted';
         changed = true;
       }
-      if (['排队中','暂停中','进行中','写入中','撤销中','添加原文中'].includes(message.study?.status)) {
+      if (['queued','running','writing'].includes(message.study?.state) ||
+          !message.study?.state && ['排队中','暂停中','进行中','写入中','撤销中','添加原文中'].includes(message.study?.status)) {
+        message.study.state = 'interrupted';
         message.study.status = '已中断';
         for(const step of message.study.stages || []){
           if(step.state==="running")step.state="waiting";
@@ -369,7 +380,7 @@
 
     const backend = BACKENDS.indexOf(raw.backend) !== -1 ? raw.backend : 'chat';
     const messages = normalizeMessages(raw.messages);
-    const usage = S.usage?.normalize(raw.usage);
+    const usage = accounting?.normalize(raw.usage);
     const archived = raw.archived === true;
 
     let status = STATUSES.indexOf(raw.status) !== -1 ? raw.status : 'idle';
@@ -470,7 +481,7 @@
         const {study,...link}=m;
         return link;
       }) : session.messages, 0, []),
-      ...(session.usage?{usage:S.usage.normalize(session.usage)}:{}),
+      ...(accounting && session.usage?{usage:accounting.normalize(session.usage)}:{}),
       ...(session.papers?.length?{papers:S.papers.normalize(session.papers)}:{}),
       archived: session.archived,
       status: session.status,
@@ -504,7 +515,7 @@
       ...(book?{tasks:[...book.records()].map(taskRow)}:{}),
       ...(!journal?.operations && operations.size ? {operations:[...operations]} : {}),
       ...(Object.keys(research).length ? {research} : {}),
-      ...(S.plans ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) };
+      ...(book ? {taskSchema:1} : {}), ...(templates.length ? {templates} : {}), ...(records.length ? {plans:records} : {}) };
   }
 
   // Capture before awaiting I/O. Any intervening edit belongs to the next
@@ -520,10 +531,10 @@
       dirty = false;
       try {
         if (partial && await records.commit(edits)){
-          if(edits.tasks.length || Object.keys(edits.research).length)S.columns?.refresh();
+          notifyCommit({full:false,tasks:edits.tasks.map(row=>row.id),
+            sessions:edits.sessions.map(row=>row.id),collections:Object.keys(edits.research)});
           return;
         }
-        S.columns?.refresh();
         await persist();
       } catch (err) {
         dirty = true;
@@ -543,6 +554,10 @@
   }
 
   function touchDraft(project, session) {
+    if(session.taskView){
+      for(const m of session.messages)if(m.study)touch({task:m.study.id});
+      return;
+    }
     const id = session.pending ? null : session.id;
     drafts.set(JSON.stringify([project,id]),{project,id,text:session.draft});
     schedule();
@@ -656,11 +671,10 @@
       plans.set(plan.owner + "/" + plan.id, plan);
     }
     dirty = !journal?.operations && imported.length>0;
-    if(!records && S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
+    if(!records && book && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
       await IOUtils.copy(path,path+".pre-plans",{noOverwrite:true});
     }
-    S.plans?.recover(projects);
-    if(detached.size)S.plans?.recover([{sessions:[...detached.values()]}]);
+    for(const restore of restoring)await restore({projects,detached});
     if (records && !opened.state) {
       if (legacy && digest !== await IOUtils.computeHexDigest(path,"sha256"))
         throw Error("导入时旧会话文件已变更，请重新启动。");
@@ -670,9 +684,8 @@
       await records.save(first,journal.operations?imported:[]);
       dirty = false;
     }else if(journal?.operations && imported.length)await journal.commit(new Map(),[],imported);
+    for(const listener of openedListeners)await listener({intents});
     statePath = path;
-    S.revisions?.reindex?.();
-    if(intents && S.usage?.recover) await S.usage.recover(await intents.pending("model"));
     if (recovered.count || dirty) touch();
     return {loaded, recovered: recovered.count};
   }
@@ -930,9 +943,11 @@
       if(m.choice)delete m.choice.undo;
       if(m.study?.id && book){
         m.study.forkOwner ||= source.id;
+        const current=m.taskRef?.snapshot || plans.get(source.id+"/"+m.study.id);
         m.taskRef={taskId:m.study.id,readOnly:true,revisionId:m.study.edition};
+        if(current)m.taskRef.snapshot={...sanitizeValue(current,0,[]),readOnly:true};
       }
-      if(S.plans && m.editionRef)m.editionRef.forkOwner=m.editionRef.forkOwner || source.id;
+      if(m.editionRef)m.editionRef.forkOwner=m.editionRef.forkOwner || source.id;
     }
 
     const newId = makeId(collectIds());
@@ -957,7 +972,15 @@
 
   S.store = {
     book, registerTask, removeTask, detach, openTask, taskEntries,
-    taskEntry:id=>links.get(id),
+    installAccounting(adapter){accounting=adapter;},
+    onRestore:fn=>listen(restoring,fn),
+    onOpen:fn=>listen(openedListeners,fn),
+    onCommit:fn=>listen(committed,fn),
+    hasTasks:key=>!!book && !book.records(key).next().done,
+    taskEntry(id,key) {
+      if(key!==undefined && book?.record(id)?.projectId!==key)return;
+      return links.get(id);
+    },
     taskOwners:()=>[...S.store.allSessions(),...detached.values()],
     init, close, touchDraft, operation, acceptOperation,
     get intents(){return intents;},

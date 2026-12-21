@@ -296,11 +296,11 @@ async function runExtra(ctx,session,message){
   if(!parent || parent.deleted)throw Error("原文献已移除。");
   const abort=new ctx.win.AbortController();
   const job={ctx:{parent,key:ctx.key,title:t.title},message,thread:session,win:ctx.win,abort,signal:abort.signal,
-    update(phase){t.extraPhase=phase;S.refreshStudySessions();}};
+    update(phase){t.extraPhase=phase;S.conversations?.publish(ctx.key);}};
   extras.set(message,job);
   beginRun(session,message);
   t.extraPhase="执行附加步骤";delete t.extraError;
-  S.refreshStudySessions();
+  S.conversations?.publish(ctx.key);
   try{await boundary(job,"end");}
   catch(error){
     t.extraError=job.signal.aborted?"已停止":error.message;
@@ -309,7 +309,7 @@ async function runExtra(ctx,session,message){
     extras.delete(message);
     delete t.extraPhase;
     finishRun(session,message,t.extraError || (get(session,message).phases.some(q=>!q.native && !done(q))?"待确认":"已完成"));
-    S.refreshStudySessions();
+    S.conversations?.publish(ctx.key);
   }
 }
 function control(ctx,session,m,action,instruction){
@@ -337,6 +337,10 @@ function control(ctx,session,m,action,instruction){
   if(action==="resume" && !job?.running)return S.retryStudy(ctx,session,m,undefined,{resume:true,hint:instruction});
   return S.tasks.control(job,action,instruction);
 }
+S.store?.onRestore?.(({projects,detached})=>{
+  recover(projects);
+  if(detached.size)recover([{sessions:[...detached.values()]}]);
+});
 S.plans={init,reopen,event,builtin,overlay,runExtra,extra:m=>extras.has(m),busy:id=>[...extras.values()].some(j=>j.thread.id===id),
   stopAll(){for(const job of extras.values())job.abort.abort();},get,edit,recover,control,sync,boundary,checkpoint,createCustom,beginRun,finishRun};
 })(Scholar);

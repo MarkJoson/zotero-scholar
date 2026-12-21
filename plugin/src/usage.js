@@ -281,8 +281,23 @@ async function reconcile(batch,read){
       record(session,"opencode",undefined,scope,undefined,id,true);
       globalThis.Zotero?.logError?.(error);
     }
-    S.refreshStudySessions?.();
+    S.conversations?.publish();
   }
 }
+function addTaskCosts(costs,study,usage){
+  for(const bucket of study.costs || []){
+    for(const [kind,counts] of Object.entries(normalize(bucket.usage,false) || {})){
+      const total=costs[kind] ||= {};
+      for(const [field,n] of Object.entries(counts))total[field]=(total[field]||0)+n;
+    }
+  }
+  for(const [kind,total] of Object.entries(costs))
+    Object.assign(total.calls ||= {},Object.fromEntries(Object.entries(usage?.[kind]?.calls || {}).filter(([,call])=>call.task===study.id)));
+}
+S.store?.installAccounting?.({normalize,addTaskCosts});
+S.store?.onOpen?.(async({intents})=>{
+  if(intents)recover(await intents.pending("model"));
+  else backlog=undefined;
+});
 S.usage={record,turn,normalize,describe,repairSummary,attribution,dispatchCall,recover,reconcileOpenCode};
 })(Scholar);

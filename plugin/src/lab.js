@@ -37,7 +37,7 @@ async function generate(ctx,owner,{system,text,signal,onDelta,goal="研究分析
     throw error;
   }finally{
     receipt.ended=Date.now();
-    S.refreshStudySessions?.();
+    S.conversations?.publish();
   }
 }
 const styles=`
@@ -101,7 +101,7 @@ function mount(ctx,root,api){
     if(source)ctx.selection=source;
     const target=session();
     target.draft=[target.draft,text].filter(Boolean).join("\n");
-    S.store.touch();S.refreshStudySessions?.();root.querySelector(".zs-input")?.focus();
+    S.store.touch();S.conversations?.publish();root.querySelector(".zs-input")?.focus();
   };
   function clear(){
     generation++;

@@ -79,6 +79,24 @@
     key(input,"Enter",{shiftKey:true});
     expect(session.draft===input.value && input.value.length && !session.messages.length,"Shift+Enter retains draft");
     expect(!calls && !session.usage,"no model calls");
+    // Delete the last chat without losing access to a task, or replacing the
+    // original, unsent composer draft with a task follow-up.
+    const owner=S.store.createLive(ctx.key,"chat","default");
+    const receipt={role:"assistant",text:"完成",local:true,study:{id:"detachedProbe",kind:"margin",
+      title:"独立任务",status:"已完成",parent:paper.key,library:paper.libraryID,item:pdf.key}};
+    owner.messages.push(receipt);
+    S.plans.init(owner,receipt);
+    expect(S.store.detach(ctx.key,owner,[receipt]),"unlink last conversation");
+    ctx.view.render();
+    expect(find(".zs-all").getBoundingClientRect().width>0,"task list accessible with zero chats");
+    find(".zs-all").click();
+    await ready(()=>find(".zs-task-row"),"detached task absent");
+    find(".zs-task-row").click();
+    await ready(()=>ctx.view.state().session.taskView,"task did not open");
+    expect(ctx.view.state().project.sessions.length===0,"opening the task did not create a chat");
+    await ctx.view.act("draft","task-only request");
+    await S.store.flush();
+    expect(session.draft==="Draft without a paid call" && !calls,"task draft did not replace composer");
     ctx.cleanup();
     expect(!root.isConnected && reader._iframe.isConnected,"close leaves native reader intact");
     const bytes=await IOUtils.read(path);

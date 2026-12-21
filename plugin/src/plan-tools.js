@@ -135,7 +135,9 @@ function inspect(scope,{job,action,version,since=0,...args}){
     ...S.templates.list().map(({id,title,version,phases})=>({id,title,version,phases}))]};
   const local=scope.session.messages.find(m=>m.study?.id===job);
   const link=local?null:S.projects?.linked(scope).find(l=>l.message.study.id===job);
-  const message=local || link?.message,session=link?.thread || scope.session;
+  const entry=!local && !link && scope.ctx?.key && S.store?.taskEntry?.(job,scope.ctx.key);
+  const detached=entry?.session?.taskView?entry:null;
+  const message=local || link?.message || detached?.message,session=link?.thread || detached?.session || scope.session;
   if(!message)throw Error("请先查询任务编号。");
   let p=S.plans.get(session,message);
   if(action==="events"){
@@ -147,7 +149,7 @@ function inspect(scope,{job,action,version,since=0,...args}){
       throw Error("需由执行工具或用户确认。");
     if(action==="complete" && !args.reason?.trim())throw Error("请说明完成依据。");
     p=S.plans.edit(session,message,version,{action,...args});
-    S.refreshStudySessions();
+    S.conversations?.publish(scope.ctx?.key);
   }
   return {job,version:p.version,status:p.status,phases:copy(p.phases),progress:p.lastPhase,
     runs:p.runs.length,revisions:p.revisions.map(({number,adopted,result})=>({number,adopted,

@@ -27,7 +27,7 @@ const final={...step,id:"a2",finish:"stop",tokens:{input:7,output:1},
 async function open(db){
   const requests=[],S={core,runtime:{version:"fixture"},requests,room,items:[final,step,queued]};
   const io={exists:async()=>false,readUTF8(){},writeUTF8(){}};
-  for(const name of ["usage","models","store"])
+  for(const name of ["store","usage","models"])
     new Function("Scholar","IOUtils",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,io);
   S.withManaged=(_,spec,signal,send)=>send({ocURL:"http://127.0.0.1:8472",ocPassword:"pass",ocModel:"test/mock"});
   await S.store.init("fixture",db);

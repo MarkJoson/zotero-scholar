@@ -12,7 +12,7 @@ const active=new Map(),subscribers=new Set();
 let timer=null,started=false,generation=0;
 const next=rule=>periods[rule.frequency]?now()+periods[rule.frequency]:null;
 const changed=()=>{
-  S.refreshStudySessions?.();
+  S.conversations?.publish();
   for(const listener of [...subscribers]){
     try{listener();}catch(e){Zotero.logError(e);}
   }

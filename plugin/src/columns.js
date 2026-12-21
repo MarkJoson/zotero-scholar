@@ -2,7 +2,7 @@
   "use strict";
   const DATA_KEY = "scholarSummary", LABEL = "Scholar";
   const index = new Map();
-  let columnID = null, timer = null, signature = "";
+  let columnID = null, timer = null, signature = "", unsubscribe;
   function rebuild(){
     const next=new Map();
     function record(key){
@@ -10,18 +10,18 @@
       return next.get(key);
     }
     for(const [key,project] of S.store.entries()){
-      for(const session of project.sessions){
-        if(session.archived)continue;
-        if(!key.startsWith("library:"))record(key).count++;
-        for(const message of session.messages){
-          const study=message.study;
-          if(study?.kind!=="full" || !study.library || !study.parent)continue;
-          const entry=record(study.library+":"+study.parent);
-          const at=study.startedAt || 0;
-          if(!entry.latest || at>entry.latest.at)
-            entry.latest={at,status:study.status};
-        }
-      }
+      if(key.startsWith("library:"))continue;
+      const count=project.sessions.filter(session=>!session.archived).length;
+      if(count)record(key).count=count;
+    }
+    // A task may survive deletion of its launch conversation. The task
+    // index includes detached work and excludes frozen copies in forks.
+    for(const {session,message} of S.store.taskEntries()){
+      const study=message.study;
+      if(session.archived || study?.kind!=="full" || !study.library || !study.parent)continue;
+      const entry=record(study.library+":"+study.parent);
+      const at=study.startedAt || 0;
+      if(!entry.latest || at>entry.latest.at)entry.latest={at,status:study.status};
     }
     const sig=JSON.stringify([...next]);
     if(sig===signature)return false;
@@ -46,9 +46,14 @@
         dataProvider: summary,
         zoteroPersist: ["width", "hidden", "sortDirection"]
       }) || null;
+      if(columnID)unsubscribe=S.store.onCommit?.(change=>{
+        if(change.full || change.tasks.length || change.collections.length)refresh();
+      });
     } catch (e) { Zotero.logError(e); }
   }
   function stop() {
+    unsubscribe?.();
+    unsubscribe=undefined;
     if (timer) { clearTimeout(timer); timer = null; }
     const ITM = Zotero.ItemTreeManager;
     if (columnID) {

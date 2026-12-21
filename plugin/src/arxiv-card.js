@@ -15,7 +15,7 @@ function open(ctx,session,value,mode){
   else if(!plan.id && session.draft){
     try{plan.id=S.parseArxiv(session.draft);}catch{}
   }
-  S.refreshStudySessions();
+  S.conversations?.publish(ctx.key);
   const input=ctx.root.querySelector(".zs-arxiv-id");
   if(input){
     input.value=plan.id;
@@ -46,7 +46,7 @@ async function submit(ctx,session,{plan,message}){
   const data=message.arxiv,control=new ctx.win.AbortController();
   active.set(data,{owner:session.id,control});
   data.state="running";
-  const progress=phase=>{data.phase=phase;S.refreshStudySessions();};
+  const progress=phase=>{data.phase=phase;S.conversations?.publish(ctx.key);};
   S.store.touch();
   progress("检查本地题录与缓存");
   try{
@@ -66,7 +66,7 @@ async function submit(ctx,session,{plan,message}){
     data.phase=control.signal.aborted?"已停止":e.message;
   }finally{
     active.delete(data);
-    S.store.touch();S.refreshStudySessions();
+    S.store.touch();S.conversations?.publish(ctx.key);
   }
 }
 const card=doc=>S.choiceCards.shell(doc,"arXiv · 导入与翻译","import","zs-arxiv-card");
@@ -114,7 +114,7 @@ function form(doc,session,api){
   body.append(input,el("small",null,"保存至"),folder,tabs,tip,english,check("refresh","联网刷新题录"),error);
   const cancel=button("取消",()=>{
     if(session.arxivPlan===plan)delete session.arxivPlan;
-    S.refreshStudySessions();
+    S.conversations?.publish();
   });
   const confirm=button("确认",()=>{
     try{plan.id=S.parseArxiv(input.value);}

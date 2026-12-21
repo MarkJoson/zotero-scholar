@@ -120,7 +120,7 @@ function release(job,win){
 S.paperQueue={acquire,paused,resume,cancel,waitForDecision,release};
 function refresh(){
   S.store.touch();
-  S.refreshStudySessions?.();
+  S.conversations?.publish();
 }
 function find(row){
   if(!row.session)return {};
