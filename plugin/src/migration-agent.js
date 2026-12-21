@@ -83,6 +83,7 @@ async function prepare({job,api},saved){
   job.cards.forEach((card,i)=>{card.number=i+1;});
   if(saved){
     for(const c of job.cards){
+      if(c.note && c.duplicate && unchanged(c.note.key))await S.migrationNotes.restore?.(job,c);
       if(c.source && c.existing && unchanged(c.source.key))await S.restoreMark?.(job,target,c);
       if(c.duplicate || c.decision==="unsupported")continue;
       const key=(c.source || c.note).key,r=unchanged(key);
@@ -148,7 +149,7 @@ async function change(job,selected,undo,check){
     delete c.error;
     try{
       if(undo){
-        if(c.note)await S.migrationNotes.undo(c.item);
+        if(c.note)await S.migrationNotes.undo(c.item,job);
         else{
           referenced??=S.migrationNotes.referenced?.(target);
           if(referenced?.has(c.item.key))throw Error("迁移笔记仍引用这条批注，已保留。");
@@ -157,7 +158,7 @@ async function change(job,selected,undo,check){
         c.item=null;
         c.checked=true;
       }else{
-        if(c.note)c.item=await S.migrationNotes.apply(c,source,target,links);
+        if(c.note)c.item=await S.migrationNotes.apply(c,source,target,links,job);
         else{
           c.item=await S.migrationMarks.apply(c,source,target,job);
           links.set(c.source.key,c.item);

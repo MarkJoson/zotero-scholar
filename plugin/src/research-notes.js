@@ -148,6 +148,23 @@ function preview(ctx,{snapshot,note,section}){
   }
   return {snapshot,note,title:n.getNoteTitle(),location:bounds.label,changes,unchanged,warning:availability(n)};
 }
+// Keep the expected paragraph and its inverse, never the rest of the note.
+// Several accepted edits may have touched other sections before a restart.
+async function recover(intent){
+  const p=intent.payload,n=S.noteWrites.find(p.library,p.key);
+  if(!n || n.deleted || n.parentItem?.deleted || n.parentID!==p.parent || !n.isNote())return;
+  const current=journal()[p.slot] || null;
+  if(![p.before,p.after].some(slot=>JSON.stringify(slot)===JSON.stringify(current)))return;
+  const html=n.getNote(),tree=parse(html);
+  if(tree.outline!==p.outline)return;
+  if(p.after)unique(tree,region(tree,p.section),p.after.html);
+  if(p.before && p.before.html!==p.after?.html && matches(tree,p.before.html).length)return;
+  const digest=await S.noteWrites.digest(html);
+  if(n.getNote()!==html)return;
+  if(p.after)journal()[p.slot]=p.after;
+  else delete journal()[p.slot];
+  await S.noteWrites.finish(intent,{key:p.key,digest});
+}
 async function decide(ctx,card,undo){
   const entry=cards.get(card);
   ensure(entry && entry.library===lib(ctx) && card.state===(undo?"applied":"pending"),"预览已失效，请重新生成。");
@@ -157,6 +174,15 @@ async function decide(ctx,card,undo){
   card.state="saving";
   try{
     if(!undo)await verify(ctx,row);
+    const next=undo?prior:{section,outline:entry.outline,snapshot:entry.snapshot,
+      text:row.text,html:after,links:entry.links,version:JSON.stringify(row.sources)};
+    let intent;
+    if(S.store.intents){
+      entry.id ||= "section/"+S.noteWrites.next();
+      intent=await S.noteWrites.begin(entry.id+(undo?"/undo":""),"section",{},
+        {library:entry.library,key:entry.note,parent:entry.parent,slot,section,outline:entry.outline,
+          before:expected || null,after:next || null});
+    }
     await Zotero.DB.executeTransaction(async()=>{
       const n=target(ctx,entry.note);
       const warning=availability(n);
@@ -196,11 +222,18 @@ async function decide(ctx,card,undo){
       batch.delete(after);
     }else{
       batch.set(after,prior?.html);
-      entry.written=journal()[slot]={section,outline:entry.outline,snapshot:entry.snapshot,
-        text:row.text,html:after,links:entry.links,version:JSON.stringify(row.sources)};
+      entry.written=journal()[slot]=next;
     }
     card.state=undo?"undone":"applied";
-    S.store.touch();
+    if(intent){
+      try{
+        const digest=await S.noteWrites.digest(target(ctx,entry.note).getNote());
+        await S.noteWrites.finish(intent,{key:entry.note,digest});
+      }catch{
+        S.store.touch();
+        card.error="已保存，回执写入失败，将在下次启动时核对。";
+      }
+    }else S.store.touch();
   }catch(error){
     card.state=previous;
     throw error;
@@ -305,7 +338,7 @@ function mount({ctx,root,el,button,options={}}){
   root.append(evidence,notes,locations,prepare,button("打开笔记",()=>open(ctx,notes.value)),status,result);
   return {destroy(){dead=true;}};
 }
-S.researchNotes={list,sections,preview,apply,undo,open};
+S.researchNotes={list,sections,preview,apply,undo,open,recover};
 const str={type:"string"};
 S.lab.register({id:"notes",title:"研究笔记",icon:"note",mount,invoke,tools:[{
   name:"research_notes",description:"把 evidence 证据表逐篇写入研究笔记。list 列笔记，sections 传 note 键查看标题序号与上下文。preview 传 snapshot、note 和 section，生成差异供用户逐条采用，不自动写入。重复标题需用户明确位置，0 为明确选择笔记末尾。open 用 Better Notes 或原生编辑器打开。",

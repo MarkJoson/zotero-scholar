@@ -167,3 +167,22 @@ test("V10 failed writes can retry and a native editor in a map blocks changes",a
   await f.apply(card);
   assert.equal(f.note.count,1);
 });
+
+test("research section recovery commits the applied row with its receipt and never rewrites the user's note",async()=>{
+  const f=fixture();
+  const entry=require("./host-intents.cjs")(f.S,f.Zotero);
+  f.add("claim","from a paper");
+  const [card]=f.preview().changes;
+  entry.fail="finish";
+  await f.apply(card);
+  assert.ok(card.error);
+  const original=f.note.getNote(),count=f.note.count;
+  f.S.lab.data("notes").entries={};
+  const calls=[];
+  entry.fail=null;entry.committed=(_,snapshot)=>calls.push(snapshot);
+  await f.S.recoverNotes();
+  assert.deepEqual(calls,[true]);
+  assert.deepEqual(f.preview().unchanged,["claim"]);
+  assert.equal(f.note.getNote(),original);
+  assert.equal(f.note.count,count);
+});

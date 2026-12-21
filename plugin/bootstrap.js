@@ -4,7 +4,7 @@ function uninstall() {}
 async function startup({ id, rootURI, version }) {
   Scholar.id = id;
   Scholar.version = version;
-  for (let name of ["icons", "papers", "usage", "store", "columns", "runtime", "files", "context", "mcp", "bridge", "changes", "agents", "research", "managed", "events", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "pdf-source", "guidance", "agent-turn", "project", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair-policy", "repair", "translation-stages", "translation", "revisions", "deletion", "tasks", "plans", "templates", "template-ui", "plan-tools", "export", "task-results", "delegation", "task-hub", "host-approval", "host-command", "task-dock", "study-ui", "lab", "focus", "memory", "evidence", "research-notes", "batches", "watch", "controller", "host"]) {
+  for (let name of ["icons", "papers", "usage", "store", "columns", "runtime", "files", "context", "mcp", "bridge", "note-receipts", "changes", "agents", "research", "managed", "events", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "pdf-source", "guidance", "agent-turn", "project", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair-policy", "repair", "translation-stages", "translation", "revisions", "deletion", "tasks", "plans", "templates", "template-ui", "plan-tools", "export", "task-results", "delegation", "task-hub", "host-approval", "host-command", "task-dock", "study-ui", "lab", "focus", "memory", "evidence", "research-notes", "batches", "watch", "controller", "host"]) {
     Services.scriptloader.loadSubScriptWithOptions(rootURI + "src/" + name + ".js", {
       target: globalThis, ignoreCache: true
     });
@@ -18,7 +18,7 @@ async function startup({ id, rootURI, version }) {
     await Scholar.store.init(PathUtils.join(Zotero.Profile.dir,"scholar-sessions.json"),db);
     // Reconcile previous host writes before a window can submit a retry.
     // Never let one unavailable library disable the rest of the plugin.
-    for(const recover of [Scholar.recoverCatalog,Scholar.recoverMarks,Scholar.recoverTrash]){
+    for(const recover of [Scholar.recoverNotes,Scholar.recoverImports,Scholar.recoverCatalog,Scholar.recoverMarks,Scholar.recoverTrash]){
       if(closing)break;
       try{await recover?.();}
       catch(error){Zotero.logError?.(error);}

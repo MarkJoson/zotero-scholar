@@ -58,14 +58,17 @@ test("V10 a saved reply can be undone after restart only in its owning session a
       getTags(){return [];}getCollections(){return [];}getRelations(){return {};}
       async save(){note=this;}
     }};
-  function boot(){
+  const ledger={};
+  async function boot(){
     const S={noteHTML:async()=>"<p>reply</p>",store:{allSessions:()=>sessions,research:()=>journal,touch(){},async flush(){}},
       studyAPI:{fingerprint:async(_,text)=>require("node:crypto").createHash("sha256").update(text).digest("hex")}};
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/changes.js","utf8"))(S,Zotero);
+    require("./host-intents.cjs")(S,Zotero,ledger);
+    await S.recoverNotes();
     return S;
   }
   const ctx={win:{},parent,item:{parentID:1}};
-  const first=boot(),m=sessions[0].messages[0];
+  const first=await boot(),m=sessions[0].messages[0];
   const card=await first.prepareReplyNote(ctx,m);
   m.changes=[card];
   const apply=()=>first.decideChange(ctx,card,"apply",()=>{});
@@ -74,7 +77,7 @@ test("V10 a saved reply can be undone after restart only in its owning session a
   assert.ok(!JSON.stringify(journal).includes("reply"));
   sessions[0]=structuredClone(sessions[0]);
   sessions.push({...structuredClone(sessions[0]),id:"fork"});
-  const second=boot(),restored=sessions[0].messages[0].changes[0];
+  const second=await boot(),restored=sessions[0].messages[0].changes[0];
   assert.ok(second.changeAvailable(restored));
   assert.ok(!second.changeAvailable(sessions[1].messages[0].changes[0]));
   assert.ok(!second.changeAvailable(structuredClone(restored)));
@@ -85,4 +88,43 @@ test("V10 a saved reply can be undone after restart only in its owning session a
   note.setNote("<p>reply</p>");await undo();
   assert.ok(note.deleted);
   assert.deepEqual(journal,{});
+});
+
+test("interrupted comment edit restores only its inverse and owner, without repeating a native save",async()=>{
+  const ledger={},ctx={win:{},libraryID:3},sessions=[{id:"reader",messages:[{}]}];
+  let writes=0;
+  const mark={key:"MARK0001",parentID:2,libraryID:3,parentItem:{id:2,getField:()=>"Paper"},
+    isNote:()=>false,isAnnotation:()=>true,isEditable:()=>true,
+    annotationComment:"initial",annotationText:"unrelated private passage",annotationPosition:"{}",
+    getTags:()=>[],getCollections:()=>[],getRelations:()=>({}),async save(){writes++;}};
+  const Zotero={Items:{get:()=>mark.parentItem,getByLibraryAndKey:()=>mark},
+    Libraries:{get:()=>({editable:true})},DB:{executeTransaction:fn=>fn()}};
+  const boot=async()=>{
+    const S={store:{allSessions:()=>sessions,touch(){},async flush(){}}};
+    require("./host-intents.cjs")(S,Zotero,ledger);
+    new Function("Scholar","Zotero",fs.readFileSync("plugin/src/changes.js","utf8"))(S,Zotero);
+    await S.recoverNotes();
+    return S;
+  };
+  const S=await boot(),reads=new Map();
+  S.recordRead(reads,mark);
+  const card=S.planChange(3,"propose_comment",{annotationKey:mark.key,text:"replacement"},reads);
+  sessions[0].messages[0].changes=[card];
+  ledger.fail="begin";
+  await S.decideChange(ctx,card,"apply",()=>{});
+  assert.equal(writes,0);
+  ledger.fail="finish";
+  await S.decideChange(ctx,card,"apply",()=>{});
+  assert.equal(writes,1);
+  assert.equal(mark.annotationComment,"replacement");
+  assert.equal(ledger.entries.get(card.receipt).receipt,undefined);
+  assert.ok(!JSON.stringify(ledger.entries.get(card.receipt)).includes(mark.annotationText));
+  sessions[0]=structuredClone(sessions[0]);ledger.fail=null;
+  const next=await boot(),restored=sessions[0].messages[0].changes[0];
+  assert.ok(next.changeAvailable(restored));
+  assert.equal(writes,1);
+  await next.decideChange(ctx,restored,"undo",()=>{});
+  assert.equal(mark.annotationComment,"initial");
+  assert.equal(writes,2);
+  assert.equal(ledger.entries.get(card.receipt+"/undo").receipt.key,mark.key);
 });

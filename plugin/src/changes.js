@@ -195,13 +195,12 @@
     return card;
   };
   S.recordRead=(reads,item)=>reads.set(item.key,snapshot(item));
-  // Only a successful create in the original session can be opened or
-  // undone after restart. Drafts, forked cards and copied JSON stay inert.
+  // Legacy create receipts are read only. New receipts are restored below.
   function ownerOf(card){
     return S.store?.allSessions?.().find(s=>s.messages.some(m=>m.changes?.includes(card)));
   }
   function recover(card){
-    if(card?.status!=="applied" || !card.receipt || !S.store?.research)return;
+    if(card?.status!=="applied" || !card.receipt || card.receipt.startsWith("edit/") || !S.store?.research)return;
     const receipt=S.store.research("noteReceipts")[card.receipt];
     if(!receipt?.owner || receipt.key!==card.key || ownerOf(card)?.id!==receipt.owner)return;
     live.set(card,{...receipt,create:true});
@@ -229,7 +228,79 @@
     requireState(!editing(item),"请先关闭这篇笔记的编辑器，再重试。草稿已保留。");
   }
   const version=item=>JSON.stringify([snapshot(item),item.getTags(),item.getCollections(),item.getRelations(),item.dateModified]);
-  async function commit(state,undo,ctx){
+  // Save only the replaced span for undo, not an unrelated private note.
+  function inverse(before,after){
+    let start=0,end=0;
+    while(start<before.length && before[start]===after[start])start++;
+    while(end<Math.min(before.length,after.length)-start && before.at(-1-end)===after.at(-1-end))end++;
+    return {start,end,text:before.slice(start,before.length-end)};
+  }
+  function original(value,patch){
+    return value.slice(0,patch.start)+patch.text+value.slice(value.length-patch.end);
+  }
+  async function prepare(card,state,undo){
+    const w=S.noteWrites;
+    if(!S.store?.intents)return;
+    const owner=ownerOf(card);
+    if(!card.receipt){
+      card.receipt="edit/"+w.next();
+      if(owner){S.store.touch();await S.store.flush();}
+    }
+    const id=card.receipt+(undo?"/undo":"");
+    const current=await S.store.intents.lookup(id);
+    if(current)return current.intent;
+    const {libraryID,parentID,create,comment,base,after}=state;
+    const key=state.key || w.key();
+    const parent=create && parentID && Zotero.Items.get(parentID);
+    const before=undo?state.digest:!create?await w.digest(base):null;
+    const expected=undo?(create?null:base):comment?JSON.stringify([after,...JSON.parse(base).slice(1)]):after;
+    return w.begin(id,"change",{sessionId:owner?.id},{libraryID,parentID,key,create,comment:!!comment,undo,
+      before,expected:undo && state.patch?state.before:await w.digest(expected),receipt:card.receipt,
+      known:create && parent && !undo?parent.getNotes().map(id=>Zotero.Items.get(id).key):undefined,
+      patch:!create && !undo?inverse(base,expected):undefined});
+  }
+  function findCard(intent){
+    const owner=S.store.allSessions().find(s=>s.id===intent.owner.sessionId);
+    return owner?.messages.flatMap(m=>m.changes || []).find(c=>c.receipt===intent.payload.receipt);
+  }
+  function attach(card,payload,receipt){
+    card.key=payload.key;
+    card.status=payload.undo?"undone":"applied";
+    card.error="";
+    if(payload.undo){live.delete(card);return;}
+    live.set(card,{...payload,digest:receipt.digest});
+  }
+  S.restoreNoteChanges=async()=>{
+    for(const session of S.store.allSessions())for(const m of session.messages)for(const card of m.changes || []){
+      if(!card.receipt?.startsWith("edit/") || live.has(card) || card.status==="undone")continue;
+      const entry=await S.store.intents.lookup(card.receipt);
+      if(entry?.intent.owner.sessionId!==session.id)continue;
+      if(entry?.receipt && !(await S.store.intents.lookup(card.receipt+"/undo"))?.receipt)
+        attach(card,entry.intent.payload,entry.receipt);
+      else if(card.status==="saving"){
+        card.status="interrupted";
+        card.error="上次写入未确认，请重新读取笔记后核对。";
+      }
+    }
+  };
+  async function reconcile(intent,card){
+    const p=intent.payload;
+    const item=S.noteWrites.find(p.libraryID,p.key);
+    if(!item || item.key!==p.key || item.libraryID!==p.libraryID || (item.parentID || null)!==p.parentID ||
+       p.known?.includes(item.key) || item.parentItem?.deleted || !(p.comment?item.isAnnotation():item.isNote()))return;
+    const removed=p.undo && p.create;
+    if(!!item.deleted!==removed)return;
+    const before=version(item);
+    if(!removed && await S.noteWrites.digest(snapshot(item))!==p.expected)return;
+    const digest=await S.studyAPI.fingerprint(Zotero.getMainWindow() || globalThis,before);
+    if(before!==version(item))return;
+    const receipt={key:item.key,digest};
+    if(card)attach(card,p,receipt);
+    await S.noteWrites.finish(intent,receipt);
+    return true;
+  }
+  S.recoverNoteChange=intent=>reconcile(intent,findCard(intent));
+  async function commit(state,undo,ctx,intent){
     const {libraryID,parentID,create,comment}=state;
     if(!undo)for(const ref of state.sources.values())await S.resolveCitation({libraryID},ref);
     let item;
@@ -250,6 +321,7 @@
         }
         item=new Zotero.Item("note");
         item.libraryID=libraryID;
+        if(intent)item.key=intent.payload.key;
         if(parentID)item.parentID=parentID;
       }else{
         item=lookup(libraryID,state.key);
@@ -262,6 +334,10 @@
           writable(item);
         }else requireState(undo ? version(item)===state.written : snapshot(item)===state.base,
           "目标已有新修改，已保留手动编辑。请让 Agent 重新读取。");
+      }
+      if(undo && state.patch){
+        state.base=original(snapshot(item),state.patch);
+        requireState(await S.noteWrites.digest(state.base)===state.before,"原始内容无法核对，已保留当前内容。");
       }
       if(undo && create)item.deleted=true;
       else if(comment)item.annotationComment=undo?JSON.parse(state.base)[0] || "":state.after;
@@ -290,31 +366,30 @@
     const undo=action==="undo";
     if(!(undo && card.status==="applied" || action==="apply" && card.status==="pending"))return;
     const previous=card.status;
+    let committed=false;
     card.status="saving";card.error="";refresh();
     try{
-      const item=await commit(state,undo,ctx);
+      const intent=await prepare(card,state,undo);
+      if(intent && await reconcile(intent,card))return;
+      const item=await commit(state,undo,ctx,intent);
+      committed=true;
       card.key=item.key;
       card.status=undo?"undone":"applied";
       if(undo){
         live.delete(card);
-        if(card.receipt)delete S.store.research("noteReceipts")[card.receipt];
-      }else if(state.create && S.store?.research && ownerOf(card)){
-        try{
-          const digest=await S.studyAPI.fingerprint(ctx.win,state.written);
-          card.receipt="note/"+Zotero.Utilities.randomString(18);
-          S.store.research("noteReceipts")[card.receipt]={owner:ownerOf(card).id,
-            libraryID:state.libraryID,parentID:state.parentID,key:item.key,digest};
-          S.store.touch();
-          await S.store.flush();
-        }catch{card.error="笔记已保存，未能保存撤销记录。请在关闭前核对。";}
+        if(card.receipt && !card.receipt.startsWith("edit/"))delete S.store.research("noteReceipts")[card.receipt];
+      }
+      if(intent){
+        if(!undo)state.digest=await S.studyAPI.fingerprint(ctx.win || Zotero.getMainWindow(),state.written);
+        await S.noteWrites.finish(intent,{key:item.key,digest:undo?null:state.digest});
       }
       if(!undo && card.reply && card.autoOpen){
         try{await S.decideChange(ctx,card,"open",refresh);}
         catch{card.error="已保存，未能打开编辑器。可在下方重新打开。";}
       }
     }catch(error){
-      card.status=previous;
-      card.error=error.message || "保存失败，请核对笔记。";
+      if(!committed)card.status=previous;
+      card.error=committed?"已保存，回执写入失败，将在下次启动时核对。":error.message || "保存失败，请核对笔记。";
     }finally{refresh();}
   };
 })(Scholar);

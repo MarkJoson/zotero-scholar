@@ -102,10 +102,87 @@
     });
   }
 
-  async function apply(card,source,target,links=new Map()){
+  // A copied image has a different Zotero key. Compare content, including
+  // the redirected annotation metadata, without storing the image or HTML.
+  async function content(body,note){
+    const hashes=new Map();
+    for(const image of body.querySelectorAll("img[data-attachment-key]")){
+      const key=image.getAttribute("data-attachment-key");
+      if(!hashes.has(key)){
+        const file=S.noteWrites.find(note.libraryID,key);
+        const hash=file && !file.deleted && file.parentID===note.id &&
+          file.isEmbeddedImageAttachment() && await S.attachmentDigest(file);
+        if(!hash)throw Error("无法核对笔记图片，请先同步。");
+        hashes.set(key,hash);
+      }
+      image.setAttribute("data-attachment-key",hashes.get(key));
+    }
+    return S.noteWrites.digest([body.innerHTML,note.getTags()]);
+  }
+  async function slot(job,source,target,note){
+    const owner={taskId:job.id,sessionId:job.thread?.id,purpose:"copy"};
+    let id="copy/"+JSON.stringify([owner,job.message?.study?.startedAt,source.libraryID,source.key,target.key,note.key]);
+    const db=S.store.intents;
+    let entry=await db.lookup(id);
+    while(entry?.receipt && (await db.lookup(id+"/undo"))?.receipt){
+      id+="/next";
+      entry=await db.lookup(id);
+    }
+    return {id,entry,owner};
+  }
+  async function recover(intent,receipt){
+    const p=intent.payload;
+    const byKey=k=>S.noteWrites.find(p.library,k);
+    const note=byKey(p.note),source=byKey(p.source),target=byKey(p.target),copy=byKey(p.key);
+    if(!copy || copy.parentID!==p.parent || !copy.isNote() || p.known.includes(copy.key))return;
+    if(p.undo){
+      if(copy.deleted)await S.noteWrites.finish(intent,{key:p.key,erased:true});
+      return;
+    }
+    if(copy.deleted || copy.parentItem?.deleted || !source || !target || !note ||
+       note.deleted || source.deleted || target.deleted || note.parentID!==source.parentID ||
+       target.parentID!==p.parent || !copy.relatedItems.includes(p.note) || !copy.relatedItems.includes(p.target))return;
+    const before=version(copy);
+    if(await S.noteWrites.digest(version(note))!==p.sourceDigest ||
+       await content(parser(copy),copy)!==p.expected)return;
+    const digest=await S.noteWrites.digest(before);
+    if(before!==version(copy) || receipt && (receipt.digest!==digest || receipt.key!==p.key))return;
+    if(!receipt)await S.noteWrites.finish(intent,{key:p.key,digest});
+    written.set(copy,{before,intent});
+    return copy;
+  }
+  async function restore(job,card){
+    if(!S.store?.intents || !job.id || job.message?.study?.forkOwner)return;
+    const {entry}=await slot(job,job.ctx.item,job.target,card.note);
+    if(!entry)return;
+    const copy=await recover(entry.intent,entry.receipt);
+    if(copy){
+      card.item=copy;
+      delete card.duplicate;
+      delete card.reason;
+    }
+  }
+  async function apply(card,source,target,links=new Map(),job){
     if(card.duplicate)duplicate();
     const state=previews.get(card);
-    let copy;
+    let copy,intent;
+    if(S.store?.intents && job?.id && state){
+      const {id,entry,owner}=await slot(job,source,target,state.note);
+      if(entry){
+        const saved=await recover(entry.intent,entry.receipt);
+        if(saved)return saved;
+        if(entry.receipt || S.noteWrites.find(target.libraryID,entry.intent.payload.key))
+          throw Error("迁移副本已有变动，请核对目标笔记。");
+      }
+      const body=parser(state.note);
+      redirectLinks(references(body,source),target,links);
+      const expected=await content(body,state.note);
+      intent=await S.noteWrites.begin(id,"copy",owner,entry?.intent.payload || {
+        library:target.libraryID,parent:target.parentID,source:source.key,target:target.key,note:state.note.key,
+        sourceDigest:await S.noteWrites.digest(state.version),expected,key:S.noteWrites.key(),
+        known:children(target.parentItem).map(n=>n.key)});
+      if(expected!==intent.payload.expected)throw Error("引用或图片已变化，请重新预览。");
+    }
     await Zotero.DB.executeTransaction(async()=>{
       const note=state?.note,parent=target.parentItem;
       if(!note || state.pair!==pair(source,target) || source.deleted || source.parentItem?.deleted ||
@@ -127,6 +204,7 @@
 
       copy=new Zotero.Item("note");
       copy.libraryID=parent.libraryID;
+      if(intent)copy.key=intent.payload.key;
       copy.parentID=parent.id;
       copy.setTags(note.getTags());
       copy.addRelatedItem(note);
@@ -138,20 +216,37 @@
         await copy.save();
       }
     });
-    written.set(copy,version(copy));
+    const before=version(copy);
+    written.set(copy,{before,intent});
+    if(intent){
+      try{await S.noteWrites.finish(intent,{key:copy.key,digest:await S.noteWrites.digest(before)});}
+      catch{card.warning="笔记已迁移，回执写入失败，将在下次启动时核对。";}
+    }
     return copy;
   }
 
-  async function undo(note){
+  async function undo(note,job){
+    const saved=written.get(note);
+    let undo;
+    if(saved?.intent){
+      const {id,owner,payload}=saved.intent;
+      if(owner.taskId!==job?.id || owner.sessionId!==job?.thread?.id || job.message?.study?.forkOwner)
+        throw Error("仅原迁移任务可以撤销这篇笔记。");
+      undo=await S.noteWrites.begin(id+"/undo","copy",owner,{...payload,undo:true});
+    }
     await Zotero.DB.executeTransaction(async()=>{
       if(!written.has(note) || note.deleted || !note.isEditable() || note.parentItem?.deleted ||
-         written.get(note)!==version(note) ||
+         saved.before!==version(note) ||
          S.noteHost.editing(note) || Zotero.Libraries?.get(note.libraryID)?.editable===false)
         throw new Error("笔记已改动、正在编辑或不可写，保留现有内容。");
       note.deleted=true;
       try{await note.save();}catch(error){note.deleted=false;throw error;}
     });
     written.delete(note);
+    if(undo){
+      try{await S.noteWrites.finish(undo,{key:note.key,erased:true});}
+      catch(error){Zotero.logError?.(error);}
+    }
   }
 
   function read(note){
@@ -176,5 +271,5 @@
     }
     return keys;
   }
-  S.migrationNotes={plan,apply,undo,children,read,referenced};
+  S.migrationNotes={plan,apply,undo,children,read,referenced,recover,restore};
 })(Scholar);

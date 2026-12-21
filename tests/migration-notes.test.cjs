@@ -31,6 +31,7 @@ function setup(shared=false){
   const src=pdf(parent()),dst=pdf(shared?src.parentItem:parent());
   class Item{
     constructor(type){assert.equal(type,"note");this.relatedItems=[];this.tags=[];}
+    isNote(){return true;}
     getNote(){return this.html;}
     setNote(html){this.html=html;}
     getNoteTitle(){return "测试";}
@@ -41,11 +42,11 @@ function setup(shared=false){
     getAttachments(){return images.filter(i=>i.parentID===this.id).map(i=>i.key);}
     isEditable(){return true;}
     async save(){
-      if(!this.id){this.id=seq++;this.key="NOTE"+seq;items.push(this);}
+      if(!this.id){this.id=seq++;this.key ||= "NOTE"+seq;items.push(this);}
     }
   }
   const Zotero={Item,Items:{get:ids=>items.filter(i=>ids.includes(i.id)),
-    getByLibraryAndKey:(_,key)=>images.find(i=>i.key===key)},
+    getByLibraryAndKey:(_,key)=>[src,dst,...items,...images].find(i=>i.key===key)},
     URI:{getItemURI:item=>"http://zotero.org/users/1/items/"+item.key},
     DB:{executeTransaction:async fn=>{
       const before=items.length;
@@ -67,7 +68,7 @@ function setup(shared=false){
   const apply=c=>S.migrationNotes.apply(c,src,dst,links);
   const embedded=p=>encodeURIComponent(JSON.stringify({attachmentURI:Zotero.URI.getItemURI(p),annotationKey:"OLD",
     position:{pageIndex:3},citationItem:{locator:"iv"}}));
-  return {src,dst,note,images,editors,links,embedded,plan,apply,referenced:S.migrationNotes.referenced,undo:S.migrationNotes.undo,link:S.pdfLink,Zotero};
+  return {S,src,dst,note,images,editors,links,embedded,plan,apply,referenced:S.migrationNotes.referenced,undo:S.migrationNotes.undo,link:S.pdfLink,Zotero};
 }
 
 test("跨条目保留文字、标签、Better Notes 链接，重定位批注并保留无法推断的旧页码",async()=>{
@@ -166,4 +167,33 @@ test("撤销批注只保护仍有迁移笔记引用的目标键，识别嵌入�
   assert.deepEqual([...referenced(dst)],["NEW","OTHER"]);
   await undo(copy);
   assert.equal(referenced(dst).size,0);
+});
+
+test("migration recovers the reserved copy and remapped links, then verifies the saved version before undo",async()=>{
+  const {S,Zotero,src,dst,note,plan,links,embedded}=setup();
+  const state=require("./host-intents.cjs")(S,Zotero);
+  const job={id:"task",thread:{id:"session"},message:{study:{startedAt:4}},ctx:{item:src},target:dst};
+  const orig=await note('<span data-annotation="'+embedded(src)+'">quote</span>');
+  const [card]=await plan();
+  state.fail="finish";
+  const copy=await S.migrationNotes.apply(card,src,dst,links,job);
+  const [entry]=state.entries.values();
+  assert.equal(entry.intent.payload.key,copy.key);
+  assert.ok(!entry.receipt);
+  assert.ok(copy.getNote().includes("NEW"));
+  state.fail=null;
+  vm.runInNewContext(fs.readFileSync("plugin/src/migration-notes.js","utf8"),{Scholar:S,Zotero,DOMParser,URL});
+  await S.recoverNotes();
+  const [restored]=await S.migrationNotes.plan(src,dst);
+  assert.ok(restored.duplicate);
+  await S.migrationNotes.restore(job,restored);
+  assert.equal(restored.item,copy);
+  const previous=copy.getNote();
+  copy.setNote("manual");
+  await assert.rejects(S.migrationNotes.undo(copy,job),/已改动/);
+  assert.ok(!copy.deleted);
+  copy.setNote(previous);
+  await S.migrationNotes.undo(copy,job);
+  assert.ok(copy.deleted && !orig.deleted);
+  assert.equal((await S.store.intents.pending("note")).length,0);
 });

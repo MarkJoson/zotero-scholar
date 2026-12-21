@@ -98,6 +98,73 @@
     }
     return options;
   };
+  const byKey=(library,key)=>Zotero.Items.getByLibraryAndKey(library,key);
+  async function recordIntent(kind,id,payload){
+    const inputDigest=await S.studyAPI.fingerprint(Zotero.getMainWindow(),JSON.stringify(payload));
+    const {intent}=await S.store.intents.begin({id,kind,owner:{purpose:"arxiv"},inputDigest,payload});
+    return intent;
+  }
+  async function acknowledge(intent,parent){
+    const p=intent.payload;
+    if(!parent || parent.deleted || parent.key!==p.parent || parent.libraryID!==p.library ||
+       p.created && parent.getField("url")!=="https://arxiv.org/abs/"+p.arxiv ||
+       p.membership && !parent.inCollection(p.membership))return;
+    await S.store.intents.finish(intent.id,{key:p.parent,created:p.created,added:p.membership});
+  }
+  async function reconcileOriginal(intent,parent,retrying){
+    const p=intent.payload;
+    if(!parent || parent.deleted)return;
+    const result=await S.revisions.resolveDelivery(parent,{edition:p.edition},p);
+    if(result.kind==="verified"){
+      await S.store.intents.finish(intent.id,{key:result.pdf.key,sha256:p.sha256,proof:"reconciled"});
+      return result.pdf;
+    }
+    if(retrying && result.kind!=="absent")
+      throw Error(result.kind==="ambiguous"?"新增附件中有多个相同的原文，请核对后重试。":"原文附件暂时无法核对，请同步后重试。");
+  }
+  S.recoverImports=async()=>{
+    const db=S.store.intents;
+    if(!db)return;
+    for(const kind of ["arxiv-record","arxiv-original"]){
+      for(const intent of await db.pending(kind)){
+        const {library,parent}=intent.payload;
+        try{
+          const item=byKey(library,parent);
+          if(kind==="arxiv-record")await acknowledge(intent,item);
+          else await reconcileOriginal(intent,item,false);
+        }catch(error){Zotero.logError?.(error);}
+      }
+    }
+  };
+  async function original(parent,arxiv,win,phase,signal){
+    const url="https://arxiv.org/pdf/"+arxiv;
+    const db=S.store.intents,library=parent.libraryID,edition="original/"+arxiv;
+    let id="arxiv-original/"+library+"/"+parent.key+"/"+arxiv;
+    let entry=await db.lookup(id);
+    while(entry?.receipt){
+      const pdf=byKey(library,entry.receipt.key);
+      if(pdf && !pdf.deleted && pdf.parentID===parent.id && pdf.isPDFAttachment()){
+        if(await S.attachmentDigest(pdf)===entry.receipt.sha256)return;
+        throw Error("原文附件已变化或暂时无法读取，请核对后再添加。");
+      }
+      id+="/next";
+      entry=await db.lookup(id);
+    }
+    if(entry && await reconcileOriginal(entry.intent,parent,true))return;
+    if(S.revisions.inventory(parent).some(a=>a.isPDFAttachment() && a.getField("url")===url))return;
+    const file=await S.arxiv.file({win,signal,ctx:{parent},update:phase},arxiv,"pdf");
+    const sha256=await IOUtils.computeHexDigest(file,"sha256");
+    if(entry && entry.intent.payload.sha256!==sha256)throw Error("本地原文已变更，请核对缓存。");
+    const intent=entry?.intent || await recordIntent("arxiv-original",id,{
+      parent:parent.key,library,edition,sha256,known:S.revisions.inventory(parent).map(a=>a.key)});
+    if(signal?.aborted || parent.deleted)throw Error("已停止");
+    const pdf=await Zotero.Attachments.importFromFile({parentItemID:parent.id,url,
+      title:"arXiv · "+arxiv,contentType:"application/pdf",file});
+    if(pdf.getField("url")!==url){pdf.setField("url",url);await pdf.saveTx();}
+    if(pdf.parentID!==parent.id || await S.attachmentDigest(pdf)!==sha256)
+      throw Error("已添加的原文附件暂时无法核对，请同步后再试。");
+    await db.finish(intent.id,{key:pdf.key,sha256,proof:"imported"});
+  }
   const pending = new Set();
   S.importRecord = async (record, existing, addOriginal, collectionID = null, win = Zotero.getMainWindow(), phase = ()=>{}, signal) => {
     const key = baseID(record.id);
@@ -113,9 +180,22 @@
         if (!collection || collection.deleted || collection.libraryID !== Zotero.Libraries.userLibraryID)
           throw new Error("所选分类已不可用，请重新选择保存位置。");
       }
+      const db=S.store.intents;
+      const addToFolder=collectionID && (!existing || !parent.inCollection(collectionID));
+      let intent;
+      if(!parent || addToFolder){
+        const library=Zotero.Libraries.userLibraryID;
+        const membership=addToFolder?collectionID:null;
+        const prior=(await db.pending("arxiv-record")).find(({payload:p})=>
+          p.arxiv===record.id && p.library===library && p.membership===membership &&
+          (parent?p.parent===parent.key:p.created && !byKey(library,p.parent)));
+        intent=prior || await recordIntent("arxiv-record","arxiv-record/"+Zotero.Utilities.randomString(18),{
+          library,parent:parent?.key || Zotero.Utilities.generateObjectKey(),arxiv:record.id,created:!existing,membership});
+      }
       if (!parent) {
         parent = new Zotero.Item("preprint");
         parent.libraryID = Zotero.Libraries.userLibraryID;
+        parent.key=intent.payload.parent;
         parent.setField("title", record.title);
         parent.setField("url", "https://arxiv.org/abs/" + record.id);
         parent.setField("date", record.date);
@@ -123,19 +203,14 @@
         parent.setField("repository", "arXiv");
         parent.setCreators(record.authors.map(name => Zotero.Utilities.cleanAuthor(name, "author")));
       }
-      const addToFolder = collectionID && (!existing || !parent.inCollection(collectionID));
       if (addToFolder) parent.addToCollection(collectionID);
-      if (!existing || addToFolder) await parent.saveTx();
-      if (addOriginal) {
-        const url = "https://arxiv.org/pdf/" + record.id;
-        if (!Zotero.Items.get(parent.getAttachments()).some(a => !a.deleted && a.isPDFAttachment() && a.getField("url") === url)) {
-          try {
-            const cached=await S.arxiv.file({win,signal,ctx:{parent},update:phase},record.id,"pdf");
-            const file=await Zotero.Attachments.importFromFile({parentItemID:parent.id,url,
-              title:"arXiv · "+record.id,contentType:"application/pdf",file:cached});
-            if(file.getField("url")!==url){file.setField("url",url);await file.saveTx();}
-          } catch(e) { throw new Error("题录已保存，原文添加失败。"+e.message); }
-        }
+      if(intent){
+        await parent.saveTx();
+        await acknowledge(intent,parent);
+      }
+      if(addOriginal){
+        try{await original(parent,record.id,win,phase,signal);}
+        catch(e){throw Error("题录已保存，原文添加失败。"+e.message);}
       }
       return parent;
     } finally { pending.delete(key); }
