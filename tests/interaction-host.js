@@ -124,6 +124,88 @@
     await sleep(250);
     expect(view(target).pdfViewer.currentPageNumber===2,"manual sync disabled");
     dest.remove();
+
+    // Both PDFs have the same title and pages. Exercise the real library
+    // menus, document prompt, range validation and handoff to an existing tab.
+    win.Zotero_Tabs.select("zotero-pane");
+    await win.ZoteroPane.selectItem(pdf.id);
+    const library=S.openLibrary(win),panel=library.root;
+    const ui=selector=>panel.querySelector(selector);
+    const button=(root,label)=>[...root.querySelectorAll("button")].find(b=>b.textContent===label);
+    const change=(name,value)=>{
+      const node=ui('.zs-plan [aria-label="'+name+'"]');
+      node.value=String(value);
+      node.dispatchEvent(new win.Event("change",{bubbles:true}));
+    };
+    const launch=async()=>{
+      ui(".zs-create-task").click();
+      const item=[...panel.querySelectorAll(".zs-menu-item")].find(n=>n.textContent==="段落旁注" && n.getClientRects().length);
+      expect(item,"+ menu offers margin notes in the library");
+      item.click();
+      await ready(()=>ui(".zs-plan"),"no library margin form");
+    };
+    const originalConfig=S.config,originalAgent=S.agentRuntime.run;
+    let previewCalls=0,focusCtx;
+    try{
+      S.config=()=>({model:"offline",baseURL:"local://mock"});
+      S.agentRuntime.run=async ({messages})=>{
+        const rows=JSON.parse(messages[1].content);
+        return JSON.stringify(rows.map(({id})=>({id,text:previewCalls++?"":"本地测试旁注"})));
+      };
+      const conversation=library.view.state().session;
+      await library.view.act("draft","留在翻译对话中的要求");
+      await launch();
+      const scope=ui('.zs-plan [aria-label="生成范围"]');
+      expect(scope.value==="all" && [...scope.options].map(o=>o.value).join()==="all,range","no current page or selection in library");
+      expect(ui('.zs-plan [aria-label="目标 PDF"]').value==="" && ui(".zs-plan .zs-work-primary").disabled,
+        "ambiguous attachment requires a choice");
+      change("目标 PDF",second.key);
+      change("生成范围","range");
+      change("起始页",3);change("结束页",2);
+      ui(".zs-plan .zs-work-primary").click();
+      await ready(()=>ui('.zs-plan [role="status"]')?.textContent.includes("起始页"),"range validation missing");
+      expect(!conversation.messages.length && !previewCalls,"invalid range not submitted");
+      await ready(()=>!ui(".zs-plan .zs-work-primary").disabled,"range inputs locked");
+      change("起始页",2);change("结束页",3);
+      ui(".zs-plan .zs-work-primary").click();
+      const record=()=>conversation.messages.find(m=>m.study?.kind==="margin");
+      await ready(()=>record() && S.studyJob(record()),"page range submission missing");
+      const job=S.studyJob(record());
+      await job.done;
+      expect(!job.error && previewCalls && job.target.key===second.key &&
+        job.margin.rows.every(p=>p.pageIndex===1 || p.pageIndex===2),"background preview uses chosen PDF and physical pages");
+      expect(win.Zotero_Tabs.selectedType==="library" && ui(".zs-task-strip").textContent.includes("第 2–3 页"),
+        "library remains visible, dock shows page range");
+      await launch();
+      button(ui(".zs-plan"),"取消").click();
+      expect(!ui(".zs-plan"),"new margin task can be dismissed while a preview exists");
+      const turn=S.agents.bindTools("reader");
+      const origin={ctx:library,session:conversation,selected:S.targets(library)};
+      const choose=await turn.invoke("margin_start",origin,{scope:"all",instruction:"逐段摘要"});
+      await ready(()=>ui(".zs-plan"),"agent target prompt missing");
+      expect(choose.pending && conversation.documentPlan?.resolution.kind==="choose" &&
+        ui('.zs-plan [aria-label="旁注要求（可选）"]').value==="逐段摘要","agent choice retains user instructions");
+      change("目标 PDF",pdf.key);
+      button(ui(".zs-plan"),"取消").click();
+      expect(!conversation.documentPlan && conversation.messages.filter(m=>m.study).length===1,"cancel adds no task");
+      const confirm=await turn.invoke("open_focus",origin,{attachmentKey:pdf.key});
+      await ready(()=>ui(".zs-plan .zs-work-primary"),"no focus confirmation");
+      expect(confirm.pending && win.Zotero_Tabs.selectedType==="library","explicit click required before tab switch");
+      ui(".zs-plan .zs-work-primary").click();
+      await ready(()=>win.Zotero_Tabs.selectedID===reader.tabID && !ui(".zs-plan"),"focus handoff failed");
+      focusCtx=S.panel(reader);
+      await ready(()=>button(focusCtx.root,"返回对话"),"return link not mounted");
+      button(focusCtx.root,"返回对话").click();
+      await ready(()=>win.Zotero_Tabs.selectedType==="library","focus failed to return");
+      expect(library.view.state().session===conversation && conversation.draft==="留在翻译对话中的要求",
+        "returned to the original library conversation and draft");
+      expect(!calls && !pdf.getAnnotations().length && !second.getAnnotations().length,"no remote generation or annotation writes");
+    }finally{
+      S.config=originalConfig;S.agentRuntime.run=originalAgent;
+      focusCtx?.cleanup();
+      library.cleanup();
+    }
+    expect(!panel.isConnected && !focusCtx.root.isConnected && reader._iframe.isConnected,"both panels detached, reader intact");
   }catch(e){result=String(e)+"\n"+e.stack;}
   finally{restore?.();}
   await IOUtils.writeUTF8(PathUtils.join(dir,"checks"),JSON.stringify(checks));
