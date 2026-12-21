@@ -111,9 +111,10 @@ async function stamp(pdf){
     return await pdf.attachmentModificationTime || null;
   }catch{return null;}
 }
-async function read(ctx,paper,query,budget,prior){
+async function read(ctx,paper,query,budget,prior,checkSource){
   const {key,title,attachmentKey,attachmentTitle,pdf,item,abstract}=paper;
   const modified=await stamp(pdf);
+  checkSource?.(paper,modified);
   const version=modified?attachmentKey+"@"+modified:undefined;
   const common={key,title,attachmentKey,attachmentTitle,modified,version,findings:[]};
   if(version && prior?.version===version && prior.coverage.sent)
@@ -170,7 +171,7 @@ function verify(entry,output){
   if(rejected)row.status+=" · 已排除 "+rejected+" 条页码或摘录不符的结果";
   return row;
 }
-async function run(ctx,session,{question,project,baseSnapshot,items,signal,onProgress,terms,replace=false,force=false,incremental=false}={}){
+async function run(ctx,session,{question,project,baseSnapshot,items,signal,onProgress,terms,replace=false,force=false,incremental=false,checkSource}={}){
   const previous=project && list(ctx).find(s=>s.project===project && (!baseSnapshot || s.id===baseSnapshot));
   if(project && !previous)throw Error("找不到当前文库的研究项目。");
   question=tidy(question || previous?.question);
@@ -198,20 +199,25 @@ async function run(ctx,session,{question,project,baseSnapshot,items,signal,onPro
         continue;
       }
       onProgress?.("检索 "+(entries.length+1)+" / "+scope.length+" · "+paper.title);
-      entries.push(await read(ctx,paper,question+" "+terms,budget,prior.find(r=>r.key===paper.key)));
+      entries.push(await read(ctx,paper,question+" "+terms,budget,prior.find(r=>r.key===paper.key),checkSource));
     }
     guard(signal);
     const changed=entries.filter(e=>e.row);
     if(!changed.length && scope.length===previous?.scope.length && entries.every((e,i)=>e.reuse.key===previous.scope[i].key && e.reuse.title===previous.rows[i].title))return previous;
     const retained=entries.filter(e=>e.reuse).map(e=>e.reuse);
     const papers=changed.filter(e=>e.chunks.length).map(({row,chunks})=>({key:row.key,title:row.title,chunks}));
+    const receipt={};
     let output={papers:[]};
     if(papers.length){
       onProgress?.("比较 "+papers.length+" 篇 · 复用 "+retained.length+" 篇");
+      if(checkSource)for(const paper of scope){
+        if(!paper.saved)checkSource(paper,await stamp(paper.pdf));
+      }
+      guard(signal);
       const text=JSON.stringify({question,terms,papers,retained:retained.map(({key,title,findings})=>({
         key,title,findings:findings.map(({dimension,claim,condition,stance})=>({dimension,claim,condition,stance}))
       }))});
-      output=decode(await S.lab.generate(ctx,session,{system,text,signal}));
+      output=decode(await S.lab.generate(ctx,session,{system,text,signal,receipt,goal:question}));
     }
     guard(signal);
     const rows=entries.map(entry=>entry.reuse || verify(entry,output));
@@ -226,6 +232,9 @@ async function run(ctx,session,{question,project,baseSnapshot,items,signal,onPro
       historical:entries.filter(e=>e.historical).map(e=>e.reuse.key),
       changed:changed.map(e=>e.row.key),reused:retained.map(r=>r.key)};
     snapshots().unshift(snapshot);
+    // Keep the paid request available locally without returning its raw
+    // excerpts to a reader tool that requests an existing table.
+    if(receipt.timeline)(S.lab.data("evidence").receipts ||= {})[snapshot.id]=receipt;
     S.store.touch();
     return snapshot;
   }finally{if(busy.get(project)===ticket)busy.delete(project);}
@@ -262,9 +271,9 @@ function describe(row){
     "第 "+c.pages+" 页",c.unreadPages && "未覆盖完整的文字页 "+c.unreadPages].filter(Boolean).join(" · ");
 }
 const str={type:"string"};
-const tool={name:"evidence",description:"跨论文证据表。list 列出历史，read 按 snapshot 查证据，open 按 snapshot、key、index（从 1 起）回到原页。compare 使用独立对话模型，传 question 和固定文献 items，省略用本轮选择。续查传 project 及新增或替换项，terms 可加原文检索词。引文只核对原文位置，需判断是否支持主张。",
+const tool={name:"evidence",description:"跨论文证据表。list 列出历史，read 按 snapshot 查证据，open 按 snapshot、key、index（从 1 起）回到原页。compare 使用独立对话模型，传 question 和固定文献 items，省略用本轮选择。续查传 project 及新增或替换项，可用 snapshot 指定历史表，缩小范围须传 replace=true 和完整 items。terms 可加原文检索词。引文只核对原文位置，需判断是否支持主张。",
   inputSchema:{type:"object",properties:{action:{type:"string",enum:["list","read","open","compare"]},
-    project:str,snapshot:str,key:str,index:{type:"integer",minimum:1},question:str,terms:str,
+    project:str,snapshot:str,key:str,index:{type:"integer",minimum:1},question:str,terms:str,replace:{type:"boolean"},
     items:{type:"array",items:{type:"object",properties:{key:str,attachmentKey:str},required:["key"],additionalProperties:false}}},
     required:["action"],additionalProperties:false}};
 async function invoke(ctx,session,args,workspace={}){
@@ -272,8 +281,10 @@ async function invoke(ctx,session,args,workspace={}){
   const history=list(ctx);
   if(action==="list")return {snapshots:history.map(({id,project,created,scope,question})=>({id,project,created,scope,question}))};
   if(action==="compare"){
+    if(args.replace && !args.items?.length)throw Error("请明确指定新范围的文献。");
+    if(snapshot && !project)throw Error("请同时指定原表所属的研究项目。");
     const items=args.items || (!project?selected(ctx,session,workspace.selected):undefined);
-    const result=await run(ctx,session,{question:args.question,project,items,terms:args.terms,
+    const result=await run(ctx,session,{question:args.question,project,items,terms:args.terms,baseSnapshot:snapshot,replace:args.replace===true,
       signal:workspace.signal,onProgress:phase=>workspace.progress?.(phase)});
     if(ctx.view?.state?.().session===session)S.lab.open(ctx,"evidence",{snapshot:result.id});
     return result;
@@ -338,14 +349,24 @@ function mount({ctx,root,el,button,ask,session,options={}}){
     result.replaceChildren();
     if(!snapshot)return;
     const {rows,comparison,question:topic}=snapshot;
-    result.append(itemLine("strong",topic),itemLine("small","新读 "+snapshot.changed.length+" 篇 · 复用 "+snapshot.reused.length+" 篇"));
+    const checked=rows.filter(r=>snapshot.changed.includes(r.key) && r.coverage.sent).length;
+    const missing=rows.filter(r=>!r.findings.length).length;
+    result.append(itemLine("strong",topic),itemLine("small","新送读 "+checked+" 篇 · 复用 "+snapshot.reused.length+" 篇 · 无可核对引文 "+missing+" 篇"),
+      itemLine("small","已核对引文出处，结论是否得到支持仍需结合原文判断。"));
+    const receipt=S.lab.data("evidence").receipts?.[snapshot.id];
+    if(receipt?.timeline?.length){
+      const events=el("div");
+      S.renderTimeline(events,receipt.timeline);
+      result.append(events);
+    }
     const newer=list(ctx).find(r=>r.project===snapshot.project);
     if(newer!==snapshot)result.append(itemLine("div","历史版本 · 更新时保留本表，当前范围将生成一份新表。"));
     if(comparison)result.append(itemLine("p","综合判断（模型推断）　"+comparison));
     for(const r of rows){
       const card=el("details","zs-lab-card"),heading=itemLine("summary",r.title+" · "+r.findings.length+" 条");
       card.style.margin="6px 0";
-      card.append(heading,itemLine("small",describe(r)));
+      const source=snapshot.historical?.includes(r.key)?"沿用旧表，未核对新版本":snapshot.reused.includes(r.key)?"复用已核对版本":"本轮检索";
+      card.append(heading,itemLine("small",source+" · "+describe(r)));
       if(r.attachmentKey)card.append(itemLine("div",[r.attachmentTitle,r.attachmentKey,r.modified &&
         new Date(r.modified).toLocaleString()].filter(Boolean).join(" · ")));
       const latest=newer?.rows.find(other=>other.key===r.key);

@@ -175,9 +175,12 @@
       const depth=continuation?.depth || 0;
       group=S.delegation?.begin({ctx,session,goal,depth,deliver:async ({receipts=[],goal:nextGoal,depth:nextDepth,auto}={})=>{
         const childTasks=receipts.map(({job,sessionId,title})=>({job,sessionId,title:title || ""}));
-        session.messages.push({role:"assistant",agent:"reader",local:true,delegation:true,text:receiptText(receipts),childTasks});
+        const allowed=!S.memory?.valid || S.memory.valid(ctx,collection,answer.contextUsage);
+        const summary=receiptText(receipts)+(auto && !allowed?"\n研究记忆已改变，自动续问已停止。请重新发送。":"");
+        session.messages.push({role:"assistant",agent:"reader",local:true,delegation:true,text:summary,childTasks,
+          memoryKeys:answer.contextUsage?.keys});
         persist();
-        if(auto!==true || session.archived || session.status!=="idle" || running.has(session.id))return;
+        if(!allowed || auto!==true || session.archived || session.status!=="idle" || running.has(session.id))return;
         try {
           const project=S.store.liveProject(ctx.key);
           if(!project?.sessions?.includes(session))return;

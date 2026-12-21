@@ -10,7 +10,7 @@ function fixture(){
       replaceChildren(...nodes){this.children=nodes;},setAttribute(){},addEventListener(type,fn){this[type]=fn;},removeEventListener(){}};
   }
   const button=(name,click)=>({...el("button","",name),click});
-  const S={store:{touch(){}},lab:{register:f=>feature=f,data:()=>data,open:()=>open(),async generate(ctx,owner,req){
+  const S={core:require("./core.cjs"),store:{touch(){}},lab:{register:f=>feature=f,data:()=>data,open:()=>open(),async generate(ctx,owner,req){
     generated.push(req);
     if(stream)return stream(req);
     return "局限在于样本。";
@@ -163,5 +163,22 @@ test("a late response cannot overwrite the next paragraph or seed the cache",asy
   assert.equal((await task).answer,"");
   f.stream(null);
   await f.call("previous");await f.call("brief");
+  assert.equal(f.generated.length,2);
+});
+test("selected sentence also repeated in another paragraph requires a choice",async()=>{
+  const f=fixture();
+  f.set(["Sentence.","Also here. Sentence."]);
+  const result=await f.S.focus.invoke(f.ctx,f.owner,{action:"brief"},{source:{text:"Sentence.",pageIndex:0}});
+  assert.equal(result.candidates.length,2);
+  assert.equal(f.generated.length,0);
+});
+test("aborting an outer research tool cancels the independent summary",async()=>{
+  const f=fixture(),control=new AbortController();
+  f.set(["first"]);
+  f.stream(req=>{control.abort();assert.ok(req.signal.aborted);return "late";});
+  const result=await f.S.focus.invoke(f.ctx,f.owner,{action:"brief"},{source:null,signal:control.signal});
+  assert.equal(result.answer,"");
+  f.stream(null);
+  await f.call("brief");
   assert.equal(f.generated.length,2);
 });

@@ -117,3 +117,13 @@ test("questions are explicitly approved and scoped",()=>{
   assert.deepEqual(m.questions(ctx),[q]);
   assert.deepEqual(m.questions({...ctx,libraryID:2,parent:null}),[]);
 });
+test("a forgotten preference invalidates an in-flight guidance prompt before a second send",()=>{
+  const {session,m,send,save,ctx}=fixture();
+  const record=save("global","test-term");
+  const {count}=send("question");
+  session.remoteId="remote";
+  assert.doesNotThrow(()=>count.check());
+  m.mutate(ctx,record,"forget");
+  assert.throws(()=>count.check(),/记忆已改变/);
+  assert.equal(session.remoteId,null);
+});

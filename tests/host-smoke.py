@@ -555,6 +555,8 @@ if os.environ.get("SCHOLAR_TEST_RESEARCH"):
     script = root/"tests"/"research-host.js"
 if os.environ.get("SCHOLAR_TEST_CORE"):
     script = root/"tests"/"core-host.js"
+if os.environ.get("SCHOLAR_TEST_INTERACTION"):
+    script = root/"tests"/"interaction-host.js"
 subprocess.run(["node","--check",script],check=True)
 work = Path(tempfile.mkdtemp(prefix="scholar-test-"))
 restart_research = os.environ.get("SCHOLAR_TEST_RESEARCH") == "restart"

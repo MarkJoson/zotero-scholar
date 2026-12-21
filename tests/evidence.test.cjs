@@ -192,3 +192,16 @@ test("I01 watch sends only changed in-scope papers and never resolves the other 
   assert.deepEqual(reads,[q.key,p.key]);
   assert.match(JSON.stringify(logs.at(-1)),/New text outside/);
 });
+test("narrowing an explicit snapshot via a tool preserves the old links and need not call the model",async()=>{
+  const {run,state,logs,ctx,session,b}=setup();
+  const base=await run();
+  const compare=items=>state.feature.invoke(ctx,session,{
+    action:"compare",project:base.project,snapshot:base.id,replace:true,items
+  });
+  await assert.rejects(compare([]),/新范围/);
+  const restricted=await compare([{key:b.key}]);
+  assert.deepEqual(restricted.rows.map(r=>r.key),[b.key]);
+  assert.equal(restricted.previous,base.id);
+  assert.equal(base.rows.length,3);
+  assert.equal(logs.length,1);
+});

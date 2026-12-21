@@ -79,6 +79,10 @@ function visible(m){
 }
 const lastUsage=session=>session.messages.findLast(m=>m.contextUsage)?.contextUsage;
 const stamp=row=>row.id+"."+row.version;
+function valid(ctx,collection,usage){
+  const current=new Set(active(ctx,collection).map(stamp));
+  return !usage?.keys?.some(k=>!current.has(k));
+}
 function transcript(raw,memories){
   const keys=new Set(memories.map(stamp));
   // Old responses may echo a now forgotten preference. Keep those turns in
@@ -182,6 +186,11 @@ function prepare(ctx,session,collection,messages,{scope=session,config=S.config(
   if(answer)answer.contextUsage=info;
   S.store.touch();
   function record(input){info.input=Number.isSafeInteger(input) && input>0?input:null;}
+  record.check=()=>{
+    if(valid(ctx,collection,info))return;
+    detach(session);
+    throw Error("研究记忆已改变，已停止沿用原提示。请重新发送。");
+  };
   record.follow=next=>{
     info={...info,input:null,history:info.history===null?null:info.history+2};
     next.contextUsage=info;
@@ -329,6 +338,6 @@ function invoke(ctx,session,args,workspace={}){
   }
   throw Error("未知的记忆操作。");
 }
-S.memory={prepare,describe,save,mutate,list,active,questions,setCompression};
+S.memory={prepare,describe,save,mutate,list,active,questions,setCompression,valid};
 S.lab.register({id:"memory",title:"研究记忆",icon:"explain",mount,tools,invoke});
 })(Scholar);

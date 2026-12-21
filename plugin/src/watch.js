@@ -76,7 +76,7 @@ function diff(rule,latest){
     const newer=!prior || row.version>prior.version;
     if(row.matched && (newer || prior.matched && attachmentKey)){
       const type=!prior?"新增文献":newer?"新版本":"附件更新";
-      changes.push({type,key:row.key,attachmentKey,title:row.title,arxiv:row.arxiv});
+      changes.push({type,key:row.key,attachmentKey,modified:row.files[attachmentKey],title:row.title,arxiv:row.arxiv});
     }
     // Keep stamps of removed PDFs to avoid replay on re-attachment.
     seen[row.id]={version:row.version,matched:row.matched,
@@ -175,7 +175,8 @@ function reconcile(rule,changes){
 }
 async function compare(ctx,rule,batches,signal){
   const entries=Array.from(batches.keys());
-  const items=Array.from(batches.values()).flat().map(({key,attachmentKey})=>({key,attachmentKey}));
+  const changes=Array.from(batches.values()).flat();
+  const items=changes.map(({key,attachmentKey})=>({key,attachmentKey}));
   if(!items.length)throw Error("远程版本尚无本地附件，请先导入该版文献。");
   for(const entry of entries){
     entry.state="比较中";
@@ -189,7 +190,16 @@ async function compare(ctx,rule,batches,signal){
     await S.store.flush();
     guard(rule,signal);
     const result=await S.evidence.run(ctx,rule,{question:rule.question,project:rule.project,
-      baseSnapshot:rule.snapshot,items,incremental:true,signal,onProgress:phase=>{
+      baseSnapshot:rule.snapshot,items,incremental:true,signal,
+      checkSource({item,key,attachmentKey},modified){
+        const collection=folder(rule);
+        if(!item || item.deleted || collection && item.inCollection && !item.inCollection(collection.id))
+          throw Error("条目已移除或离开订阅分类，已停止比较。");
+        const saved=changes.find(row=>row.key===key);
+        if(!saved || saved.modified && (saved.attachmentKey!==attachmentKey || saved.modified!==modified))
+          throw Error("订阅附件已变化，请重新检查更新。");
+      },
+      onProgress:phase=>{
         for(const entry of entries)entry.progress=phase;
         S.refreshStudySessions?.();
       }});
@@ -291,11 +301,11 @@ function stop(win){
   windows.delete(win);
   for(const task of active.values())if(task.win===win)task.control.abort();
 }
-function questions(ctx){
+function questions(ctx,collection){
   return [
     ...snapshots(ctx).map(s=>({question:s.question,snapshot:s.id,label:"证据表 · "+s.question+" · "+format(s.created)})),
     ...S.focus.questions(lib(ctx)).map(m=>({question:m.question,label:"阅读断点 · "+m.question+" · "+m.title})),
-    ...S.memory.questions(ctx).map(m=>({question:m.text,label:"研究记忆 · "+m.text}))
+    ...S.memory.questions(ctx,collection).map(m=>({question:m.text,label:"研究记忆 · "+m.text}))
   ];
 }
 function summary(r){
@@ -305,7 +315,7 @@ function summary(r){
 }
 async function invoke(ctx,session,args,workspace={}){
   const {action,id,entry}=args;
-  if(action==="list")return {rules:list(ctx).map(summary),questions:questions(ctx)};
+  if(action==="list")return {rules:list(ctx).map(summary),questions:questions(ctx,workspace.collection)};
   if(action==="create")return summary(await create(ctx,args,workspace.signal,
     Object.hasOwn(workspace,"collection")?workspace.collection ?? null:undefined));
   if(["pause","resume","remove"].includes(action))return control(ctx,id,action);

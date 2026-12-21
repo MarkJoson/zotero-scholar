@@ -279,3 +279,16 @@ for(const action of ["pause","remove"]){
     }
   });
 }
+test("manual comparison rechecks the saved folder and observed PDF version before reading",async()=>{
+  const {state,act,create,add,attach}=setup();
+  const rule=await create({scope:"collection"});
+  const item=add(),pdf=attach(item);
+  const {update}=await act("check",rule);
+  const compare=()=>act("compare",rule,{entry:update.id});
+  item.inCollection=()=>false;
+  state.model=({checkSource})=>checkSource({item,key:item.key,attachmentKey:pdf.key},pdf.attachmentModificationTime);
+  await assert.rejects(compare(),/离开订阅分类/);
+  item.inCollection=()=>true;
+  pdf.attachmentModificationTime++;
+  await assert.rejects(compare(),/附件已变化/);
+});

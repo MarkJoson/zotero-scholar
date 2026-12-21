@@ -168,6 +168,7 @@ async function generate(opts,send){
     }
     for(;;){
       if(signal.aborted)throw Error("已停止");
+      if(followUp.length)opts.onContextInput?.check?.();
       const answer=await send({...opts,session,messages,research:wrapped,
         onRemote(id){session={...session,remoteId:id};opts.onRemote?.(id);},
         onProgress:opts.onProgress && (next=>{
