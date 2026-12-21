@@ -14,6 +14,7 @@ async function startup(){
   }}};
   const {Scholar,startup}=new Function("Services","PathUtils","Zotero",
     fs.readFileSync("plugin/bootstrap.js","utf8")+"\nreturn {Scholar,startup};")(Services,path,{Profile:{dir:"."}});
+  Scholar.core=require("./core.cjs");
   await startup({id:"test",rootURI:"plugin/"});
   return Scholar;
 }

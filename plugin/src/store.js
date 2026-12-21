@@ -14,6 +14,7 @@
 
   let idCounter = 0;
   let projects = new Map();
+  const book = S.core && new S.core.TaskBook();
   let plans = new Map(), templates = [], research = {};
   let statePath = null;
   let dirty = false;
@@ -115,7 +116,7 @@
         message.guide.state = 'interrupted';
         changed = true;
       }
-      if (['进行中','写入中','撤销中','添加原文中'].includes(message.study?.status)) {
+      if (['排队中','暂停中','进行中','写入中','撤销中','添加原文中'].includes(message.study?.status)) {
         message.study.status = '已中断';
         for(const step of message.study.stages || []){
           if(step.state==="running")step.state="waiting";
@@ -376,6 +377,7 @@
     if(S.plans && loaded && !raw.taskSchema && IOUtils.copy && !await IOUtils.exists(path+".pre-plans")){
       await IOUtils.copy(path,path+".pre-plans",{noOverwrite:true});
     }
+    book?.reset();
     S.plans?.recover(projects);
     statePath = path;
     if (recovered.count || dirty) touch();
@@ -600,7 +602,7 @@
   }
 
   S.store = {
-    init: init,
+    book, init: init,
     research(key) {
       if (!isSafeKey(key) || Object.hasOwn(Object.prototype,key)) throw Error('研究数据键无效');
       if (!isPlainObject(research[key])) research[key] = {};

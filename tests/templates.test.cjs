@@ -9,7 +9,7 @@ function fixture(){
     Utilities:{randomString:()=>"generated"+(++n)},
     Items:{getByLibraryAndKey:(libraryID,key)=>({libraryID,key,getField:()=>"paper "+key})}
   };
-  const S={store:{plans:()=>plans,templates:()=>storage,touch(){},allSessions:()=>sessions},refreshStudySessions(){},
+  const S={core:require("./core.cjs"),store:{plans:()=>plans,templates:()=>storage,touch(){},allSessions:()=>sessions},refreshStudySessions(){},
     config:()=>({apiKey:"fake-token",baseURL:"https://example.test/",model:"test"}),
     toolLabels:{},targets:ctx=>[{key:ctx.key}],
     researchTurn:(ctx,source,selected)=>({

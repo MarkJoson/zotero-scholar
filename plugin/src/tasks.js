@@ -1,6 +1,6 @@
 (function(S){
 "use strict";
-const jobs=new Map(),subscribers=new Set();
+const jobs=S.store?.book || new Map(),subscribers=new Set();
 const labels=Object.fromEntries((S.agents?.tasks() || []).map(t=>[t.kind,t.label]));
 labels.library="文库整理";
 const roleFor=kind=>S.agents.task(kind)?.role || "chat";
@@ -9,6 +9,9 @@ function taskStatus(job){
   if(job.saving)return job.writeProgress.action+"中";
   if(job.adding)return "添加原文中";
   if(job.signal.aborted)return job.running?"停止中":"已停止";
+  if(job.queued)return "排队中";
+  if(job.awaitingDecision)return "等待确认";
+  if(job.pauseRequested && !job.resume)return "暂停中";
   if(job.planPause)return job.translation?.active?"暂停中":"已暂停";
   if(job.resume)return "已暂停";
   if(job.running){
@@ -139,10 +142,11 @@ S.stopStudy=()=>{S.plans?.stopAll();S.templates?.stopAll();for(const job of jobs
 // The receipt belongs to one transcript. A fork may contain a copy of the
 // same public ID, but it must never take over another job or its model turn.
 function createJob(ctx,session,message,opts){
+  S.store.book?.bind(session.id,message);
   const info=message.study,task=definition(info.kind);
   const context={parent:ctx.parent,item:ctx.item,title:info.title,key:ctx.key};
   const sameThread=info.bindingOwner===session.id;
-  return {id:info.id,kind:info.kind,task,message,thread:session,handoff:ctx.handoff,hint:opts.hint,
+  return {id:info.id,kind:info.kind,batchRow:ctx.batchRow,task,message,thread:session,handoff:ctx.handoff,hint:opts.hint,
     owner:session.id,ctx:context,opts,label:task.label,validators:[],
     remoteId:sameThread?info.remoteId:null,provider:sameThread?info.provider:null,
     trackRemote(id){
@@ -175,13 +179,19 @@ function execute(job,win,phase,operation){
     error:undefined,warning:"",receipt:"",missingKey:false,fraction:undefined,phase});
   Object.assign(info,{status:"进行中",phase,error:undefined,failed:false});
   jobs.set(job.message,job);
-  if(!job.restoring)S.plans?.beginRun(job.thread,job.message);
+  const seat=S.batches?.acquire?.(job);
+  if(!seat && !job.restoring)S.plans?.beginRun(job.thread,job.message);
   job.previewReady=false;
   S.store.touch();
   S.refreshStudySessions();
   update(job);
   job.done=(async()=>{
     try{
+      if(seat){
+        await seat;
+        S.studyAPI.check(job);
+        if(!job.restoring)S.plans?.beginRun(job.thread,job.message);
+      }
       if(job.kind==="full" && S.plans)await S.plans.boundary(job,"acquire");
       if(job.kind!=="full" && !job.restoring)await S.plans?.boundary(job,"prepare");
       await operation({job,api:S.studyAPI});
@@ -203,6 +213,7 @@ function execute(job,win,phase,operation){
         Object.assign(info,{status:"等待处理",failed:true,error:job.error});
         S.store.touch();
       }else {job.refresh();S.plans?.finishRun(job.thread,job.message);}
+      S.batches?.release?.(job,win);
       S.refreshStudySessions();
     }
   })();
@@ -245,6 +256,7 @@ S.startStudy=(ctx,kind,opts,retry)=>{
   if(prior?.batchParent)Object.assign(message.study,{batchParent:prior.batchParent,batchVersion:prior.batchVersion});
   if(prior?.phaseResults)message.study.phaseResults={...prior.phaseResults};
   if(prior?.revisions)message.study.revisions=prior.revisions.map(r=>({...r}));
+  if(prior?.fingerprint || ctx.planFingerprint)message.study.fingerprint=prior?.fingerprint || ctx.planFingerprint;
   if(prior?.requestId || ctx.planRequest)message.study.requestId=prior?.requestId || ctx.planRequest;
   if(prior && opts.restart!=="source")Object.assign(message.study,{sourceReport:prior.sourceReport,sourceMain:prior.sourceMain});
   if(prior?.stage==="source" && opts.restart==="source" && opts.resumeStage && prior.main===opts.main &&
@@ -332,15 +344,32 @@ function control(job,action,instruction){
   if(!job?.running || job.committing)throw Error("任务不在可控制的运行阶段。");
   if(action==="guide")return {job:job.id,guide:S.guidance.relay(job,instruction),status:"已排队"};
   if(action==="stop"){
+    S.batches?.cancel?.(job);
     job.abort.abort();job.refresh();
     return {job:job.id,status:"已请求停止"};
   }
-  if(action==="resume" && job.planResume){
-    if(instruction)S.guidance.relay(job,instruction);
-    job.planResume();
-    S.plans?.beginRun(job.thread,job.message);
-    job.refresh();
-    return {job:job.id,status:"已继续"};
+  if(job.awaitingDecision)throw Error("请先处理待确认的步骤。");
+  if(job.queued && action!=="resume")throw Error("此项正在排队。");
+  if(action==="resume" && (job.planResume || job.resume || job.pauseRequested)){
+    if(instruction && job.planResume)S.guidance.relay(job,instruction);
+    const run=()=>{
+      if(job.signal.aborted || !job.running)return;
+      S.plans?.beginRun(job.thread,job.message);
+      if(job.planResume){
+        job.planResume();
+      }else{
+        if(instruction){
+          if(job.sourceRepair)job.sourceDirective=instruction;
+          else job.hint=instruction;
+        }
+        job.pauseRequested=false;job.resume?.();
+      }
+      job.refresh();
+    };
+    if(S.batches?.resume)S.batches.resume(job,run);
+    else run();
+    if(job.queued)job.refresh();
+    return {job:job.id,status:job.queued?"排队中":"已继续"};
   }
   if(!job.sourceRepair && job.repair?.status!=="running"){
     if(action!=="pause" || !S.plans)throw Error("此任务尚未进入排版修复。");
@@ -355,20 +384,17 @@ function control(job,action,instruction){
         job.signal.addEventListener("abort",release,{once:true});
       });
       S.plans.finishRun(job.thread,job.message,"已暂停");
+      S.batches?.paused?.(job);
     }
     job.refresh();
     return {job:job.id,status:"已请求暂停"};
   }
-  if(action==="pause")job.pauseRequested=true;
-  else if(action==="resume" && (job.resume || job.pauseRequested)){
-    if(instruction){
-      if(job.sourceRepair)job.sourceDirective=instruction;
-      else job.hint=instruction;
-    }
-    job.pauseRequested=false;job.resume?.();
-  }else throw Error("修复未暂停。");
+  if(action!=="pause")throw Error("修复未暂停。");
+  job.pauseRequested=true;
+  S.plans?.finishRun(job.thread,job.message,"已暂停");
+  S.batches?.paused?.(job);
   job.refresh();
-  return {job:job.id,status:action==="pause"?"已请求暂停":"已继续"};
+  return {job:job.id,status:"已请求暂停"};
 }
 // A retry reuses the exact transcript receipt, never the current selection.
 S.retryStudy=(ctx,session,message,stage,options={})=>{

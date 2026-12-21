@@ -318,7 +318,7 @@ function launch(ctx,session,message,resuming){
   })();
   return run.receipt;
 }
-function create(ctx,session,{template,target,instructions,requestId},scope={}){
+function create(ctx,session,{template,target,instructions,requestId,fingerprint},scope={}){
   if(session.archived)throw Error("请先恢复会话。");
   if(requestId){
     const m=session.messages.find(m=>m.study?.kind==="custom" && !m.study.forkOwner && m.study.templateRequest===requestId);
@@ -332,7 +332,7 @@ function create(ctx,session,{template,target,instructions,requestId},scope={}){
   const plan=S.plans.get(session,message);
   plan.templateVersion=saved.version;
   plan.target={...bound};
-  Object.assign(message.study,{templateSnapshot:saved,customTarget:bound,templateRequest:requestId,instruction:instructions});
+  Object.assign(message.study,{templateSnapshot:saved,customTarget:bound,templateRequest:requestId,instruction:instructions,...(requestId?{requestId:session.id+"/"+requestId,fingerprint}:{})});
   return launch(ctx,session,message,false);
 }
 function stop(session,message,action="stop"){

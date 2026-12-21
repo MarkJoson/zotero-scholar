@@ -53,3 +53,27 @@ export function captureReadingScope(input: ReadingInput) {
 }
 
 export type ReadingScope = ReturnType<typeof captureReadingScope>
+
+interface Paragraph {
+  pageIndex: number
+  text: string
+}
+
+function normalized(text: string): string {
+  return text.normalize("NFKC").replace(/[\s\u00ad\u200b]+/gu, "")
+}
+
+// A selection can be a complete paragraph and a sentence inside another.
+// For cross-edition bookmarks, prefer exact matches before testing fragments.
+export function matchParagraphs(rows: readonly Paragraph[], quote: string, pageIndex?: number): number[] {
+  const needle = normalized(quote)
+  if (!needle) return []
+  const exact: number[] = [], partial: number[] = []
+  for (const [i, row] of rows.entries()) {
+    if (pageIndex != null && row.pageIndex !== pageIndex) continue
+    const text = normalized(row.text)
+    if (text === needle) exact.push(i)
+    else if (text.includes(needle) || (pageIndex == null && text.length >= 16 && needle.includes(text))) partial.push(i)
+  }
+  return pageIndex != null ? [...exact, ...partial] : exact.length ? exact : partial
+}

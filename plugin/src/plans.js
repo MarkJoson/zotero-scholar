@@ -23,8 +23,11 @@ const done=p=>p.state==="done" || p.state==="skipped";
 const copy=value=>JSON.parse(JSON.stringify(value));
 const waiting=new WeakMap(),extras=new Map();
 function event(plan,type,fields={}){
+  if(S.core)S.core.appendEvent(plan,type,fields,Date.now());
+  else {
   const seq=++plan.seq;
   plan.events.push({seq,type,at:Date.now(),run:plan.runs.length,version:plan.version,...fields});
+  }
   S.store.touch();
 }
 function init(session,message,custom){
@@ -61,6 +64,7 @@ function overlay(session,message,steps){
 }
 function get(session,message){
   if(!message?.study?.id || !session)return;
+  S.store.book?.bind(session.id,message);
   const p=S.store.plans().get(key(session,message)) || init(session,message);
   const t=message.study,live=S.studyJob?.(message);
   p.status=extras.has(message)?t.status:live?S.tasks.taskStatus(live):t.status;
@@ -129,14 +133,27 @@ function sync(session,message,job){
 }
 function beginRun(session,message){
   const p=get(session,message),t=message.study;
-  p.runs.push({start:Date.now(),number:p.runs.length+1,planVersion:p.version,base:t.baseEdition,goal:t.hint || t.instruction});
+  // Keep the retry counter for revision policy. Every actual dispatch,
+  // including a continuation, gets a separate accounting identity.
+  t.runNumber=p.runs.length+1;
+  t.runId=key(session,message)+"/"+t.runNumber;
+  p.runs.push({id:t.runId,start:Date.now(),number:t.runNumber,planVersion:p.version,base:t.baseEdition,goal:t.hint || t.instruction});
   event(p,"run.started");
+  // A pause can create another run in the same study round. A retry or
+  // explicit revision starts a new round and must re-evaluate the evidence.
+  for(const phase of p.phases){
+    if(!phase.native || !phase.override || phase.overrideRound===t.round && t.round!=null)continue;
+    delete phase.override;
+    delete phase.overrideRound;
+    event(p,"phase.overrideExpired",{id:phase.id});
+  }
 }
 function finishRun(session,message,status){
   const p=get(session,message),run=p.runs.at(-1),t=message.study;
   if(!run || run.end)return;
   Object.assign(run,{end:Date.now(),status:status || t.status,error:t.error,edition:t.edition,result:t.result,requests:t.requests});
   event(p,"run.finished",{status:status || t.status,error:t.error,edition:t.edition});
+  if(t.repairDecision)run.repairDecision={...t.repairDecision};
 }
 function edit(session,message,version,op){
   const p=get(session,message);
@@ -150,6 +167,9 @@ function edit(session,message,version,op){
     if(op.after!==undefined || op.parentId!==undefined || op.dependsOn!==undefined || op.tool!==undefined)
       throw Error("内置步骤的执行顺序由工作流确定，可在它之前增加步骤。");
     if(["remove","move","reopen","start","wait"].includes(op.action))throw Error("内置执行步骤请通过阶段重做。");
+    if(op.action==="complete")throw Error("内置步骤只能由实际执行结果确认。");
+    if(current.id==="repair" && op.action==="skip" && S.studyJob?.(message)?.repair?.status==="running")
+      throw Error("修复已启动，请先暂停或停止任务。");
     if(["complete","skip"].includes(op.action) && !["repair","review"].includes(current.id))
       throw Error("此步骤由实际工具结果确认。");
     if(current.id==="review" && message.study.kind!=="full" && op.action!=="update")throw Error("请在预览中确认写入。");
@@ -165,9 +185,10 @@ function edit(session,message,version,op){
   const changed=next.find(row=>row.id===op.id);
   if(changed?.native && ["skip","complete"].includes(op.action)){
     changed.override=true;
+    changed.overrideRound=message.study.round;
     if(changed.id==="repair"){
       const job=S.studyJob(message);
-      if(job?.opts)job.opts.skipRepair=true;
+      if(job?.running && job.opts)job.opts.skipRepair=true;
     }
   }
   p.phases=next;
@@ -232,12 +253,13 @@ async function boundary(job,step){
       job.update("等待确认 · "+q.title);
       if(extras.has(message) || (!job.saving && !job.running))return;
       if(done(p.phases.find(v=>v.id===q.id) || {state:"skipped"}))continue;
-      await new Promise(resolve=>{
+      const decision=new Promise(resolve=>{
         const wake=()=>{job.signal.removeEventListener("abort",wake);waiting.delete(message);resolve();};
         waiting.set(message,wake);
         job.signal.addEventListener("abort",wake,{once:true});
         if(job.signal.aborted)wake();
       });
+      await (S.batches?.waitForDecision?.(job,decision) || decision);
     }else{
       edit(session,message,p.version,{action:"start",id:q.id});
       const t=message.study;

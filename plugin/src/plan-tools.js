@@ -1,6 +1,6 @@
 (function(S){
 "use strict";
-const pending=new Map(),string={type:"string"};
+const pending=new S.core.Operations(),string={type:"string"};
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
 const launch={name:"task_create",description:"按模板提交任务一次。paper.translate 可传 arxiv 或 paperKey，paper.migrate 指定 source 和 target 附件键，paper.margin 传 scope，library.organize 以 kind=tag 或 folder 生成预览。自定义模板先查 plan templates。操作与 UI 共用，不重复调用专项工具。",
   inputSchema:object({template:string,instructions:string,requestId:string,
@@ -14,12 +14,12 @@ const publicReceipt=({done,...info})=>info;
 function existing(request){
   for(const s of S.store.allSessions()){
     const m=s.messages.find(m=>m.study?.requestId===request && !m.study.forkOwner);
-    if(m)return {job:m.study.id,status:m.study.status,reused:true,...(m.study.kind==="full"?{translationSession:s.id}:{})};
+    if(m)return {fingerprint:m.study.fingerprint,value:{job:m.study.id,status:m.study.status,reused:true,...(m.study.kind==="full"?{translationSession:s.id}:{})}};
   }
 }
-async function start(ctx,session,args,scope,request){
+async function start(ctx,session,args,scope,request,fingerprint){
   const {template,target={},instructions}=args;
-  if(template.startsWith("custom."))return S.templates.create(ctx,session,args,scope);
+  if(template.startsWith("custom."))return S.templates.create(ctx,session,{...args,fingerprint},scope);
   if(template==="library.organize"){
     if(!["tag","folder"].includes(target.kind))throw Error("请选择添加标签或加入分类。");
     const item=target.paperKey && Zotero.Items.getByLibraryAndKey(ctx.libraryID || ctx.parent.libraryID,target.paperKey);
@@ -34,12 +34,12 @@ async function start(ctx,session,args,scope,request){
   const reader=ctx.reader?._internalReader;
   const page=(reader?._lastView || reader?._primaryView)?._iframeWindow?.PDFViewerApplication?.pdfViewer?.currentPageNumber;
   const result=await S.agents.delegate(tools[template],{source:ctx.selection,page,collection:S.selectedCollection?.(ctx.win),
-    ...scope,ctx:{...ctx,planOverlay:args.overlay,planRequest:request},session},{...target,instruction:instructions});
+    ...scope,ctx:{...ctx,planOverlay:args.overlay,planRequest:request,planFingerprint:fingerprint},session},{...target,instruction:instructions});
   if(result.error)return result;
   const owner=result.translationSession?S.store.allSessions().find(s=>s.id===result.translationSession):session;
   const message=owner?.messages.find(m=>m.study?.id===result.job);
   if(message){
-    if(request){message.study.requestId=request;S.store.touch();}
+    if(request){Object.assign(message.study,{requestId:request,fingerprint});S.store.touch();}
     result.done=S.studyJob(message)?.done;
   }
   return result;
@@ -48,12 +48,9 @@ function create(ctx,session,args,scope={}){
   if(session.archived)throw Error("请先恢复会话。");
   const request=args.requestId && session.id+"/"+args.requestId;
   if(!request)return start(ctx,session,args,scope);
-  if(pending.has(request))return pending.get(request);
-  const prior=existing(request);
-  if(prior)return Promise.resolve(prior);
-  const promise=start(ctx,session,args,scope,request).finally(()=>pending.delete(request));
-  pending.set(request,promise);
-  return promise;
+  const {template,target,instructions,overlay}=args;
+  const fingerprint=S.core.signature({template,target,instructions,overlay});
+  return pending.run(request,fingerprint,()=>existing(request),()=>start(ctx,session,args,scope,request,fingerprint));
 }
 function inspect(scope,{job,action,version,since=0,...args}){
   if(action==="templates")return {templates:[...Object.values(S.plans.builtin).map(([id,title])=>({id,title})),
@@ -64,8 +61,7 @@ function inspect(scope,{job,action,version,since=0,...args}){
   if(!message)throw Error("请先查询任务编号。");
   let p=S.plans.get(session,message);
   if(action==="events"){
-    const events=p.events.filter(e=>e.seq>since).slice(0,50);
-    return {job,events:copy(events),next:events.at(-1)?.seq,latest:p.seq};
+    return {job,...S.core.readEvents(p,since)};
   }
   if(action!=="get"){
     const phase=p.phases.find(q=>q.id===args.id);

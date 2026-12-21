@@ -6,7 +6,7 @@ function fixture(kind="full"){
   const plans=new Map(),abort=new AbortController();
   const Zotero={Utilities:{randomString:()=>"id"},getMainWindow:()=>({AbortController}),
     Items:{getByLibraryAndKey:(_,key)=>({key})}};
-  const S={store:{plans:()=>plans,touch(){}},toolLabels:{},refreshStudySessions(){},studyBusy:()=>false};
+  const S={core:require("./core.cjs"),store:{plans:()=>plans,touch(){}},toolLabels:{},refreshStudySessions(){},studyBusy:()=>false};
   for(const file of ["agents","plan-graph","plans","plan-tools","events","study","tasks"])
     new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S,Zotero);
   const message={study:{id:"task",kind,library:1,parent:"A",mode:"tex",status:"进行中",title:"论文"}};

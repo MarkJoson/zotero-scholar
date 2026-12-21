@@ -160,6 +160,7 @@ async function erase(ctx,session,message,plan,checked){
   else if(!S.store.remove(ctx.key,session.id))throw Error("会话已变更，请重试。");
   for(const m of plan.receipts){
     S.forgetStudy(m);
+    S.store.book?.drop(m);
     S.store.plans?.().delete(session.id+"/"+m.study.id);
   }
   S.store.touch();
