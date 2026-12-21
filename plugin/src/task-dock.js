@@ -91,7 +91,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
   select.setAttribute("aria-label","切换当前任务");
   live.setAttribute("role","status");
   function track(){
-    jump.hidden=chat.scrollHeight-chat.scrollTop-chat.clientHeight<64;
+    jump.hidden=!!chat.querySelector(".zs-empty:not([hidden])") || chat.scrollHeight-chat.scrollTop-chat.clientHeight<64;
     if(!jump.hidden)jump.style.top=Math.max(0,chat.offsetTop+chat.offsetHeight-38)+"px";
   }
   chat.addEventListener("scroll",track,{passive:true});

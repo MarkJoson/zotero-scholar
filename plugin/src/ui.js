@@ -390,6 +390,8 @@
 .zs-ui .zs-actions-menu{max-width:min(300px,95%)}
 .zs-ui .zs-agent-picker{font-size:16px;font-weight:600;color:var(--zs-accent-ink);min-width:26px}
 .zs-empty{min-height:100%;display:flex;align-items:center;justify-content:center;flex-direction:column;text-align:center;margin:auto;max-width:330px;padding-bottom:16px}
+.zs-lab:not([hidden]) ~ .zs-chat .zs-empty[data-welcome]{display:none}
+.zs-shell:has(.zs-empty[data-welcome]:not([hidden])) .zs-lab{max-height:60%}
 .zs-empty-title{font-size:18px;font-weight:650;margin:13px 0 6px}
 .zs-empty-hint{font-size:12px;color:var(--zs-muted);line-height:1.85;max-width:23em;white-space:pre-line}
 .zs-shortcuts{width:100%;margin-top:22px;display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -1558,6 +1560,7 @@
         show(emptyEl, false);
         return;
       }
+      emptyEl.toggleAttribute("data-welcome", !session.archived && session.status !== "running");
       show(emptyEl, true);
       if (session.archived) {
         setText(emptyTitle, '会话已归档');
