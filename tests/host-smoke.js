@@ -858,7 +858,7 @@
       await blocked.done;
       S.repairWithTools=originalReview;
       assert(blocked.error && !blocked.result && blocked.message.study.status==="等待处理" &&
-        blocked.message.study.stages.map(t=>t.state).join()==="done,done,done,waiting,pending","failed repair pauses before publication "+blocked.error);
+        blocked.message.study.stages.map(t=>t.state).join()==="done,done,done,done,done,waiting,pending","failed repair pauses before publication "+blocked.error);
       const failedNode=[...ctx.root.querySelectorAll(".zs-study-message")].at(-1);
       [...failedNode.querySelectorAll("button")].find(b=>b.textContent==="更换").click();
       assert(failedNode.querySelector(".zs-main-list :checked")?.value==="paper/main.tex" &&
@@ -871,7 +871,7 @@
       S.forgetStudy(blocked.message);
       resumeButton.click();
       const tex=job;
-      assert(tex.message===blocked.message && tex.flow.start==="repair" && !tex.translation,"repair resumes from disk without retranslating");
+      assert(tex.message===blocked.message && tex.pipeline.start==="repair" && !tex.translation,"repair resumes from disk without retranslating");
       tex.pauseRequested=true;
       await check(()=>tex.resume || !tex.running,"repair gate reached");
       assert(tex.resume && tex.repair.status==="running","paused OpenCode repair "+tex.error);

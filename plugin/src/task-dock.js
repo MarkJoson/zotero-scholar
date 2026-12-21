@@ -190,7 +190,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     actions.append(button("记录","history",()=>reveal(message.study.id)));
     if(!readOnly && (!phase.native || message.study.kind!=="library")){
       const op=action=>apply({action,id:phase.id,reason:"用户在计划中操作"});
-      const retry=message.study.stages?.find(s=>s.key===phase.retryKey);
+      const retry=message.study.stages?.find(s=>s.key===phase.id);
       if(retry && !S.studyBusy(message) && (retry.state==="done" && retry.key!=="publish" || retry.state==="waiting")){
         const paid=retry.key==="translate" && retry.state==="done" && !message.study.saved;
         actions.append(button("重做","refresh",()=>{

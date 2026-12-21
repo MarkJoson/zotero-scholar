@@ -82,7 +82,7 @@ test("multiple TeX roots wait without billing, resume on disk, keep the selected
   assert.equal(msg.study.status,"待选择");
   assert.equal(msg.study.failed,false);
   assert.equal(S.studyActive(session.id),false);
-  assert.deepEqual(msg.study.stages.map(r=>r.state),["choice","pending","pending","pending","pending"]);
+  assert.deepEqual(msg.study.stages.map(r=>r.state),["done","choice","pending","pending","pending","pending","pending"]);
   S.forgetStudy(msg);
   msg.study=JSON.parse(JSON.stringify(msg.study));
   assert.throws(()=>S.retryStudy(ctx,session,msg,"source"),/主文件/);
@@ -153,7 +153,7 @@ test("failed repair suspends publication, survives lost live job and resumes wit
   session.messages.push(user,other,{role:"assistant",agent:"repair",parentTask:first.id,text:"stale"});
   calls.length=0;
   const redo=S.retryStudy(ctx,session,msg,"compile");
-  assert.deepEqual(msg.study.stages.map(s=>s.state),["done","done","running","invalid","invalid"]);
+  assert.deepEqual(msg.study.stages.map(s=>s.state),["done","done","done","pending","invalid","invalid","invalid"]);
   assert.equal(msg.study.result,undefined);
   assert.deepEqual(session.messages.slice(0,3),[msg,user,other]);
   assert.equal(session.messages.at(-1).text,"stale");
@@ -194,7 +194,7 @@ test("restart at translation drops the prior edition and leaves unsuccessful dow
   assert.equal(receipt.study.stage,"translate");
   assert.equal(receipt.study.edition,undefined);
   assert.equal(receipt.study.result,undefined);
-  assert.deepEqual(receipt.study.stages.map(r=>r.state),["done","waiting","invalid","invalid","invalid"]);
+  assert.deepEqual(receipt.study.stages.map(r=>r.state),["done","done","waiting","invalid","invalid","invalid","invalid"]);
   assert.throws(()=>S.retryStudy(ctx,session,receipt,"repair"),/不可重试/);
   await assert.rejects(S.editions.load(receipt.study),/还没有可用译稿/);
   assert.deepEqual(calls,[]);
@@ -321,7 +321,7 @@ test("an unsupported model claim cannot advance the job or spend translation tok
   assert.deepEqual(calls,["source","baseline"]);
   assert.equal(job.message.study.stage,"source");
   assert.equal(job.message.study.diagnostic.compiler.exitCode,7);
-  assert.equal(job.message.study.stages[0].state,"waiting");
+  assert.equal(job.message.study.stages.find(s=>s.key==="source").state,"waiting");
   assert.match(job.error,/unexpected failure/);
 });
 test("a reader follows an explicit task link after restart and cannot supply worker paths",async()=>{
@@ -645,12 +645,12 @@ test("an interrupted 2.x receipt with no stage cursor resumes the saved trial wi
   const retry=S.retryStudy(ctx,thread,restored,undefined,{resume:true});
   await retry.done;
   assert.equal(retry.error,undefined);
-  assert.equal(retry.flow.start,"repair");
+  assert.equal(retry.pipeline.start,"repair");
   assert.deepEqual(calls,["fixed:改译","publish:%PDF-repaired"]);
 });
 
 test("the typed workflow retains upstream data and isolates the retry from its original receipt",()=>{
-  const {stageWorkflow:core}=require("./core.cjs");
+  const {translationPlan:core}=require("./core.cjs");
   const info={mode:"tex",stage:"repair",inputHash:"a",main:"first.tex",mainChoices:["first.tex","second.tex"],
     projectId:"original",repair:true,publication:{result:"item"},requests:{requests:4},error:"lost",
     stages:[{key:"source",state:"done"},{key:"translate",state:"done",edition:"draft"},
@@ -669,10 +669,15 @@ test("the typed workflow retains upstream data and isolates the retry from its o
   assert.equal(options.newRevision,undefined);
   assert.equal(flow.row("repair").state,"invalid");
   assert.equal(flow.row("repair").edition,undefined);
+  flow.claim("compile","run");
   flow.save("new",true);
-  assert.equal(flow.begin("repair","compiled"),true);
-  assert.equal(flow.begin("repair"),false);
-  flow.finish("offline");
+  flow.complete("done","compiled");
+  flow.claim("review","run","new");
+  flow.complete("done","reviewed");
+  const attempt=flow.claim("repair","run","new");
+  assert.throws(()=>flow.claim("repair","run"),/顺序/);
+  flow.complete("waiting","offline");
+  assert.deepEqual([attempt.phaseId,attempt.attemptId,attempt.inputRef,attempt.reason],["repair","run/repair","new","offline"]);
   assert.equal(flow.row("repair").state,"waiting");
   assert.equal(flow.row("publish").state,"pending");
   const other=core.retry({info,opts,stage:"source",main:"second.tex"});
@@ -684,17 +689,18 @@ test("the typed workflow retains upstream data and isolates the retry from its o
 });
 
 test("PDF workflows have no repair stage and publication resumes the exact PDF and page map",()=>{
-  const {stageWorkflow:core}=require("./core.cjs");
+  const {translationPlan:core}=require("./core.cjs");
   const info={mode:"current",stage:"publish",pageMap:[0,2],pdfPages:[{page:1},{page:2}],
     publication:{result:"imported"},stages:[{key:"source",state:"done"},{key:"translate",state:"done"},
       {key:"compile",state:"done",edition:"pdf",pdf:true},{key:"publish",state:"waiting"}]};
   const {options}=core.retry({info,opts:{mode:"current"},resume:true});
   const flow=core.create(options,info);
   assert.equal(flow.row("repair"),undefined);
-  assert.throws(()=>flow.begin("repair"),/顺序/);
+  assert.throws(()=>flow.claim("repair","run"),/顺序/);
   assert.equal(flow.initial.publication.result,"imported");
   assert.deepEqual(flow.initial.pageMap,[0,2]);
   assert.deepEqual(flow.restore("pdf","base",{baseEdition:"pdf",projectId:"local"}),{pdf:true,projectId:"local"});
-  flow.finish(undefined,"已入库");
+  flow.claim("publish","run");
+  flow.complete("done","已入库");
   assert.equal(flow.row("publish").summary,"已入库");
 });

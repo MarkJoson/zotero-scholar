@@ -219,7 +219,7 @@ function recompile(ctx,info,hint,localOnly=false,balance=false,source){
   const memoryKeys=[...(ctx.memoryKeys || [])];
   const handoff=revisionOf && A.history(session,revisionOf,S.memory?.activeKeys(ctx),memoryKeys);
   return S.startStudy({...ctx,session,handoff,memoryKeys,parent:parentOf(info),item:info.arxiv?ctx.item:{key:info.item},title:info.title},"full",
-    {arxiv:info.arxiv,mode:"tex",main:base.main,repair:true,saved:true,hint,localOnly,balance,fromProject:base.projectId||info.id,
+    {arxiv:info.arxiv,mode:"tex",main:base.main,repair:true,saved:true,hint,localOnly,balance,goal:localOnly?"recompile":"revise",fromProject:base.projectId||info.id,
       baseEdition:base.edition,revisionOf,newRevision:!!revisionOf,instruction:info.instruction,translationHint:info.translationHint});
 }
 S.recompile=recompile;
@@ -258,7 +258,7 @@ const task={
   initialize(job,prior){
     if(job.opts.saved && !job.opts.localOnly)job.message.agent="repair";
     job.message.study.ocr=!!job.opts.ocr;
-    job.flow=S.translationStages.create(job,prior);
+    S.translationStages.prepare(job,prior);
   },
   retry:scope=>S.translationStages.retry(scope),
   compatible(job,opts){
@@ -319,7 +319,31 @@ A.register({id:"repair",once:{repair_start:true},label:"修复 Agent · OpenCode
   },
   review:({job,session},input)=>S.repairWithTools(job,session,input)
 }});
-S.editions={save:saveEdition,load:loadEdition,file:editionFile,receipt,link};
+const editionPDF=(dir,id)=>editionFile(dir,id).replace(/\.json$/,".pdf");
+async function checkpoint(job,dir,{segments,zh,layout,report},publishable=true){
+  const id=Zotero.Utilities.randomString(18);
+  const ready=!!report?.pdfReady;
+  if(ready)await IOUtils.copy(join(dir,"chinese.pdf"),editionPDF(dir,id),{noOverwrite:true});
+  await saveEdition(job,dir,segments,zh,layout,{id,report});
+  job.pipeline.save(id,ready);
+  if(ready && publishable)S.revisions?.record(job,report);
+  job.refresh();
+}
+async function restore(job,dir){
+  const info=job.message.study,id=info.edition;
+  if(!id || !await IOUtils.exists(editionFile(dir,id)))
+    throw Error("此阶段的译稿缓存已清理，请从翻译阶段重试。");
+  const data=JSON.parse(await IOUtils.readUTF8(editionFile(dir,id)));
+  const checkpoint=job.pipeline.restore(id,data.projectId,job.opts);
+  if(checkpoint.projectId)info.projectId=job.opts.projectId=checkpoint.projectId;
+  if(checkpoint.pdf){
+    const file=editionPDF(dir,id);
+    if(!await IOUtils.exists(file))throw Error("此阶段的 PDF 缓存已清理，请从编译阶段重试。");
+    data.pdf=file;
+  }
+  return data;
+}
+S.editions={checkpoint,restore,save:saveEdition,load:loadEdition,file:editionFile,receipt,link};
 S.readTranslation=async(session,ctx,args,signal)=>{
   try{
     const info=selectedEdition(session,args,ctx);

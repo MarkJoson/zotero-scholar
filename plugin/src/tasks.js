@@ -18,9 +18,9 @@ function taskStatus(job){
     if(job.fraction>0 && job.fraction<1)return Math.floor(job.fraction*100)+"%";
     return "进行中";
   }
-  if(job.error && job.flow)return "等待处理";
+  if(job.error && job.pipeline)return "等待处理";
   if(job.error)return job.missingKey?"待配置":/\b401\b/.test(job.error)?"HTTP 401":"未完成";
-  if(job.message?.study?.stages?.[0]?.state==="choice")return "待选择";
+  if(job.message?.study?.stages?.find(s=>s.key==="source")?.state==="choice")return "待选择";
   if(job.message?.study?.stages?.at(-1)?.state==="choice")return "待采用";
   const remaining=job.reused?.untranslated ?? S.untranslatedIds?.(job.report).length;
   if(remaining)return remaining+(job.message?.study?.pdfPages?" 页未译":" 段未译");
@@ -127,7 +127,7 @@ function checkpoint(job){
     untranslated:job.reused?.untranslated ?? (job.report && S.untranslatedIds?.(job.report).length),
     phase:job.phase,baseEdition:job.opts.baseEdition,saved:job.opts.saved,localOnly:job.opts.localOnly,summary:job.reused?.summary || digest(job.report),samples:job.samples,error:job.error,
     repairError:job.repairError,layoutNote:job.layoutNote,balanceAvailable:job.balanceAvailable,warning:job.warning,
-    arxiv:job.opts.arxiv,failed:!!job.error,role:job.flow?.key==="repair" || job.repair?"oc":job.authRole || job.task.role});
+    arxiv:job.opts.arxiv,failed:!!job.error,role:job.pipeline?.key==="repair" || job.repair?"oc":job.authRole || job.task.role});
   S.store.touch();
 }
 S.stopRepair=session=>{for(const j of jobs.values())if(j.repair===session)j.abort.abort();};
@@ -202,11 +202,9 @@ function execute(job,win,phase,operation){
         S.studyAPI.check(job);
         if(!job.restoring)S.plans?.beginRun(job.thread,job.message);
       }
-      if(job.kind==="full" && S.plans)await S.plans.boundary(job,"acquire");
       if(job.kind!=="full" && !job.restoring)await S.plans?.boundary(job,"prepare");
       await operation({job,api:S.studyAPI});
       if(S.plans && job.kind==="full" && !info.stages?.some(s=>s.state==="choice")){
-        job.flow?.finish();
         S.plans.sync(job.thread,job.message,job);
         job.committing=false;
         await S.plans.boundary(job,"end");
@@ -215,7 +213,6 @@ function execute(job,win,phase,operation){
     }catch(e){job.error=job.signal.aborted?"任务已停止":e.message || String(e);}
     finally{
       job.planResume?.();
-      job.flow?.finish();
       job.running=false;job.config=null;job.win=null;
       if(job.restoring){
         // A failed rebind never overwrites the recoverable snapshot.

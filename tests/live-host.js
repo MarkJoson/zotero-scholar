@@ -108,7 +108,12 @@ Adding the auxiliary loss did not improve F1 on the low-resource split. Training
       await S.studyEngine(task,wd,"baseline");
       const {segments}=await S.studyEngine(task,wd,"prepare");
       const zh=Object.fromEntries(segments.map(r=>[r.id,r.text.includes("F1")?"添加辅助损失提高了低资源子集的 F1。训练时间略有增加。":"实验"]));
-      const report=await S.compileTranslated(task,wd,segments,zh,{check:()=>{}});
+      S.translationStages.prepare(task);
+      const work={job:task,dir:wd,segments,zh,layout:{},api:{check(){}}};
+      await S.translationHandlers.compileDraft(work);
+      await S.translationHandlers.reviewDraft(work);
+      await S.translationHandlers.repairDraft(work);
+      const report=task.report;
       const tools=task.thread.messages.flatMap(m=>m.steps || []).map(s=>s.tool).filter(Boolean);
       const after=zh[segments.find(r=>r.text.includes("F1")).id];
       return {tools,after,pdf:report.pdfReady,error:task.repairError,

@@ -178,7 +178,12 @@
       guard(signal);
       const {candidate,updated,nextLayout}=pending;
       if(adopt){
-        if(accept)await accept(candidate,updated,nextLayout,signal);
+        if(accept && await accept(candidate,updated,nextLayout,signal)===false){
+          pending=null;
+          delete job.trialChanges;
+          if(!accepted)job.declined=true;
+          return {accepted:false,reason:"译文与排版均未变化，保留当前版本。"};
+        }
         guard(signal);
         report=candidate;
         attempted.clear();
@@ -191,6 +196,7 @@
         if(!accepted)job.declined=true;
       }
       pending=null;
+      delete job.trialChanges;
       return {accepted:adopt,trial,report:list()};
     }
     async function invoke(name,args,signal){
@@ -204,7 +210,10 @@
         try{
           const result=await working;
           guard(signal);
-          if(result?.changes?.length || result?.ok && ["build","reset"].includes(args.action))attempted.clear();
+          if(result?.changes?.length){
+            (job.trialChanges ||= []).push(...result.changes.map(c=>c.path || c.file || String(c)));
+            attempted.clear();
+          }else if(result?.ok && ["build","reset"].includes(args.action))attempted.clear();
           return result;
         }
         catch(e){guard(signal);return fail(e.message);}

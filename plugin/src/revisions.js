@@ -308,21 +308,17 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false,choic
     delete info.reusedFrom;
     // Publishing a readable draft must not abandon the pending repair or
     // switch the stage's resume checkpoint to an unrelated revision.
-    const blocked=info.stage!=="publish" && (info.failed || info.repairError || info.status==="已中断");
+    const blocked=!S.core.translationPlan.adopt(info,"已采用 V"+r.number,r.untranslated);
     if(!blocked){
       Object.assign(info,{result:pdf.key,edition:r.edition,projectId:r.projectId,main:r.main,
-        publication:r.publication,baseEdition:r.edition,summary:r.summary,untranslated:r.untranslated,
-        status:r.untranslated?r.untranslated+(info.pdfPages?" 页未译":" 段未译"):"已完成",caption:"已采用 V"+r.number,
-        failed:false,error:undefined,repairError:undefined});
-      const stage=info.stages?.find(s=>s.key==="publish");
-      if(stage)Object.assign(stage,{state:"done",summary:info.caption});
+        publication:r.publication,baseEdition:r.edition,summary:r.summary,untranslated:r.untranslated});
     }
     emit(session,message,current?"revision.adopted":"revision.published",r);
     note(session,info,r,(current?"已切换至":"已入库")+"中文版 V"+r.number+(blocked?"，原任务仍可继续。":"。"));
     return {version:r.number,result:pdf.key,blocked:!!blocked};
   }finally{
     writers.delete(message);
-    if(info.status==="已完成" || info.status?.includes("未译"))S.forgetStudy(message);
+    if(!info.failed && info.result)S.forgetStudy(message);
     S.plans?.sync(session,message);
     refresh();
     await S.store.flush();

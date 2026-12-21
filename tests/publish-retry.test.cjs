@@ -117,20 +117,17 @@ function createHarness(){
   };
 
   const S={
-    store,agents:{register(){}},
+    store,agents:{register(){}},core:require("./core.cjs"),editions:{restore:async()=>({pdf:translatedPath})},
     parseArxiv:id=>id,
     translationDirectory:(p,id,it)=>id?nodePath.join(profile,"scholar-translations",p.libraryID+"-"+p.key,String(id).replace("/","_")):nodePath.join(profile,"scholar-translations",p.libraryID+"-"+p.key,it.key)
   };
 
   async function run({start="publish",opts={},copyPublication=false}={}){
     if(copyPublication && info.publication)info.publication=JSON.parse(JSON.stringify(info.publication));
-    const flow={
-      start,key:"publish",
-      row(){return {state:"running",summary:""};},
-      async load(){return {pdf:translatedPath};},
-      begin(){throw Error("unexpected stage transition");}
-    };
-    const job={id:"task",thread:{id:"owner"},ctx:{parent,item},opts:{...opts},message:{study:info},flow,
+    const pipeline=S.core.translationPlan.create({mode:"pdf",restart:start});
+    info.stages=pipeline.initial.stages;
+    new Function("Scholar",fs.readFileSync("plugin/src/translation-stages.js","utf8"))(S);
+    const job={id:"task",thread:{id:"owner"},ctx:{parent,item},opts:{...opts},message:{study:info},pipeline,refresh(){},
       validators:[],caption:"",result:null,update(){},signal:new AbortController().signal};
     const api={
       ensure(ok,message){if(!ok)throw Error(message);},

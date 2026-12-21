@@ -1,63 +1,72 @@
-// The core owns stage transitions. This adapter persists the active receipt,
-// the immutable edition and its PDF and publishes progress to the host.
+// Bridge the shared plan scheduler to the native translation handlers. An
+// attempt starts only after all prerequisites (including user steps) complete.
 (function(S){
 "use strict";
-const workflow=S.core.stageWorkflow;
-const path=(dir,id)=>S.editions.file(dir,id).replace(/\.json$/,".pdf");
-function create(job,prior){
+const plan=S.core.translationPlan;
+function prepare(job,prior){
   const {opts,message}=job,info=message.study;
-  const flow=workflow.create(opts,prior);
-  Object.assign(info,flow.initial);
+  const pipeline=job.pipeline=plan.create(opts,prior);
+  Object.assign(info,pipeline.initial);
   if(prior)S.revisions?.carry(prior,info);
-  function changed(){
-    info.stage=flow.key;
-    info.arxiv=opts.arxiv;
-    S.store.touch();
+  if(opts.resumeStage && prior?.decisions)info.decisions={...prior.decisions};
+  if(opts.resumeStage && opts.restart==="repair" && prior?.repairDecision?.changes)
+    info.acceptedChanges=prior.repairDecision.changes;
+  if(opts.restart && !opts.resumeStage)S.plans?.reopen?.(job,opts.restart);
+}
+async function execute(job,handlers){
+  const {pipeline,thread,message}=job,info=message.study;
+  const p=S.plans?.get(thread,message);
+  const current=()=>p?.runs.at(-1);
+  const runId=()=>info.runId || job.id+"/"+info.round;
+  const sync=()=>{
+    info.stage=pipeline.key;
+    info.arxiv=job.opts.arxiv;
+    job.fraction=undefined;
     job.refresh();
-  }
-  return {
-    start:flow.start,row:flow.row,skip:flow.skip,
-    get key(){return flow.key;},
-    chooseMain(paths){
-      info.mainChoices=paths;
-      job.phase=flow.chooseMain();
-    },
-    begin(key,summary,skipped){
-      if(!flow.begin(key,summary,skipped))return;
-      job.fraction=undefined;
-      changed();
-    },
-    finish(){flow.finish(job.error,job.caption);},
-    async save(dir,segments,zh,layout,report,hasPDF){
-      const id=Zotero.Utilities.randomString(18);
-      if(hasPDF)await IOUtils.copy(PathUtils.join(dir,"chinese.pdf"),path(dir,id),{noOverwrite:true});
-      await S.editions.save(job,dir,segments,zh,layout,{id,report});
-      flow.save(id,!!hasPDF);
-      if(hasPDF)S.revisions?.record(job,report);
-      changed();
-    },
-    async load(dir){
-      const id=info.edition;
-      if(!id || !await IOUtils.exists(S.editions.file(dir,id)))
-        throw Error("此阶段的译稿缓存已清理，请从翻译阶段重试。");
-      const data=JSON.parse(await IOUtils.readUTF8(S.editions.file(dir,id)));
-      const checkpoint=flow.restore(id,data.projectId,opts);
-      if(checkpoint.projectId)info.projectId=opts.projectId=checkpoint.projectId;
-      if(checkpoint.pdf){
-        const file=path(dir,id);
-        if(!await IOUtils.exists(file))throw Error("此阶段的 PDF 缓存已清理，请从编译阶段重试。");
-        data.pdf=file;
-      }
-      return data;
-    }
   };
+  // The job's checkpoint rows also serve as the schedule for headless tools.
+  const rows=info.stages;
+  const native=()=>rows.map(({key,state},i)=>({id:key,state,dependsOn:i?[rows[i-1].key]:[]}));
+  for(const step of rows){
+    if(step.state==="done" || step.state==="skipped")continue;
+    const id=step.key;
+    info.stage=id;
+    try{await S.plans?.boundary(job,id);}
+    catch(error){
+      // A pending confirmation may have been interrupted before a native
+      // attempt started. The user can continue at this same boundary.
+      step.state="waiting";
+      step.summary=error.message;
+      job.refresh();
+      throw error;
+    }
+    const graph=p?.phases || native();
+    const {ready}=S.core.planGraph.schedule(graph.map(q=>
+      q.state==="invalid" && q.id===id?{...q,state:"pending"}:q));
+    if(!ready.includes(id))throw Error("请先处理附加步骤的依赖。");
+    const attempt=pipeline.claim(id,runId(),info.edition || info.inputHash);
+    const run=current();
+    if(run)(run.attempts ||= []).push(attempt);
+    sync();
+    try{
+      if(id===pipeline.start && id!=="acquire")await handlers.acquire();
+      const result=await handlers[id]() || {};
+      if(job.signal?.aborted)throw Error("任务已停止");
+      pipeline.complete(result.state || "done",result.summary,result.outputRef);
+      sync();
+      if(step.state==="choice" || step.state==="waiting")return;
+    }catch(error){
+      pipeline.complete("waiting",error.message || String(error));
+      sync();
+      throw error;
+    }
+  }
 }
 function retry(scope){
-  const {options,forkProject}=workflow.retry(scope);
-  // This permission applies only to this explicit retry, not later resumes.
+  const {options,forkProject}=plan.retry(scope);
   options.retryUnknown=!!scope.retryUnknown || scope.resume!==true && options.restart==="translate";
   if(forkProject)options.projectId=Zotero.Utilities.randomString(18);
   Object.assign(scope.opts,options);
 }
-S.translationStages={labels:workflow.labels,create,retry};
+S.translationStages={labels:plan.labels,prepare,execute,retry};
 })(Scholar);

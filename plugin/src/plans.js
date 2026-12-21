@@ -3,11 +3,7 @@
 (function(S){
 "use strict";
 const builtin={
-  full:["paper.translate","全文翻译",[
-    ["acquire","获取原稿","tool","source"],["source","准备工程","tool","source"],
-    ["translate","翻译正文","tool","translate"],["compile","编译中文版","tool","compile"],
-    ["review","本地检查","tool","compile"],["repair","修订优化","agent","repair"],
-    ["publish","中文 PDF 入库","tool","publish"]]],
+  full:["paper.translate","全文翻译",S.core.translationPlan.template],
   migration:["paper.migrate","批注与笔记迁移",[
     ["prepare","读取来源与目标","tool"],["draft","对齐批注和笔记","agent"],
     ["review","核对预览","user"],["publish","写入目标","tool"]]],
@@ -34,8 +30,8 @@ function init(session,message,custom){
   const t=message.study;
   const [template,title,steps]=builtin[t.kind] || [custom?.template || t.templateSnapshot?.id,t.title,[]];
   const rows=steps.filter(([k])=>k!=="repair" || t.mode==="tex");
-  const phases=custom?.phases || t.templateSnapshot?.phases || rows.map(([id,title,executor,retryKey],i)=>({
-    id,title,executor,retryKey,native:true,dependsOn:i?[rows[i-1][0]]:[]
+  const phases=custom?.phases || t.templateSnapshot?.phases || rows.map(([id,title,executor],i)=>({
+    id,title,executor,native:true,dependsOn:i?[rows[i-1][0]]:[]
   }));
   const plan={owner:session.id,id:t.id,title,template,templateVersion:t.templateSnapshot?.version || 1,
     readOnly:!!t.forkOwner,status:t.status,version:1,seq:0,phases:phases.map(p=>({...p,state:"pending"})),runs:[],events:[],revisions:t.revisions || [],
@@ -72,7 +68,26 @@ function recover(projects){
       if(!m.study?.id)continue;
       const known=S.store.plans().has(key(session,m));
       const p=init(session,m);
-      if(!known)sync(session,m);
+      const t=m.study;
+      const legacy=t.kind==="full" && t.stages && !t.stages.some(s=>s.key==="acquire");
+      if(legacy){
+        const old=t.stages;
+        const hasReport=!!(t.summary || t.repairDecision || t.diagnostic);
+        t.stages=builtin.full[2].filter(([k])=>k!=="repair" || t.mode==="tex").map(([key])=>{
+          const saved=old.find(s=>s.key===key);
+          if(saved)return saved;
+          const proven=key==="acquire"?t.inputHash:key==="review"?hasReport:false;
+          return {key,state:proven?"done":"skipped"};
+        });
+        for(const q of p.phases){
+          delete q.retryKey;
+          delete q.override;
+          delete q.overrideRound;
+        }
+      }
+      if(!known || legacy)sync(session,m);
+      for(const s of t.stages || [])if(s.state==="running")s.state="waiting";
+      for(const a of p.runs.at(-1)?.attempts || [])if(a.state==="running")a.state="waiting";
       for(const phase of p.phases)if(phase.state==="running")phase.state="waiting";
       if(p.runs.at(-1)?.end==null && p.runs.length){
         Object.assign(p.runs.at(-1),{end:Date.now(),status:"已中断"});
@@ -82,7 +97,7 @@ function recover(projects){
   }
 }
 function mark(p,phase,state,summary){
-  if(!phase || phase.override || (phase.state===state && phase.summary===summary))return;
+  if(!phase || (phase.state===state && phase.summary===summary))return;
   Object.assign(phase,{state,summary});
   event(p,"phase."+state,{id:phase.id,summary});
 }
@@ -92,20 +107,9 @@ function sync(session,message,job){
   p.revisions=t.revisions || [];
   const phase=id=>p.phases.find(q=>q.id===id && q.native);
   if(t.kind==="full"){
-    const stages=t.stages || [];
-    const src=stages.find(s=>s.key==="source");
-    const acquired=!!(t.inputHash || t.sourceReport || t.mainChoices || t.result);
-    mark(p,phase("acquire"),acquired?"done":src?.state || "waiting",t.arxiv);
-    for(const step of stages){
-      const status=step.state==="choice"?"waiting":step.state;
-      mark(p,phase(step.key),step.key==="source" && !acquired && status==="running"?"pending":status,step.summary);
+    for(const step of t.stages || []){
+      mark(p,phase(step.key),step.state==="choice"?"waiting":step.state,step.summary);
     }
-    const compiled=stages.find(s=>s.key==="compile");
-    const reviewed=compiled?.state==="done";
-    mark(p,phase("review"),reviewed?"done":compiled?.state==="invalid"?"invalid":"pending",
-      reviewed?(t.repairDecision?.reason || compiled.summary || "已生成本地检查报告"):undefined);
-    if((t.result || job?.result) && (!stages.length || stages.at(-1)?.state==="skipped"))
-      mark(p,phase("publish"),"done",t.result || job.result.key);
     if(t.arxiv)p.target.arxiv=t.arxiv;
   }else if(t.kind==="library"){
     mark(p,phase("prepare"),"done",t.title);
@@ -132,16 +136,9 @@ function beginRun(session,message){
   // including a continuation, gets a separate accounting identity.
   t.runNumber=p.runs.length+1;
   t.runId=key(session,message)+"/"+t.runNumber;
-  p.runs.push({id:t.runId,start:Date.now(),number:t.runNumber,planVersion:p.version,base:t.baseEdition,goal:t.hint || t.instruction});
+  p.runs.push({id:t.runId,start:Date.now(),number:t.runNumber,planVersion:p.version,base:t.baseEdition,
+    goal:t.goal || t.instruction,instruction:t.hint || t.instruction,attempts:[]});
   event(p,"run.started");
-  // A pause can create another run in the same study round. A retry or
-  // explicit revision starts a new round and must re-evaluate the evidence.
-  for(const phase of p.phases){
-    if(!phase.native || !phase.override || phase.overrideRound===t.round && t.round!=null)continue;
-    delete phase.override;
-    delete phase.overrideRound;
-    event(p,"phase.overrideExpired",{id:phase.id});
-  }
 }
 function finishRun(session,message,status){
   const p=get(session,message),run=p.runs.at(-1),t=message.study;
@@ -180,13 +177,11 @@ function edit(session,message,version,op){
     throw Error("内置任务内请使用资料工具。");
   const next=S.core.planGraph.edit(p.phases,op);
   const changed=next.find(row=>row.id===op.id);
-  if(changed?.native && ["skip","complete"].includes(op.action)){
-    changed.override=true;
-    changed.overrideRound=message.study.round;
-    if(changed.id==="repair"){
-      const job=S.studyJob(message);
-      if(job?.running && job.opts)job.opts.skipRepair=true;
-    }
+  if(changed?.native && op.action==="skip"){
+    if(changed.id!=="repair")throw Error("此步骤由实际工具结果确认。");
+    (message.study.decisions ||= {}).repair="skip";
+    changed.state=current.state;
+    changed.summary="本轮将跳过修复";
   }
   p.phases=next;
   p.version++;
@@ -196,6 +191,19 @@ function edit(session,message,version,op){
     S.guidance?.relay(live,op.instruction);
   waiting.get(message)?.();
   return p;
+}
+// Reopen only added steps which actually depend on the requested work.
+// A detached historical invalidation must not cause an unrelated tool call.
+function reopen(job,id){
+  const plan=get(job.thread,job.message);
+  if(!plan?.phases.some(p=>p.native && p.id===id))return;
+  const previous=new Map(plan.phases.map(q=>[q.id,q.state]));
+  const updated=S.core.planGraph.edit(plan.phases,{action:"reopen",id});
+  for(const row of updated){
+    if(row.state==="invalid" && !row.native && previous.get(row.id)!=="invalid")row.state="pending";
+  }
+  plan.phases=updated;
+  event(plan,"plan.reopened",{id});
 }
 function createCustom(ctx,session,opts){
   S.core.planGraph.validate(opts.phases);
@@ -227,7 +235,6 @@ async function boundary(job,step){
   const native=p.phases.find(q=>q.native && q.id===step);
   if(!native && step!=="end")return;
   if(step==="review" && job.kind==="full"){
-    if(p.phases.find(q=>q.id==="repair")?.override)job.opts.skipRepair=true;
     const directive=p.phases.find(q=>q.id==="repair")?.instruction;
     if(directive)job.hint=[job.hint,directive].filter(Boolean).join("\n");
   }
@@ -238,12 +245,12 @@ async function boundary(job,step){
   for(;;){
     await checkpoint(job);
     const before=step==="end"?p.phases:p.phases.slice(0,p.phases.findIndex(q=>q.id===step));
-    const pending=p.phases.filter(q=>!q.native && !done(q) && (q.parentId===step || before.includes(q)));
+    const pending=p.phases.filter(q=>!q.native && !done(q) && q.state!=="invalid" && (q.parentId===step || before.includes(q)));
     if(!pending.length)return;
-    const {ready}=S.core.planGraph.validate(p.phases);
-    const q=pending.find(q=>ready(q.id));
+    const {ready}=S.core.planGraph.schedule(p.phases);
+    const q=pending.find(q=>q.state==="waiting" || ready.includes(q.id));
     if(!q){
-      if((step==="end" || step==="publish") && !job.message.study.stages?.some(s=>s.state==="choice"))throw Error("附加步骤尚有未满足的依赖。");
+      if((step==="end" || step==="publish" || job.pipeline) && !job.message.study.stages?.some(s=>s.state==="choice"))throw Error("附加步骤尚有未满足的依赖。");
       return;
     }
     if(q.executor==="user"){
@@ -329,6 +336,6 @@ function control(ctx,session,m,action,instruction){
   if(action==="resume" && !job?.running)return S.retryStudy(ctx,session,m,undefined,{resume:true,hint:instruction});
   return S.tasks.control(job,action,instruction);
 }
-S.plans={init,event,builtin,overlay,runExtra,extra:m=>extras.has(m),busy:id=>[...extras.values()].some(j=>j.thread.id===id),
+S.plans={init,reopen,event,builtin,overlay,runExtra,extra:m=>extras.has(m),busy:id=>[...extras.values()].some(j=>j.thread.id===id),
   stopAll(){for(const job of extras.values())job.abort.abort();},get,edit,recover,control,sync,boundary,checkpoint,createCustom,beginRun,finishRun};
 })(Scholar);

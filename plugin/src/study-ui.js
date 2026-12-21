@@ -540,7 +540,7 @@ S.studyDock=ctx=>{
       body.append(box);
     }
     if(steps){
-      const choosing=steps[0]?.state==="choice" || slot.changeMain;
+      const choosing=steps.find(s=>s.key==="source")?.state==="choice" || slot.changeMain;
       if(canAct && !choosing && info.main && info.mainChoices?.length>1){
         const source=el("div","zs-work-line");
         source.append(el("small","zs-main-path","主文件 · "+info.main),button("更换","edit",()=>{slot.changeMain=true;render();}));
@@ -629,13 +629,13 @@ S.studyDock=ctx=>{
       if(auth || !steps)body.append(el("div","zs-work-error",auth?"服务认证失败":"OpenCode 修复未完成"));
       body.append(el("div","zs-stage-tip",reason));
       if(repair){
-        body.append(el("small","","改好设置后继续，复用已存译稿。"));
+        body.append(el("small","",info.waitingReason==="unchanged"?"可补充修改要求后继续，或结束本轮并保留原稿。":"改好设置后继续，复用已存译稿。"));
         action("OpenCode 设置","settings",()=>S.settings(win,"oc"));
         if(S.revisions?.latest(info) && !S.revisions.latest(info).result){
           const revision=S.revisions.latest(info);
           action("先入库 V"+revision.number,"page",()=>S.revisions.publish(ctx,currentSession,message,revision),"","入库中");
         }
-        if(steps?.some(s=>s.pdf))action("跳过修复并入库","page",()=>retryAt("repair",{resume:true,skip:true}));
+        if(steps?.some(s=>s.pdf))action(info.waitingReason==="unchanged"?"结束修改并保留原稿":"跳过修复并入库","page",()=>retryAt("repair",{resume:true,skip:true}));
       }else if(stage==="source" && info.mode==="tex" && info.diagnostic){
         action("OpenCode 设置","settings",()=>S.settings(win,"oc"));
         action("让 Agent 修复","edit",()=>retryAt("source",{resume:true,repair:true}));
@@ -652,7 +652,7 @@ S.studyDock=ctx=>{
         report.append(el("summary","","查看阶段报告"),el("div","zs-diagnosis",info.summary));
         body.append(report);
       }
-      const text={source:"继续准备",translate:"继续翻译",compile:"继续编译",repair:"继续修复",publish:"继续入库"}[stage];
+      const text={acquire:"继续获取",review:"继续核对",source:"继续准备",translate:"继续翻译",compile:"继续编译",repair:"继续修复",publish:"继续入库"}[stage];
       if(stage==="translate" && info.unconfirmedTranslation){
         body.append(el("small","","上次请求的结果或费用无法确认。重试会先读缓存，只重发缺失部分，可能再次计费。"));
         action("重试缺失译文","refresh",()=>retryAt(stage,{resume:true,retryUnknown:true}),true);

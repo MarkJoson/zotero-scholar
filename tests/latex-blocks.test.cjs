@@ -150,8 +150,11 @@ test("a cancelled repair trial restores the adopted translation, layout and diag
   new Function("Scholar",fs.readFileSync("plugin/src/repair-policy.js","utf8"))(app);
   new Function("Scholar","ChromeUtils","PathUtils","IOUtils",fs.readFileSync("plugin/src/translation.js","utf8"))(
     app,chrome,{join:(dir,file)=>file},io);
-  await assert.rejects(app.compileTranslated(job,"work",[{id:"x",text:"Hello"}],{x:"原译文"},
-    {check:j=>j.signal.throwIfAborted()}),/abort/i);
+  job.message={study:{}};
+  app.editions={checkpoint:async()=>{}};
+  const work={job,dir:"work",segments:[{id:"x",text:"Hello"}],zh:{x:"原译文"},layout:{},api:{check:j=>j.signal.throwIfAborted()}};
+  await app.translationHandlers.compileDraft(work);
+  await assert.rejects(app.translationHandlers.repairDraft(work),/abort/i);
   assert.deepEqual(JSON.parse(files.get("zh.json")),{x:"原译文"});
   assert.deepEqual(JSON.parse(files.get("layout.json")),{});
   assert.equal(JSON.parse(files.get("quality.json")).issues[0].message,"compile");

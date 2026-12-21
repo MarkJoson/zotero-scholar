@@ -3,18 +3,19 @@ const assert=require("node:assert/strict");
 const fs=require("node:fs");
 
 test("arXiv download signals a pending request, measured bytes and unknown size without fake percentages",async()=>{
-  const S={parseArxiv:id=>id,agents:{register(){}},store:{allSessions:()=>[]}};
+  const S={core:require("./core.cjs"),parseArxiv:id=>id,agents:{register(){}},store:{allSessions:()=>[]}};
   const Zotero={Profile:{dir:"fixture"},Items:{get:()=>[]},Libraries:{get:()=>({filesEditable:true})}};
   Zotero.File={pathToFile:()=>({isSymlink:()=>false})};
   const io={copy(){},computeHexDigest:()=>"hash",makeDirectory(){},exists:file=>file.endsWith(".part"),write(){},move(){},remove(){},writeUTF8(){},
     read:()=>Buffer.from("%PDF-")};
   const path={join:(...p)=>p.join("/")};
-  for(const file of ["arxiv","translation","revisions"])
+  for(const file of ["arxiv","translation-stages","translation","revisions"])
     new Function("Scholar","Zotero","IOUtils","PathUtils","setTimeout",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S,Zotero,io,path,fn=>setTimeout(fn,0));
   const parent={libraryID:1,key:"paper",isRegularItem:()=>true,isEditable:()=>true,
     getAttachments:()=>[],getField:()=>"Test"};
   const events=[],downloads=[];
-  const job={message:{study:{}},flow:{start:"source"},ctx:{parent},opts:{arxiv:"2401.16889v2",mode:"tex"},config:{fullURL:"test",fullModel:"model"},
+  const pipeline=S.core.translationPlan.create({mode:"tex"});
+  const job={message:{study:pipeline.initial},pipeline,refresh(){},ctx:{parent},opts:{arxiv:"2401.16889v2",mode:"tex"},config:{fullURL:"test",fullModel:"model"},
     update:(...args)=>events.push(args),win:{AbortController,AbortSignal,async fetch(url){
       downloads.push(url);
       const pdf=url.includes("/pdf/");

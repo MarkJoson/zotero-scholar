@@ -475,3 +475,107 @@ test("the first committed key blocks duplicate translation and is adopted automa
   assert.equal(attachments.length,1);
   assert.equal(calls.filter(c=>c==="translate").length,1);
 });
+
+test("I05 a skipped first run, inspection, rejected trial and empty trial cannot satisfy a revision request",async()=>{
+  for(const result of ["inspect","reject","empty"]){
+    const {S,ctx,opts,state,attachments,calls,files}=fixture();
+    state.disconnect=false;
+    const initial=S.startStudy(ctx,"full",opts),{thread,message}=initial;
+    S.plans.edit(thread,message,1,{id:"repair",action:"skip"});
+    await initial.done;
+    const first=S.revisions.adopted(message.study);
+    S.repairWithTools=async(job,session,{accept,zh})=>{
+      if(result==="empty"){
+        files.set(path.join(S.translationDirectory(ctx.parent,opts.arxiv),"candidate.pdf"),"%PDF-original");
+        assert.equal(await accept({pdfReady:true,issues:[]},{...zh},{}),false);
+      }
+      job.reviewOnly=result!=="empty";
+      job.declined=result==="reject";
+    };
+    const revision=S.recompile({...ctx,session:thread},message.study,"只改第 4 页");
+    await revision.done;
+    assert.equal(message.study.goal,"revise");
+    assert.equal(message.study.waitingReason,"unchanged");
+    assert.equal(message.study.status,"等待处理");
+    assert.equal(message.study.stage,"repair");
+    assert.equal(message.study.repairDecision.executed,true);
+    assert.equal(message.study.repairDecision.outcome,result==="inspect"?"inspected":result==="reject"?"rejected":"unchanged");
+    assert.equal(message.study.revisions.length,1);
+    assert.equal(S.revisions.adopted(message.study).edition,first.edition);
+    assert.equal(attachments.length,1);
+    assert.equal(calls.filter(c=>c==="translate").length,1);
+    const run=S.plans.get(thread,message).runs.at(-1);
+    assert.equal(run.goal,"revise");
+    assert.equal(run.base,first.edition);
+    assert.equal(run.instruction,"只改第 4 页");
+    assert.equal(run.attempts.at(-1).state,"waiting");
+    const end=S.retryStudy(ctx,thread,message,"repair",{resume:true,skip:true});
+    await end.done;
+    assert.equal(end.error,undefined);
+    assert.equal(message.study.result,first.result);
+    assert.equal(attachments.length,1);
+    assert.equal(run.attempts.at(-1).state,"waiting");
+  }
+});
+
+test("R3 emits seven real attempt receipts, a report-only replay does not compile, republish or run repair",async()=>{
+  const {S,ctx,opts,state,calls,attachments}=fixture();
+  state.disconnect=false;
+  const first=S.startStudy(ctx,"full",opts),{thread,message}=first;
+  await first.done;
+  const p=S.plans.get(thread,message);
+  const phases=["acquire","source","translate","compile","review","repair","publish"];
+  const run=p.runs.at(-1);
+  assert.deepEqual(run.attempts.map(a=>a.phaseId),phases);
+  for(const [i,row] of run.attempts.entries()){
+    assert.equal(row.attemptId,run.id+"/"+phases[i]);
+    assert.equal(row.state,"done");
+    assert.equal(row.runId,run.id);
+  }
+  assert.equal(run.attempts[3].inputRef,run.attempts[2].outputRef);
+  assert.equal(run.attempts[4].inputRef,run.attempts[3].outputRef);
+  assert.equal(run.attempts[6].outputRef,attachments[0].key);
+  calls.length=0;
+  const replay=S.retryStudy(ctx,thread,message,"review");
+  await replay.done;
+  assert.equal(replay.error,undefined);
+  assert.equal(message.study.goal,"inspect");
+  assert.equal(message.study.inspection.edition,run.attempts[3].outputRef);
+  assert.deepEqual(calls,[]);
+  assert.equal(attachments.length,1);
+  assert.equal(message.study.revisions.length,1);
+  assert.equal(message.study.result,attachments[0].key);
+  assert.equal(message.study.status,"已完成");
+  assert.deepEqual(p.runs.at(-1).attempts.map(a=>[a.phaseId,a.state]),[["review","done"],["repair","skipped"],["publish","skipped"]]);
+});
+
+test("R3 manual prerequisites block compilation and a dependent tool runs once per requested attempt",async()=>{
+  const {S,ctx,opts,state,calls}=fixture();
+  state.disconnect=false;
+  let confirm;
+  const ready=new Promise(resolve=>{confirm=resolve;});
+  S.templates={active:()=>false,async perform(run,phase){
+    assert.equal(phase.id,"lookup");
+    calls.push("lookup");
+    return "found";
+  }};
+  const first=S.startStudy({...ctx,planOverlay:{phases:[
+    {id:"lookup",title:"读取附件",executor:"tool",tool:"read",anchor:"compile",dependsOn:["translate"]},
+    {id:"confirm",title:"确认编译",executor:"user",anchor:"compile",dependsOn:["lookup"]}
+  ]}},"full",opts),{thread,message}=first;
+  const p=S.plans.get(thread,message);
+  const original=first.update;
+  first.update=function(...args){
+    if(p.phases.find(q=>q.id==="confirm").state==="waiting")confirm();
+    return original.apply(this,args);
+  };
+  await Promise.race([ready,first.done.then(()=>assert.fail(first.error || "compiled before confirmation"))]);
+  assert.equal(calls.filter(c=>c==="lookup").length,1);
+  assert.equal(calls.includes("compile"),false);
+  S.plans.edit(thread,message,p.version,{id:"confirm",action:"complete",reason:"OK"});
+  await first.done;
+  assert.equal(first.error,undefined);
+  assert.equal(calls.filter(c=>c==="lookup").length,1);
+  await S.retryStudy(ctx,thread,message,"compile").done;
+  assert.equal(calls.filter(c=>c==="lookup").length,1);
+});
