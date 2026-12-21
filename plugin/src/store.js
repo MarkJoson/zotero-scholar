@@ -133,7 +133,7 @@
     const changes={drafts:[...drafts.values()],sessions:[],messages:[],plans:[],tasks:[],research:{}};
     for(const [session,items] of changedSessions){
       const {messages}=session;
-      const header=exportSession({...session,messages:[]});
+      const header=exportSession({...session,messages:[]},true);
       changes.sessions.push({...header,messages});
       for(const msg of items){
         const index=messages.indexOf(msg);
@@ -399,6 +399,8 @@
       messages: messages,
       ...(raw.historyOffset>0?{historyOffset:raw.historyOffset}:{}),
       ...(usage && Object.keys(usage).length?{usage}:{}),
+      ...(Array.isArray(raw.documentQueue)?{documentQueue:raw.documentQueue}:{}),
+      ...(isPlainObject(raw.documentPlan)?{documentPlan:raw.documentPlan}:{}),
       ...(raw.papers?.length?{papers:S.papers.normalize(raw.papers)}:{}),
       archived: archived,
       status: status,
@@ -483,6 +485,8 @@
       }) : session.messages, 0, []),
       ...(accounting && session.usage?{usage:accounting.normalize(session.usage)}:{}),
       ...(session.papers?.length?{papers:S.papers.normalize(session.papers)}:{}),
+      ...(persist && session.documentQueue?.length?{documentQueue:sanitizeValue(session.documentQueue,0,[])}:{}),
+      ...(persist && session.documentPlan?{documentPlan:sanitizeValue(session.documentPlan,0,[])}:{}),
       archived: session.archived,
       status: session.status,
       draft: session.draft,

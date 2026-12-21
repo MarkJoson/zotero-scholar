@@ -46,6 +46,10 @@
       expect(report.report && info.revisions.length===1,"inspection did not create another version");
       session.messages.push({role:"user",text:"只修改第 4 页的漏译。"});
       S.store.touch();await S.store.flush();
+      const missing=await S.plans.create({win,key,libraryID:library},session,
+        {template:"paper.margin",instructions:"只看选段",target:{scope:"selected"}},{selected:[]});
+      expect(missing.pending && !missing.job,"missing selection did not trigger a full PDF request");
+      await S.store.flush();
       await IOUtils.writeUTF8(path("checkpoint"),JSON.stringify({library,key,parent:paper.key,folder:group.id,
         job:info.id,annotation:mark.key,first:pdf.key}));
     }else{
@@ -54,6 +58,8 @@
       const {session,message}=S.store.taskEntry(job,key),info=message.study;
       const ctx={win,key,libraryID:library};
       expect(paper.getCollections().includes(folder) && session.messages.at(-1).text.includes("第 4 页"),"recover request and collection");
+      expect(session.documentPlan?.instructions==="只看选段","pending choice preserved through SQLite restart");
+      S.documentWork.dismiss(session,session.documentPlan);
       const v1=S.revisions.adopted(info);
       expect(v1.result===first && info.revisions.length===1,"restart with V1");
       info.baseEdition=v1.edition;
@@ -68,6 +74,84 @@
       const mark=Zotero.Items.getByLibraryAndKey(library,annotation);
       expect(mark.parentID===pdf.id && !mark.deleted && mark.annotationComment==="请核对指令重标记" &&
         paper.getAttachments().length===2,"V1 annotation and both attachments preserved");
+      // 3.1: from the library translation conversation, without opening a PDF,
+      // both entry points submit one margin task for the adopted V2 while the
+      // library has another article selected. Generate only two sample notes.
+      const originalConfig=S.config,originalGenerate=S.agentRuntime.run;
+      let generations=0,samples=0;
+      try{
+        S.config=()=>({baseURL:"local://mock",model:"local-margin"});
+        S.agentRuntime.run=async ({messages})=>{
+          generations++;
+          const rows=JSON.parse(messages[1].content),notes=new Map();
+          const textRows=rows.filter(r=>typeof r.text==="string" && r.text.trim().length>=8);
+          for(const row of textRows.length>=2?textRows:rows){
+            if(samples>=2)break;
+            notes.set(row.id,"段落摘要样例"+(++samples));
+          }
+          return JSON.stringify(rows.map(({id})=>({id,text:notes.get(id) || ""})));
+        };
+        const other=new Zotero.Item("preprint");
+        other.setField("title","另一篇文献");await other.saveTx();
+        const selected=[{key:other.key,title:other.getField("title")}];
+        const libCtx={win,key,libraryID:library,selected};
+        const scope={ctx:libCtx,session,selected};
+        const turn=S.agents.bindTools("reader"),request="给这篇文章每个正文段落加一句中文摘要";
+        const marginReceipt=await turn.invoke("margin_start",scope,{scope:"all",instruction:request});
+        const createReceipt=await turn.invoke("task_create",scope,{template:"paper.margin",target:{scope:"all"},instructions:request});
+        expect(marginReceipt.job && createReceipt.job===marginReceipt.job &&
+          (createReceipt.reused || createReceipt.operationId===marginReceipt.operationId),"both tools submit one margin task");
+        if(marginReceipt.done)await marginReceipt.done;
+        const margins=session.messages.filter(m=>m.study?.kind==="margin");
+        expect(margins.length===1,"one margin task in translation session");
+        const marginMessage=margins[0],marginJob=S.studyJob(marginMessage);
+        expect(marginJob,"margin job available");
+        await marginJob.done;
+        expect(!marginJob.error && marginMessage.study.round===1 && generations>0,"margin preview generated once: "+(marginJob.error || ""));
+        expect(marginJob.target?.key===second.result && marginJob.target.key!==first &&
+          marginJob.target.parentID===paper.id && marginJob.target.libraryID===library,"margin bound to adopted V2");
+        expect(marginJob.margin?.rows.length>0 && marginJob.margin.rows.every(r=>r.id && r.text && r.rects?.length),"real PDF paragraphs extracted");
+        expect(marginJob.cards?.length>0 && marginJob.cards.length<=2 &&
+          marginJob.cards.every(c=>c.options.comment),"small sample preview generated");
+        const v2pdf=Zotero.Items.getByLibraryAndKey(library,second.result);
+        const v1Before=pdf.getAnnotations().filter(a=>!a.deleted).length;
+        const v2Before=v2pdf.getAnnotations().filter(a=>!a.deleted).length;
+        const count=marginJob.cards.length;
+        await S.revisions.publish(ctx,session,message,v1,undefined,true);
+        await S.changeMarks(marginJob,false);
+        expect(marginJob.error && !marginJob.cards.some(c=>c.item),"changing the adopted version preserves the original preview");
+        S.tasks.keepVersion(marginMessage);
+        await S.changeMarks(marginJob,false);
+        expect(!marginJob.error && /^已写入/.test(marginJob.receipt) && marginJob.cards.every(c=>c.item),"margin notes written to V2: "+(marginJob.error || marginJob.receipt));
+        expect(v2pdf.getAnnotations().filter(a=>!a.deleted).length===v2Before+count &&
+          pdf.getAnnotations().filter(a=>!a.deleted).length===v1Before,"only V2 received new annotations");
+        const writtenOriginal=Zotero.Items.getByLibraryAndKey(library,annotation);
+        expect(writtenOriginal && !writtenOriginal.deleted && writtenOriginal.parentID===pdf.id &&
+          writtenOriginal.annotationComment==="请核对指令重标记","original V1 annotation retained after write");
+        await S.changeMarks(marginJob,true);
+        expect(!marginJob.error && /^已撤销/.test(marginJob.receipt) && marginJob.cards.every(c=>!c.item),"margin notes undone: "+(marginJob.error || marginJob.receipt));
+        expect(v2pdf.getAnnotations().filter(a=>!a.deleted).length===v2Before &&
+          pdf.getAnnotations().filter(a=>!a.deleted).length===v1Before,"V2 restored after undo");
+        const kept=Zotero.Items.getByLibraryAndKey(library,annotation);
+        expect(kept && !kept.deleted && kept.parentID===pdf.id &&
+          kept.annotationComment==="请核对指令重标记","original V1 annotation retained after undo");
+        S.tasks.discard(session,marginMessage);
+        samples=0;
+        const range=await turn.invoke("margin_start",scope,{requestId:"pages",scope:"range",version:2,pageFrom:3,pageTo:8});
+        const entry=S.store.taskEntry(range.job),preview=S.studyJob(entry.message);
+        await preview.done;
+        const pages=new Set(preview.margin?.rows.map(r=>r.pageIndex));
+        expect(!preview.error && preview.target.key===second.result && Math.min(...pages)===2 && Math.max(...pages)===7,
+          "explicit version, pages 3 to 8 only "+(preview.error || ""));
+        await S.revisions.publish(ctx,session,message,v2,undefined,true);
+        expect((await turn.invoke("margin_start",scope,{requestId:"pages",scope:"range",version:2,pageFrom:3,pageTo:8})).reused,
+          "repeating an accepted request replays its original receipt");
+        S.tasks.discard(session,entry.message);
+        S.store.touch();await S.store.flush();
+      }finally{
+        S.config=originalConfig;
+        S.agentRuntime.run=originalGenerate;
+      }
       expect(S.store.detach(key,session,[message]),"delete conversation only");
       S.store.touch();await S.store.flush();
       const entry=S.store.taskEntry(job,key);

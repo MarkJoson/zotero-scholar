@@ -53,6 +53,8 @@ import installTasks from "./src/tasks.js"
 import installPlans from "./src/plans.js"
 import installTemplates from "./src/templates.js"
 import installTemplateUi from "./src/template-ui.js"
+import installDocumentWork from "./src/document-work.js"
+import installDocuments from "./src/documents.js"
 import installPlanTools from "./src/plan-tools.js"
 import installExport from "./src/export.js"
 import installTaskResults from "./src/task-results.js"
@@ -126,6 +128,8 @@ export function compose(instance) {
   installPlans(instance)
   installTemplates(instance)
   installTemplateUi(instance)
+  installDocuments(instance)
+  installDocumentWork(instance)
   installPlanTools(instance)
   installExport(instance)
   installTaskResults(instance)

@@ -134,14 +134,18 @@
     let room;
     if (session.remoteId) {
       const existing=(await get("/api/session/"+session.remoteId)).data;
-      // Never broaden an old remote session in place. Only migrate a known
-      // Scholar tool subset with an unchanged default-deny rule.
+      // Rebind a known Scholar tool set in a fresh room when upgrading
+      // or switching surfaces. Never mutate permissions in place.
       const old=existing?.permissions;
       const matches=(p,r)=>r && Object.keys(rule).every(k=>p?.[k]===r[k]);
       if(research && existing?.id===session.remoteId && Array.isArray(old) &&
-          old.length>0 && old.length<rules.length && matches(old[0],rule) &&
+          old.length>0 && matches(old[0],rule) &&
+          (old.length!==rules.length || old.some((p,i)=>!matches(p,rules[i]))) &&
           new Set(old.map(p=>p?.action)).size===old.length &&
-          old.slice(1).every(p=>rules.slice(1).some(r=>matches(p,r)))){
+          old.slice(1).every(p=>rules.slice(1).some(r=>matches(p,r)) ||
+            (["scholar_focus","scholar_open_focus"].includes(p.action) &&
+              rules.some(r=>["scholar_focus","scholar_open_focus"].includes(r.action)) &&
+              matches(p,{action:p.action,resource:"*",effect:"allow"})))){
         if(existing.time?.busy > (existing.time?.idle || 0))throw new Error("旧会话仍在运行，请稍后重试。");
         onPhase?.("接续旧版会话");
         return v2Prompt({get,post,session:{...session,remoteId:null},model,signal,onRemote,onPhase,onProgress,

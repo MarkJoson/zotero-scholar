@@ -229,7 +229,9 @@ function runCommand(ctx,session,command,arg,text,keepDraft,message){
 // Persist a short public receipt, never entire PDF contents, raw tool arguments or credentials.
 S.describeToolResult=(name,r={})=>{
   if(r.error)return String(r.error).slice(0,360);
-  const detail=[r.arxiv,r.paperKey,r.collection,r.originalAttached?"英文 PDF 已入库":"",
+  if(r.pending && r.message)return r.message;
+  const scope=r.scope==="range"?"第 "+r.pageFrom+"–"+r.pageTo+" 页":{all:"全文",page:"当前页",selected:"选段"}[r.scope];
+  const detail=[r.document?.title,r.document?.label,scope,r.arxiv,r.paperKey,r.collection,r.originalAttached?"英文 PDF 已入库":"",
     r.background?"后台任务已提交":r.status,r.phase,r.job].filter(Boolean);
   if(r.failure)detail.push(r.failure);
   if(r.plugin)detail.push("Scholar "+r.plugin,"Zotero "+r.zotero,"最近 "+r.recentFailures.length+" 次工具失败");

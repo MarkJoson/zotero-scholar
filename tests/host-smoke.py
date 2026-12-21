@@ -261,6 +261,10 @@ class Model(BaseHTTPRequestHandler):
             repair="Scholar · 修复排版" in str(user)
             migration="Scholar · 迁移 Agent。" in str(user)
             margin="Scholar · 旁注 Agent。" in str(user)
+            # Each turn advertises exactly one focus action for the current surface.
+            if not (source or margin or migration or repair):
+                assert ("scholar_focus" in tools) != ("scholar_open_focus" in tools), tools
+                tools=sorted("scholar_focus" if t=="scholar_open_focus" else t for t in tools)
             assert tools == (["scholar_bash","scholar_project"] if source else ["scholar_margin_propose","scholar_margin_read"] if margin else ["scholar_migration_list","scholar_migration_propose","scholar_migration_read","scholar_migration_search"] if migration else ["scholar_bash","scholar_project","scholar_repair_apply","scholar_repair_decide","scholar_repair_read","scholar_repair_report","scholar_translation_draft","scholar_translation_read"] if repair else ["scholar_arxiv_import","scholar_bash","scholar_batches","scholar_catalog","scholar_evidence","scholar_focus","scholar_grep","scholar_host_command","scholar_ls","scholar_margin_start","scholar_memory","scholar_migration_preview","scholar_plan","scholar_project","scholar_propose_comment","scholar_propose_note","scholar_read","scholar_repair_start","scholar_research_notes","scholar_revision","scholar_task_continue","scholar_task_control","scholar_task_create","scholar_task_read","scholar_template","scholar_translation_draft","scholar_translation_read","scholar_translation_start","scholar_watch"]), tools
             messages=body["messages"]
             last=max(i for i,m in enumerate(messages) if m["role"]=="user")

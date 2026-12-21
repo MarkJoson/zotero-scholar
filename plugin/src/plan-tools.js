@@ -2,9 +2,11 @@
 "use strict";
 const pending=new S.core.Operations(),string={type:"string"};
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
-const launch={name:"task_create",description:"按模板提交任务一次。paper.translate 可传 arxiv 或 paperKey，paper.migrate 指定 source 和 target 附件键，paper.margin 传 scope，library.organize 以 kind=tag 或 folder 生成预览。自定义模板先查 plan templates。操作与 UI 共用，不重复调用专项工具。",
+const documentKeys={attachmentKey:string,paperKey:string,job:string,version:{type:"integer",minimum:1},original:{type:"boolean"}};
+const pages={pageFrom:{type:"integer",minimum:1},pageTo:{type:"integer",minimum:1}};
+const launch={name:"task_create",description:"按模板提交任务一次。paper.translate 可传 arxiv 或 paperKey，paper.migrate 指定 source 和 target 附件键，paper.margin 支持 all、range、page、selected，可传 job 和 version 或 attachmentKey，指定页用 pageFrom/pageTo，library.organize 以 kind=tag 或 folder 生成预览。自定义模板先查 plan templates。操作与 UI 共用，不重复调用专项工具。",
   inputSchema:object({template:string,instructions:string,requestId:string,version:{type:"integer"},
-    target:object({paperKey:string,arxiv:string,source:string,target:string,scope:string,taskId:string,kind:string,value:string})},["template"])};
+    target:object({...documentKeys,...pages,arxiv:string,source:string,target:string,scope:string,taskId:string,kind:string,value:string})},["template"])};
 const planTool={name:"plan",description:"查模板 templates，或按 job 查任务 get、events。修改计划需用返回的 version。add 增加用户、工具或 Agent 步骤，complete 以 reason 提交判断依据。用户确认与工具回执由实际操作提供。自定义任务用 task_control resume 继续，内置任务已结束时用 task_control runExtra 执行新增步骤。",
   inputSchema:object({action:{type:"string",enum:["templates","get","events","add","move","update","skip","remove","complete","reopen"]},
     job:string,version:{type:"integer"},id:string,title:string,reason:string,instruction:string,after:string,parentId:string,
@@ -30,11 +32,30 @@ function bind(ctx,session,args,scope={}){
     collection:template==="paper.translate"?read("collection",()=>S.selectedCollection?.(ctx.win)):null});
   const taskId=raw.scope==="resume"?(scope.message || latest(session,template==="paper.margin"?"margin":"migration"))?.study.id:undefined;
   const customTarget=custom && S.templates.capture(ctx,session,raw,reading.selected);
-  const bound=S.core.bindRequest(template,{...reading,taskId,customTarget},copy(args));
+  const request=copy(args);
+  let resolution;
+  if(template==="paper.margin" && raw.scope!=="resume" && S.documents){
+    const target=request.target ||= {};
+    if(target.pageFrom!=null || target.pageTo!=null){
+      target.scope="range";
+      target.pageTo ??= target.pageFrom;
+    }else target.scope ||= "all";
+    resolution=S.documents.resolve(ctx,session,target,reading);
+
+  }
+  const bound=S.core.bindRequest(template,{...reading,taskId,customTarget},request);
+  // Keep display fields and mutable choice lists out of the operation fingerprint.
+  if(resolution){
+    if(resolution.kind==="ready"){
+      bound.target.attachmentKey=resolution.ref.attachmentKey;
+      const {edition,taskId,followAdopted}=resolution.ref;
+      Object.assign(bound.target,{edition,sourceTask:taskId,followAdopted});
+    }else bound.target.request=request.target;
+  }
   const saved=custom && S.templates.list().find(t=>t.id===template);
   const host={...ctx,memoryKeys:scope.onContextInput?.keys?.slice(),memoryCollection:scope.collection};
   const origin=scope.origin ?? session.id;
-  return {host,session,scope,reading,saved,bound,requestId,origin};
+  return {host,session,scope,reading,saved,bound,requestId,origin,resolution,request};
 }
 function organize(ctx,session,{target,params},reading){
   if(!["tag","folder"].includes(params.kind))throw Error("请选择添加标签或加入分类。");
@@ -72,6 +93,12 @@ async function stage(input,operation){
     S.tasks.enqueue({ctx,session,message},params.instructions);
     return;
   }
+  const document=input.resolution?.ref;
+  if(document){
+    const source=S.documents.open(document);
+    if(source.item.key!==ctx.item?.key)Object.assign(ctx,{reader:null,selection:null});
+    Object.assign(ctx,source);
+  }
   if(target.attachmentKey && target.attachmentKey!==ctx.item?.key)throw Error("请回到原附件提交任务。");
   if(scope.panel && kind==="paper.translate"){
     const {mode,repair,ocr,choice,instructions}=params;
@@ -79,7 +106,7 @@ async function stage(input,operation){
     Object.assign(operation.value,{taskId:job.id,translationSession:job.owner});
     return;
   }
-  const args={...target,...params,instruction:params.instructions};
+  const args={...target,...params,...(document?{document}:{}),instruction:params.instructions};
   const result=await S.agents.delegate(tools[kind],{...scope,ctx,session,selected:reading.selected,
     source:reading.source,page:reading.page,collection:reading.collection},args);
   if(result.error)throw Error(result.error);
@@ -87,7 +114,7 @@ async function stage(input,operation){
   operation.value.taskId=result.job;
   if(result.translationSession)operation.value.translationSession=result.translationSession;
 }
-function replay(ctx,session,receipt,operation){
+function replay(ctx,session,{marginIntent,...receipt},operation){
   if(receipt.proposalId){
     const proposal=session.messages.find(m=>m.proposal?.id===receipt.proposalId)?.proposal;
     if(!proposal)return {...receipt,status:"原提案已移除",error:"原提案已移除。"};
@@ -98,22 +125,65 @@ function replay(ctx,session,receipt,operation){
   const message=owner?.messages.find(m=>m.study?.id===receipt.taskId && !m.study.forkOwner);
   if(!message)return {...receipt,status:"任务已移除",error:"原任务已移除。"};
   const info=message.study,live=S.studyJob?.(message),queued=info.pendingCommands?.some(c=>c.id===receipt.operationId);
-  return {...operation?.result,...receipt,job:receipt.taskId,agent:message.agent,background:true,
+  const document=info.document?{document:info.document,scope:info.scope,pageFrom:info.pageFrom,pageTo:info.pageTo}:{};
+  return {...operation?.result,...receipt,...document,job:receipt.taskId,agent:message.agent,background:true,
     status:queued?"排队中":info.status,done:operation?.done || live?.done};
+}
+function prompt(ctx,session,plan){
+  const {resolution}=plan;
+  S.documentWork.present(ctx,session,plan);
+  const status=plan.action==="focus"?"等待打开文献":
+    resolution.kind==="waiting"?"等待译稿入库":resolution.kind==="choose"?"等待选择文献":"等待补充信息";
+  return {pending:true,status,message:resolution.message || status,candidates:resolution.candidates,
+    upstream:resolution.job,requestId:plan.requestId};
 }
 async function submit(input,requestId=input.requestId || Zotero.Utilities.randomString(18)){
   const {host:ctx,session,bound,origin}=input;
   if(session.archived)throw Error("请先恢复会话。");
+  // Retry an accepted request against its original receipt, even when a
+  // different edition is now adopted. A new request still resolves afresh.
+  let intent;
+  if(input.resolution){
+    const {target}=input.request;
+    const signature=S.core.signature({library:bound.target.library,target,params:bound.params,
+      selection:bound.target.selection,pageIndex:bound.target.pageIndex});
+    intent=await S.studyAPI.fingerprint(ctx.win,signature);
+    const prior=S.store.operation("operation/"+S.core.signature([origin,requestId]))?.value;
+    if(prior?.marginIntent){
+      if(prior.marginIntent!==intent)throw Error("请求编号已用于不同的旁注，请使用新编号。");
+      return replay(ctx,session,{...prior,reused:true});
+    }
+  }
+  if(input.resolution && input.resolution.kind!=="ready"){
+    const {resolution,request}=input,{scope,pageFrom,pageTo}=request.target;
+    return prompt(ctx,session,{action:"margin",requestId,resolution,scope,pageFrom,pageTo,
+      instructions:request.instructions,request:request.target,library:input.reading.libraryID});
+  }
   let operation;
   const receipt=await pending.submit({origin,requestId,...bound},{
     store:S.store,digest:text=>S.studyAPI.fingerprint(ctx.win,text),
     async prepare(operationId){
-      operation={value:{operationId}};
+      operation={value:{operationId,...(intent?{marginIntent:intent}:{})}};
       await stage(input,operation);
+      if(input.scope.waiting){
+        const apply=operation.apply;
+        operation.apply=()=>{
+          if(!S.documentWork.active(session,input.scope.waiting))throw Error("已取消等待。");
+          apply();
+        };
+      }
       return operation;
     }
   });
-  return replay(ctx,session,receipt,operation);
+  const result=replay(ctx,session,receipt,operation);
+  const plan=result.document && session.documentPlan && S.documentWork.items(session).find(p=>p.action==="margin" &&
+    (p.requestId===requestId || p.resolution.kind==="choose" && p.resolution.candidates.some(c=>c.attachmentKey===result.document.attachmentKey)));
+  if(plan){
+    S.documentWork.dismiss(session,plan);
+    S.store.touch({session});
+    S.conversations?.publish(ctx.key);
+  }
+  return result;
 }
 function create(ctx,session,args,scope={}){
   return submit(bind(ctx,session,args,scope));
@@ -157,7 +227,14 @@ function inspect(scope,{job,action,version,since=0,...args}){
 }
 if(S.templates)S.templates.create=create;
 Object.assign(S.plans,{create,bindTool,submitTool:async(input,id)=>publicReceipt(await submit(input,id))});
-Object.assign(S.toolLabels,{plan:"查看与调整计划",task_create:"创建任务"});
+const openFocus={name:"open_focus",description:"用户明确要求进入专注阅读时，提供打开对应 PDF 的入口。生成旁注请直接用 margin_start，无需打开文献。",inputSchema:object(documentKeys)};
+S.agents.register({id:"openFocus",label:"进入专注阅读",tools:[openFocus],actions:{
+  open_focus({ctx,session,focusScope},args){
+    const resolution=S.documents.resolve(ctx,session,args,focusScope?.libraryID?focusScope:undefined);
+    return prompt(ctx,session,{action:"focus",resolution,requestId:Zotero.Utilities.randomString(18)});
+  }
+}});
+Object.assign(S.toolLabels,{open_focus:"进入专注阅读",plan:"查看与调整计划",task_create:"创建任务"});
 S.agents.register({id:"planner",label:"任务计划",tools:[planTool,launch],once:{task_create:true},actions:{
   plan:inspect,async task_create(scope,args){return publicReceipt(await create(scope.ctx,scope.session,args,scope));}
 }});

@@ -63,7 +63,8 @@ test("reader files, catalogue and note previews share the registry but no turn-l
   const turns=[1,2].map(libraryID=>{
     const proposals=[];
     const turn=S.researchTurn({libraryID},null,[],null,()=>{},p=>proposals.push(p),{messages:[]});
-    assert.deepEqual(turn.tools,S.agents.tools());
+    assert.deepEqual(turn.tools,S.agents.tools().filter(t=>t.name!=="focus"));
+    assert.ok(turn.tools.some(t=>t.name==="open_focus"));
     return {invoke:(name,args)=>turn.invoke(name,args,signal),proposals};
   });
   S.catalogCommand=()=>({action:"统计"});

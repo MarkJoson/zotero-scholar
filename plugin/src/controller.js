@@ -239,7 +239,7 @@
           if(phase){event.summary=phase;onPhase(phase);}
           else{
             event.status=S.events?.toolStatus(result) || (result?.error?"error":"completed");
-            if(name==="translation_start" && result?.translationSession && result.translationSession!==session.id)
+            if(result?.translationSession && result.translationSession!==session.id)
               Object.assign(event,{translationSession:result.translationSession,job:result.job});
             event.summary=S.describeToolResult(name,result);
           }
@@ -469,7 +469,7 @@
             return ctx.study.reveal(task.study.id);
           }
           if(value==="迁移")return ctx.study.configure("migration");
-          if(value==="旁注" && ctx.item)return ctx.study.configure("margin");
+          if(value==="旁注")return ctx.study.configure("margin");
           if(value==="翻译"){
             if(ctx.item)return ctx.study.configure("full");
             const selected=S.targets(ctx);

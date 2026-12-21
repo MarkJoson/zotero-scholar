@@ -226,11 +226,13 @@
     S.columns.start();
     S.batches?.start();
     S.watch?.start();
+    S.documentWork?.start();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.registerEventListener(name,fn,S.id);
     for (const win of Zotero.getMainWindows()) S.addWindow(win);
   };
   S.stop = () => {
     S.columns.stop();
+    S.documentWork?.stop();
     S.batches?.stop();
     S.watch?.stop();
     S.stopStudy?.();

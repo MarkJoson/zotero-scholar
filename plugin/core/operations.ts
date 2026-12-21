@@ -10,7 +10,7 @@ export function signature(input: unknown): string {
 
 interface Target {
   paperKey?:string, arxiv?:string, source?:string, target?:string, taskId?:string,
-  scope?:string, kind?:string, value?:string, attachmentKey?:string,
+  scope?:string, pageFrom?:number, pageTo?:number, kind?:string, value?:string, attachmentKey?:string,
   addOriginal?:boolean, refresh?:boolean, choice?:string, mode?:string, ocr?:boolean, repair?:boolean
 }
 interface Args {
@@ -42,7 +42,8 @@ export function bindRequest(kind:string, scope:Scope, args:Args) {
     const pageIndex=source?.pageIndex ?? (raw.scope==="page" && scope.page ? scope.page-1 : undefined)
     const selection=source && {text:source.text,pageIndex,attachmentKey,paragraphId:source.paragraphId,
       start:source.start,end:source.end,rects:source.rects}
-    return {kind,target:{library,attachmentKey,scope:raw.scope,pageIndex,selection},params:{...params,choice:raw.choice}}
+    const range=raw.scope==="range"?{pageFrom:raw.pageFrom,pageTo:raw.pageTo}:{}
+    return {kind,target:{library,attachmentKey,scope:raw.scope,pageIndex,selection,...range},params:{...params,choice:raw.choice}}
   }
   if(kind==="paper.translate"){
     if(raw.mode)return {kind,target:{library,paperKey:raw.paperKey,arxiv:raw.arxiv,attachmentKey:scope.attachmentKey},
