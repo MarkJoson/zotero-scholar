@@ -27,7 +27,8 @@ function dismiss(session,plan){
   if(key)follow(key,session);
 }
 function present(ctx,session,plan){
-  const existing=items(session).find(p=>p.requestId===plan.requestId);
+  const existing=items(session).find(p=>p.requestId===plan.requestId &&
+    S.core.signature(p.origin ?? session.id)===S.core.signature(plan.origin ?? session.id));
   if(existing)return existing;
   if(session.documentPlan)(session.documentQueue ||= []).push(session.documentPlan);
   session.documentPlan=plan;
@@ -47,7 +48,8 @@ function fail(key,session,plan,message){
 async function advance(key,session,plan){
   const job=plan.resolution.job;
   if(!job || plan.resolution.kind!=="waiting" || running.has(plan) || !watching.has(session))return;
-  if(session.archived || !S.store.liveProject(key)?.sessions.includes(session)){
+  if(session.archived)return;
+  if(!S.store.liveProject(key)?.sessions.includes(session)){
     watching.delete(session);
     return;
   }
@@ -56,8 +58,9 @@ async function advance(key,session,plan){
   running.add(plan);
   try{
     const info=upstream?.study;
-    if(!info || info.failed || info.state==="cancelled")
-      return fail(key,session,plan,"上游翻译已停止、失败或移除，未开始后续操作。");
+    if(!info || info.state==="cancelled")
+      return fail(key,session,plan,"上游翻译已停止或移除，未开始后续操作。");
+    if(info.failed)return; // Wait for a retry on this exact upstream task.
     const ctx={key,libraryID:info.library,win:Zotero.getMainWindow()};
     const target={...plan.request,job};
     const res=S.documents.resolve(ctx,session,target,{libraryID:info.library,selected:[]});
@@ -69,11 +72,31 @@ async function advance(key,session,plan){
       return;
     }
     const result=await S.plans.create(ctx,session,{template:"paper.margin",requestId:plan.requestId,
-      target,instructions:plan.instructions},{selected:[],waiting:plan});
+      target,instructions:plan.instructions},{selected:[],waiting:plan,origin:plan.origin});
     if(result.error)fail(key,session,plan,result.error);
   }catch(e){
     fail(key,session,plan,e.message);
   }finally{running.delete(plan);}
+}
+// Persist the dependency in the same commit as the translation. Dispatch
+// takes place only after that commit, including when a request is replayed.
+function afterTranslation(ctx,operation,instructions){
+  const {apply,rollback,dispatch,job}=operation;
+  const session=job.thread;
+  const plan={action:"margin",scope:"all",library:job.ctx.parent.libraryID,
+    request:{scope:"all",job:job.id},instructions,requestId:"after/"+job.id,
+    resolution:{kind:"waiting",message:"译稿入库后将自动生成全文旁注。",candidates:[],job:job.id}};
+  operation.value.scheduled="margin";
+  operation.apply=()=>{
+    apply();
+    if(session.documentPlan)(session.documentQueue ||= []).push(session.documentPlan);
+    session.documentPlan=plan;
+  };
+  operation.rollback=()=>{dismiss(session,plan);rollback();};
+  operation.dispatch=()=>{
+    follow(ctx.key,session);
+    dispatch();
+  };
 }
 function onCommit(change){
   for(const [session,key] of watching){
@@ -91,5 +114,5 @@ function start(){
 function stop(){
   unsubscribe?.();unsubscribe=undefined;watching.clear();
 }
-S.documentWork={present,dismiss,start,stop,items,active:(session,plan)=>watching.has(session) && items(session).includes(plan)};
+S.documentWork={afterTranslation,present,dismiss,start,stop,items,active:(session,plan)=>watching.has(session) && items(session).includes(plan)};
 })(Scholar);

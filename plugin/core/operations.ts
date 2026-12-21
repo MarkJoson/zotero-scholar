@@ -11,7 +11,7 @@ export function signature(input: unknown): string {
 interface Target {
   paperKey?:string, arxiv?:string, source?:string, target?:string, taskId?:string,
   scope?:string, pageFrom?:number, pageTo?:number, kind?:string, value?:string, attachmentKey?:string,
-  addOriginal?:boolean, refresh?:boolean, choice?:string, mode?:string, ocr?:boolean, repair?:boolean
+  margin?:boolean, marginInstruction?:string, addOriginal?:boolean, refresh?:boolean, choice?:string, mode?:string, ocr?:boolean, repair?:boolean
 }
 interface Args {
   target?:Target, instructions?:string, version?:number, overlay?:unknown,
@@ -46,12 +46,13 @@ export function bindRequest(kind:string, scope:Scope, args:Args) {
     return {kind,target:{library,attachmentKey,scope:raw.scope,pageIndex,selection,...range},params:{...params,choice:raw.choice}}
   }
   if(kind==="paper.translate"){
+    const after=raw.margin===true?{margin:true,marginInstruction:raw.marginInstruction}:{}
     if(raw.mode)return {kind,target:{library,paperKey:raw.paperKey,arxiv:raw.arxiv,attachmentKey:scope.attachmentKey},
-      params:{...params,mode:raw.mode,repair:raw.repair,ocr:raw.ocr,choice:raw.choice}}
+      params:{...params,...after,mode:raw.mode,repair:raw.repair,ocr:raw.ocr,choice:raw.choice}}
     const paperKey=raw.paperKey || (!raw.arxiv && keys.length===1 ? keys[0] : undefined)
     return {kind,target:{library,paperKey,arxiv:raw.arxiv,attachmentKey:raw.source==="pdf"?scope.attachmentKey:undefined,
       collection:raw.arxiv || raw.addOriginal ? scope.collection?.key : undefined},
-      params:{...params,source:raw.source ?? "arxiv",addOriginal:!!raw.addOriginal,refresh:!!raw.refresh}}
+      params:{...params,...after,source:raw.source ?? "arxiv",addOriginal:!!raw.addOriginal,refresh:!!raw.refresh}}
   }
   if(kind==="paper.migrate")
     return {kind,target:{library,source:raw.source,target:raw.target,choice:raw.choice},params}

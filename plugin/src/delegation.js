@@ -6,6 +6,7 @@ function getProject(ctx){try{return S.store?.liveProject?.(ctx?.key);}catch{retu
 function snapshot(message,sid){
   const t=message.study,live=S.studyJob(message);
   return {job:t.id,kind:t.kind,agent:message.agent,status:t.status,
+    document:t.kind==="full"?S.documents?.accepted(t)?.ref:t.document,
     phase:t.phase,title:t.title,sessionId:sid,summary:str(t.caption || t.summary || t.activity?.at(-1)?.text),
     error:str(t.error || t.repairError),result:typeof t.result==="string"?t.result:undefined,
     mainChoices:t.main?undefined:t.mainChoices?.slice(0,20).map(path=>str(path,250)),

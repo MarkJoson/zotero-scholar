@@ -146,7 +146,7 @@ function childArgs(tool,target){
     if(target.keys.length!==1)throw Error("请指定一篇需要翻译的文献。");
     return {paperKey:target.keys[0]};
   }
-  if(tool==="paper.margin")return {scope:"all"};
+  if(tool==="paper.margin")return {scope:"all",paperKey:target.keys.length===1?target.keys[0]:undefined};
   if(tool==="paper.migrate")return {source:target.source,target:target.target};
   return {kind:target.kind || "tag",value:target.value};
 }
@@ -164,15 +164,34 @@ function localArgs(phase,selected){
     default:throw Error("当前工具不可用，请更换执行者或跳过本步骤。");
   }
 }
-const findMessage=id=>(S.store.taskOwners?.() || S.store.allSessions()).flatMap(s=>s.messages).find(m=>m.study?.id===id && !m.study.forkOwner);
+const findMessage=id=>S.store.taskEntry?S.store.taskEntry(id)?.message:(S.store.taskOwners?.() || S.store.allSessions()).flatMap(s=>s.messages).find(m=>m.study?.id===id && !m.study.forkOwner);
+function marginInput(session,message,phase,target,ctx){
+  const plan=S.plans.get(session,message),t=message.study;
+  const inputs=S.core.planGraph.inputs(plan.phases,phase.id,"paper.translate");
+  if(inputs.length>1)throw Error("此步骤依赖多个译稿，请在模板中指定一个前置翻译步骤。");
+  if(inputs.length){
+    const source=t.outputs?.[inputs[0]];
+    const job=source?.taskId || t.children?.[inputs[0]];
+    if(!job)throw Error("前置翻译没有交付记录。");
+    const current=S.documents.accepted(findMessage(job)?.study);
+    if(!current || source && (source.edition!==current.ref.edition || source.attachmentKey!==current.pdf.key))
+      throw Error("前置译稿已变动，请先重新核对翻译步骤。");
+    return {scope:"all",job,attachmentKey:current.pdf.key,version:current.ref.version};
+  }
+  if(target.keys.length===1 && ctx.item && target.keys[0]===ctx.parent?.key)
+    return {scope:"all",attachmentKey:ctx.item.key};
+  return childArgs("paper.margin",target);
+}
 async function child(run,phase,target,selected,onContextInput){
   const {ctx,session,message,signal}=run,info=message.study;
   const existing=info.children?.[phase.id];
   if(!existing){
-    if(phase.tool==="paper.margin" && (!ctx.item || target.keys.length!==1 || ctx.parent?.key!==target.keys[0]))
-      throw Error("请打开任务目标的 PDF，再生成全文旁注。");
-    const task=await S.plans.create(ctx,session,{template:phase.tool,overlay:phase.overlay,target:childArgs(phase.tool,target),
-      instructions:[info.instruction,phase.instruction].filter(Boolean).join("\n"),requestId:phase.id},{selected,onContextInput,origin:["template",info.id]});
+    const input=phase.tool==="paper.margin"?marginInput(session,message,phase,target,ctx):childArgs(phase.tool,target);
+    const link={taskId:info.id,phaseId:phase.id};
+    const task=await S.plans.create(ctx,session,{template:phase.tool,overlay:phase.overlay,target:input,
+      instructions:[info.instruction,phase.instruction].filter(Boolean).join("\n"),requestId:JSON.stringify([info.id,phase.id])},
+      {selected,onContextInput,origin:["template",info.id],link});
+    if(task.pending && phase.tool==="paper.margin")return {waiting:true,message:task.message};
     if(task.error)throw Error(task.error);
     if(task.job)(info.children ||= {})[phase.id]=task.job;
     refresh();
@@ -182,6 +201,10 @@ async function child(run,phase,target,selected,onContextInput){
   const linked=findMessage(info.children[phase.id]);
   if(!linked)throw Error("原子任务已移除，请检查子任务记录。");
   const job=S.studyJob(linked);
+  if(phase.tool==="paper.translate"){
+    info.awaitingChild={id:phase.id,job:linked.study.id};
+    refresh();
+  }
   if(job?.done && !signal.aborted){
     let cancel;
     const stopped=new Promise(resolve=>{
@@ -195,6 +218,17 @@ async function child(run,phase,target,selected,onContextInput){
     finally{signal.removeEventListener("abort",cancel);}
   }
   const t=linked.study;
+  if(signal.aborted)return;
+  if(t.kind==="full" && S.documents){
+    const output=S.documents.accepted(t);
+    if(output){
+      (info.outputs ||= {})[phase.id]={...output.ref,round:t.round};
+      delete info.awaitingChild;
+      return t.title+" · "+output.ref.label+" 已入库";
+    }
+    if(t.state==="cancelled")delete info.awaitingChild;
+    return {waiting:true,message:"等待前置翻译交付 · "+(t.error || t.status)};
+  }
   if(t.failed || t.error || !["已完成","待确认"].includes(t.status))
     throw Error("请先处理子任务「"+t.title+"」 · "+(t.error || t.status));
   return t.title+" · "+t.status;
@@ -215,7 +249,7 @@ async function perform(run,p){
     if(p.executor==="tool" && Object.values(native).includes(p.tool)){
       onContextInput?.check();
       const result=await child(run,p,target,selected,onContextInput);
-      if(!signal.aborted)answer.text=result;else throw Error("已停止");
+      if(!signal.aborted)answer.text=result?.waiting?result.message:result;else throw Error("已停止");
       return result;
     }
     const research=S.researchTurn(ctx,null,selected,null,name=>status(S.toolLabels[name]||name),data=>{
@@ -272,6 +306,7 @@ function launch(ctx,session,message,resuming){
   if(running.has(message))return running.get(message).receipt;
   if(resuming)S.plans.beginRun(session,message);
   const abort=new ctx.win.AbortController();
+  awaiting.delete(message);
   const run={ctx,session,message,abort,signal:abort.signal,receipt:{job:info.id,background:true,status:"进行中"}};
   running.set(message,run);
   info.status="进行中";delete info.error;delete info.failed;
@@ -300,6 +335,11 @@ function launch(ctx,session,message,resuming){
         const version=get().version;
         const result=await perform(run,current);
         if(run.signal.aborted)break;
+        if(result?.waiting){
+          info.status="等待处理";info.phase=result.message;
+          edit("wait",current.id,result.message);
+          break;
+        }
         if(get().version!==version){
           const updated=get().phases.find(s=>s.id===current.id);
           if(!updated || finished(updated))continue;
@@ -315,12 +355,16 @@ function launch(ctx,session,message,resuming){
         info.status="等待处理";info.error=S.events.redact(error.message);info.failed=true;
       }
     }finally{
-      if(run.signal.aborted)info.status=run.paused?"已暂停":"已停止";
+      if(run.signal.aborted){
+        info.status=run.paused?"已暂停":"已停止";
+        if(!run.shutdown)delete info.awaitingChild;
+      }
       if(current && (run.signal.aborted || info.failed)){
         const p=get().phases.find(step=>step.id===current.id);
         if(p && !finished(p))edit("wait",current.id,info.error || info.status);
       }
       running.delete(message);
+      if(!run.shutdown && info.awaitingChild)watch(session,message,ctx.key);
       S.plans.finishRun(session,message);
       run.receipt.status=info.status;
       refresh();
@@ -328,6 +372,73 @@ function launch(ctx,session,message,resuming){
     return {message,error:info.error};
   })();
   return run.receipt;
+}
+// A template interrupted while awaiting publication can continue after
+// a restart. No polling or slot is needed while the user repairs the draft.
+const awaiting=new Map();
+function watch(session,message,key){
+  awaiting.set(message,{session,key});
+}
+function checkWaiting(change){
+  for(const [message,{session,key}] of awaiting){
+    const t=message.study,child=t?.awaitingChild;
+    if(!child || !session.messages.includes(message) || running.has(message) ||
+       !S.store.liveProject(key)?.sessions.includes(session)){
+      awaiting.delete(message);continue;
+    }
+    if(session.archived || !change.full && !change.tasks.includes(child.job))continue;
+    const phase=S.plans.get(session,message)?.phases.find(p=>p.id===child.id);
+    if(phase?.state!=="waiting" || phase.tool!=="paper.translate"){
+      awaiting.delete(message);continue;
+    }
+    const upstream=findMessage(child.job);
+    if(!upstream || upstream.study.state==="cancelled"){
+      awaiting.delete(message);
+      delete t.awaitingChild;
+      t.phase=upstream?"前置翻译已停止":"前置翻译已移除";
+      refresh();
+      continue;
+    }
+    if(S.studyBusy(upstream) || !S.documents.accepted(upstream.study))continue;
+    awaiting.delete(message);
+    launch({key,libraryID:t.library,win:Zotero.getMainWindow()},session,message,true);
+  }
+}
+let unsubscribe;
+function start(){
+  unsubscribe?.();
+  for(const [key,p] of S.store.entries())for(const session of p.sessions)
+    for(const message of session.messages)if(message.study?.kind==="custom" &&
+      !message.study.forkOwner && message.study.awaitingChild)watch(session,message,key);
+  unsubscribe=S.store.onCommit(checkWaiting);
+  checkWaiting({full:true});
+}
+// Link the parent and child before the child can dispatch. The durable
+// operation receipt, parent pointer and child task survive a crash together.
+function linkChild(session,{taskId,phaseId},operation){
+  const m=session.messages.find(m=>m.study?.id===taskId && m.study.kind==="custom");
+  if(!m || m.study.forkOwner)throw Error("原模板任务已移除。");
+  const t=m.study,child=operation.value.taskId;
+  const {apply,rollback}=operation;
+  operation.apply=()=>{
+    const phase=S.plans.get(session,m)?.phases.find(p=>p.id===phaseId);
+    if(!session.messages.includes(m) || session.archived || !phase || finished(phase))
+      throw Error("模板步骤已变化，请重新查看。");
+    apply?.();
+    (t.children ||= {})[phaseId]=child;
+    if(phase.tool==="paper.translate")t.awaitingChild={id:phaseId,job:child};
+  };
+  operation.rollback=()=>{
+    if(t.children?.[phaseId]===child)delete t.children[phaseId];
+    if(t.awaitingChild?.job===child)delete t.awaitingChild;
+    rollback?.();
+  };
+}
+function continueChild(ctx,session,{taskId,phaseId},job){
+  const parent=session.messages.find(m=>m.study?.id===taskId);
+  if(parent?.study.children?.[phaseId]!==job || running.has(parent))return;
+  const phase=S.plans.get(session,parent)?.phases.find(p=>p.id===phaseId);
+  if(phase?.state==="waiting")launch(ctx,session,parent,true);
 }
 function stage(ctx,session,saved,bound,{version,instructions}){
   if(!saved || version!=null && version!==saved.version)throw Error("模板不存在或已更新，请重新选择。");
@@ -355,6 +466,15 @@ function stage(ctx,session,saved,bound,{version,instructions}){
 }
 function stop(session,message,action="stop"){
   const run=running.get(message);
+  if(!run && message.study.awaitingChild && session.messages.includes(message)){
+    awaiting.delete(message);
+    const t=message.study;
+    delete t.awaitingChild;
+    t.status=action==="pause"?"已暂停":"已停止";
+    t.phase="已取消自动继续";
+    refresh();
+    return {job:t.id,status:t.status};
+  }
   if(!run || run.session!==session)throw Error("该任务目前没有执行中的步骤。");
   run.paused=action==="pause";run.abort.abort();
   return {job:message.study.id,status:run.paused?"正在暂停":"正在停止"};
@@ -390,7 +510,7 @@ function manage(_,scope,args){
 }
 if(S.toolLabels)S.toolLabels.template="管理任务模板";
 S.agents?.registerTools?.("reader",[management],manage,{template:args=>args.action!=="list"});
-S.templates={perform,tools,list,save,remove,fromTask,capture,stage,stop,resume:(ctx,s,m)=>launch(ctx,s,m,true),
+S.templates={start,linkChild,continueChild,perform,tools,list,save,remove,fromTask,capture,stage,stop,resume:(ctx,s,m)=>launch(ctx,s,m,true),
   busy:id=>[...running.values()].some(r=>r.session.id===id),active:m=>running.has(m),
-  stopAll(){for(const run of running.values())run.abort.abort();}};
+  stopAll(){unsubscribe?.();awaiting.clear();for(const run of running.values()){run.shutdown=true;run.abort.abort();}}};
 })(Scholar);

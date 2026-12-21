@@ -29,6 +29,8 @@ function summary(m,allowed=true){
   if(t.kind==="margin")Object.assign(status,{document:t.document,scope:t.scope,page:t.pageIndex==null?undefined:t.pageIndex+1,
     pageFrom:t.pageFrom,pageTo:t.pageTo,marginStats:t.marginStats});
   if(!allowed)return status;
+  if(t.kind==="full")status.document=S.documents?.accepted(t)?.ref;
+  if(t.kind==="custom")Object.assign(status,{children:t.children,outputs:t.outputs,awaitingChild:t.awaitingChild});
   return {...status,phase:live?.phase || t.phase,goal:t.goal,waitingReason:t.waitingReason,inspection:t.inspection,
     repairOutcome:t.repairDecision?.outcome,
     main:t.main || t.sourceMain,mainReason:t.mainReason,download:t.download,sourceReport:t.sourceReport,mainChoices:t.main?undefined:t.mainChoices,result:S.tasks?.resultKey?S.tasks.resultKey(t):t.result,caption:live?.caption || t.caption,stage:t.stage,

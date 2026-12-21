@@ -85,7 +85,9 @@ const refresh={type:"boolean",description:"用户明确要求联网刷新题录�
 const importTool={name:"arxiv_import",description:"根据用户要求导入或复用 arXiv 题录到当前个人分类，可添加英文 PDF。返回 paperKey 和确切版本。需要同时翻译可直接用 translation_start。",
   inputSchema:object({arxiv,addOriginal,refresh},["arxiv"])};
 const startTool={name:"translation_start",description:"用户要求全文翻译时调用一次。传 arxiv 可直接导入、下载源码并翻译。传 paperKey 可选择库中父条目。都省略时使用当前论文。用独立翻译 API，中文 PDF 完成后自动入库。source=pdf 仅用于明确要求的纯文字重排。返回后台任务编号，不要轮询或重复启动。",
-  inputSchema:object({source:{type:"string",enum:["arxiv","pdf"]},arxiv,paperKey:type,addOriginal,refresh,instruction:type})};
+  inputSchema:object({source:{type:"string",enum:["arxiv","pdf"]},arxiv,paperKey:type,addOriginal,refresh,instruction:type,
+    margin:{type:"boolean",description:"仅当用户明确要求译后逐段旁注时开启。自动等待译稿入库，再生成旁注预览，无需重复调用。"},
+    marginInstruction:{type:"string",description:"只传译后旁注的具体要求。"}})};
 
 async function acquire({ctx,collection,signal,progress=()=>{}},{arxiv,addOriginal=false,refresh=false}){
   const libraryID=ctx.libraryID || ctx.parent.libraryID;

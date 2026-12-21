@@ -185,4 +185,21 @@ function reopen(phases: readonly Phase[], id: string){
   return edit(phases,{action:"reopen",id},true)
 }
 
-export const planGraph = {edit, schedule, validate, reopen}
+// Only explicit predecessors supply a document. Stop on each path at
+// the closest producing step, including dependencies through a group.
+function inputs(phases:readonly Phase[], id:string, tool:string){
+  const {needs}=build(phases)
+  const byId=new Map(phases.map(p=>[p.id,p]))
+  const search=new Set(indexed(needs,id)),found:string[]=[]
+  for(const key of search){
+    const phase=byId.get(key)
+    if(phase?.tool===tool && phase.executor==="tool"){
+      if(phase.state==="done")found.push(key)
+      continue
+    }
+    for(const dep of indexed(needs,key))search.add(dep)
+  }
+  return found
+}
+
+export const planGraph = {edit, schedule, validate, reopen, inputs}

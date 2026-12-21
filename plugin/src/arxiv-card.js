@@ -25,7 +25,7 @@ function open(ctx,session,value,mode){
 }
 function describe(data){
   return modes[data.mode]+(data.mode==="translate" && data.english?" + 英文原文":"")+
-    (data.refresh?" · 联网刷新":"");
+    (data.mode==="translate" && data.margin?" · 译后生成旁注预览":"")+(data.refresh?" · 联网刷新":"");
 }
 async function submit(ctx,session,{plan,message}){
   if(session.archived)return;
@@ -56,7 +56,7 @@ async function submit(ctx,session,{plan,message}){
     const translate=data.mode==="translate";
     const result=await S.agents.delegate(translate?"translation_start":"arxiv_import",
       {ctx,session,translationSession:translate?session:undefined,collection,selected:[],signal:control.signal,progress,importRequest:true},
-      {arxiv:data.id,refresh:data.refresh,addOriginal:data.mode==="original" || translate && data.english});
+      {arxiv:data.id,refresh:data.refresh,...(translate && data.margin?{margin:true}:{}),addOriginal:data.mode==="original" || translate && data.english});
     if(result.error)throw Error(result.error);
     Object.assign(data,{state:"done",created:result.created,paperKey:result.paperKey,title:result.title,version:result.arxiv,
       job:result.job,phase:result.background?"已提交翻译，进度见下方任务":result.created?"已导入":"已复用已有条目"});
@@ -98,10 +98,11 @@ function form(doc,session,api){
     line.append(box,text);return line;
   }
   const english=check("english","同时添加英文原文");
+  const margin=check("margin","译稿入库后生成逐段旁注预览（使用模型）");
   function select(mode){
     plan.mode=mode;
     for(const b of tabs.children)b.setAttribute("aria-pressed",String(b.value===mode));
-    english.hidden=mode!=="translate";
+    english.hidden=margin.hidden=mode!=="translate";
     tip.textContent=mode==="translate"?"在新会话中翻译。只取 LaTeX 源码，翻译正文和图表标题。表格内容、公式、定义和定理保留原文。默认只挂中文 PDF。":
       mode==="original"?"保存题录和英文 PDF，优先复用本地缓存。":"保存题录，已有条目会复用。";
   }
@@ -111,7 +112,7 @@ function form(doc,session,api){
   select(plan.mode);
   const error=el("div","zs-work-error");
   input.oninput=()=>{plan.id=input.value;error.textContent="";};
-  body.append(input,el("small",null,"保存至"),folder,tabs,tip,english,check("refresh","联网刷新题录"),error);
+  body.append(input,el("small",null,"保存至"),folder,tabs,tip,english,margin,check("refresh","联网刷新题录"),error);
   const cancel=button("取消",()=>{
     if(session.arxivPlan===plan)delete session.arxivPlan;
     S.conversations?.publish();
@@ -146,7 +147,7 @@ function receipt(node,message,session,api){
   if(running)button("停止",()=>active.get(data)?.control.abort());
   if(error){
     button("调整选项",()=>{
-      session.arxivPlan={id:data.id,mode:data.mode,folder:data.folder,english:data.english,refresh:data.refresh};
+      session.arxivPlan={id:data.id,mode:data.mode,folder:data.folder,english:data.english,margin:data.margin,refresh:data.refresh};
       api.act("arxiv",data.id);
     });
     button("重试",()=>api.act("arxivSubmit",{message}),true);

@@ -96,10 +96,19 @@ async function identify(job,pdf){
   const stamp=await pdf.attachmentModificationTime;
   ensure(stamp,"PDF 未下载或文件不可用。");
   const library=pdf.libraryID,key=pdf.key,parent=pdf.parentID;
+  const ref=job.opts?.document;
+  const task=ref?.taskId && ref.attachmentKey===key && S.store.taskEntry?.(ref.taskId)?.message.study;
+  const revision=task && S.revisions.list(task).find(r=>r.edition===ref.edition && r.result===key);
+  const digest=revision && S.core.revisionHistory.publication(task,revision)?.sha256;
+  async function verifyContent(file){
+    if(digest)ensure(await S.attachmentDigest(file)===digest,"PDF 与入库时的译稿不符，请核对附件。");
+  }
+  await verifyContent(pdf);
   job.validators.push(async()=>{
     const file=Zotero.Items.getByLibraryAndKey(library,key);
     ensure(file && !file.deleted && !file.parentItem?.deleted && file.id===pdf.id && file.parentID===parent &&
       stamp===await file.attachmentModificationTime,"PDF 已删除、移动或发生变化，请重新生成。");
+    await verifyContent(file);
   });
   return {library,key,parent,stamp};
 }

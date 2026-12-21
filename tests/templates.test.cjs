@@ -5,7 +5,7 @@ const fs=require("node:fs");
 function fixture(){
   let n=0;
   const storage=[],sessions=[],calls=[],plans=new Map();
-  const Zotero={
+  const Zotero={getMainWindow:()=>({AbortController}),
     Utilities:{randomString:()=>"generated"+(++n)},
     Items:{getByLibraryAndKey:(libraryID,key)=>({libraryID,key,getField:()=>"paper "+key})}
   };
@@ -361,4 +361,79 @@ test("O2 a failed template acceptance dispatches nothing, retries use one origin
   ctx.key="ITEM0002";
   await assert.rejects(submit(),/不同/);
   assert.equal(calls.length,2);
+});
+
+function linkedTemplate(){
+  const {S,T,ctx,session}=fixture();
+  const requests=[];
+  let commit;
+  const project={sessions:[session]};
+  Object.assign(S.store,{
+    onCommit(fn){commit=fn;return ()=>{commit=null;};},
+    liveProject:()=>project,entries:()=>[[ctx.key,project]]
+  });
+  const child={study:{id:"translation",title:"译文",kind:"full",status:"待采用"}};
+  S.documents={accepted(t){
+    if(t?.result)return {pdf:{key:t.result},ref:{taskId:t.id,version:2,edition:"edition2",attachmentKey:t.result,label:"中文稿 V2"}};
+  }};
+  const saved=T.save({title:"先翻译再旁注",phases:[
+    {id:"translation",title:"翻译入库",executor:"tool",tool:"paper.translate"},
+    {id:"metadata",title:"查题录",executor:"tool",tool:"read",dependsOn:["translation"]},
+    {id:"notes",title:"全文旁注",executor:"tool",tool:"paper.margin",dependsOn:["metadata"]}
+  ]});
+  S.plans.create=async(c,s,opts)=>{
+    requests.push(opts);
+    const m=opts.template==="paper.translate"?child:{study:{id:"notes",title:"旁注",kind:"margin",status:"待确认"}};
+    s.messages.push(m);
+    return {job:m.study.id,background:true};
+  };
+  const flush=async()=>{commit?.({full:true});await new Promise(r=>setImmediate(r));};
+  return {S,T,ctx,session,requests,child,flush,async run(){
+    T.start();
+    await (await T.create(ctx,session,{template:saved.id})).done;
+    return session.messages[0];
+  }};
+}
+test("translation dependency survives restart, wakes once after unarchive, and feeds exact V2 through a non-PDF step",async()=>{
+  const {S,T,session,requests,child,flush,run}=linkedTemplate();
+  const m=await run();
+  assert.equal(m.study.status,"等待处理",m.study.error);
+  assert.equal(requests.length,1);
+  T.stopAll();
+  session.archived=true;
+  child.study.result="VERSION2";
+  S.targets=()=>[{key:"OTHERDOC"}];
+  T.start();
+  await flush();
+  assert.equal(requests.length,1);
+  session.archived=false;
+  await flush();
+  await flush();
+  assert.equal(m.study.status,"已完成",m.study.error);
+  assert.equal(m.study.outputs.step1.attachmentKey,"VERSION2");
+  assert.deepEqual(requests.map(r=>r.template),["paper.translate","paper.margin"]);
+  assert.deepEqual(requests[1].target,{scope:"all",version:2,job:"translation",attachmentKey:"VERSION2"});
+  assert.equal(m.study.awaitingChild,undefined);
+});
+test("pausing a waiting template prevents a later publication from starting margin until manual resume",async()=>{
+  const {S,ctx,session,requests,child,flush,run}=linkedTemplate();
+  const m=await run();
+  assert.equal(S.plans.control(ctx,session,m,"pause").status,"已暂停");
+  child.study.result="VERSION2";
+  await flush();
+  assert.equal(requests.length,1);
+  await S.plans.control(ctx,session,m,"resume").done;
+  assert.equal(requests.length,2);
+  assert.equal(m.study.status,"已完成",m.study.error);
+});
+test("a cancelled upstream leaves no dependent task and cannot auto-restart",async()=>{
+  const {session,requests,child,flush,run}=linkedTemplate();
+  const m=await run();
+  child.study.state="cancelled";
+  await flush();
+  child.study.result="VERSION2";
+  await flush();
+  assert.equal(requests.length,1);
+  assert.equal(session.messages.some(x=>x.study?.kind==="margin"),false);
+  assert.equal(m.study.awaitingChild,undefined);
 });

@@ -528,6 +528,8 @@ S.studyDock=ctx=>{
         "文字重排会改变版式。识别到图表标题的页面附原页缩略图。请核对双栏、公式和逐页报告。";};
       picker.addEventListener("change",explain);explain();box.append(info);
       const instruction=requirements(box,"翻译要求");
+      const marginLabel=el("label","zs-work-check","译稿入库后生成逐段旁注预览（使用模型）");
+      const margin=el("input");margin.type="checkbox";marginLabel.prepend(margin);box.append(marginLabel);
       box.append(el("small","","全文翻译 · "+(cfg.fullModel || "尚未配置模型")));
       body.append(el("small","","确认后将在新会话中翻译。"));
       const setupButton=button("模型设置","settings",()=>S.settings(win,"models"));
@@ -548,7 +550,7 @@ S.studyDock=ctx=>{
           Object.assign(opts,{mode:"tex",arxiv:null,repair:!!repair?.checked,choice:"本地 TeX · "+local.name});
         }else if(ocr && value!=="tex")opts.ocr=ocr.checked;
         const {instruction:instructions,...options}=opts;
-        const target={...options,paperKey:parent.key};
+        const target={...options,paperKey:parent.key,margin:margin.checked};
         await S.plans.create({...forContext,item:local?.item || selected || forContext.item},session,
           {template:"paper.translate",instructions,target},{panel:true,page,source:selection});
         clearPlan();

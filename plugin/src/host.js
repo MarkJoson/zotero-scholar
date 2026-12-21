@@ -227,6 +227,7 @@
     S.batches?.start();
     S.watch?.start();
     S.documentWork?.start();
+    S.templates?.start();
     for (const [name,fn] of Object.entries(events)) Zotero.Reader.registerEventListener(name,fn,S.id);
     for (const win of Zotero.getMainWindows()) S.addWindow(win);
   };

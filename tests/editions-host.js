@@ -46,6 +46,11 @@
       expect(report.report && info.revisions.length===1,"inspection did not create another version");
       session.messages.push({role:"user",text:"只修改第 4 页的漏译。"});
       S.store.touch();await S.store.flush();
+      info.baseEdition=v1.edition;
+      await stage(session,message,paper,"v2");
+      const after=await S.plans.create({win,key,libraryID:library},session,
+        {template:"paper.margin",requestId:"after",instructions:"只处理第三页",target:{scope:"range",pageFrom:3,pageTo:3,job:info.id,version:2}},{selected:[]});
+      expect(after.pending && after.upstream===info.id && !after.job,"V2 queued before publication without starting margin");
       const missing=await S.plans.create({win,key,libraryID:library},session,
         {template:"paper.margin",instructions:"只看选段",target:{scope:"selected"}},{selected:[]});
       expect(missing.pending && !missing.job,"missing selection did not trigger a full PDF request");
@@ -61,19 +66,12 @@
       expect(session.documentPlan?.instructions==="只看选段","pending choice preserved through SQLite restart");
       S.documentWork.dismiss(session,session.documentPlan);
       const v1=S.revisions.adopted(info);
-      expect(v1.result===first && info.revisions.length===1,"restart with V1");
-      info.baseEdition=v1.edition;
-      const v2=await stage(session,message,paper,"v2");
+      expect(v1.result===first && info.revisions.length===2,"restart with V1 and unpublished V2");
+      const v2=info.revisions[1];
+      expect(session.documentPlan?.requestId==="after","restore queued dependency after restart");
       const diff=await S.revisions.compare(info,v1,v2);
       expect(v2.base===1 && !v2.untranslated && diff.changed.some(c=>c.kind==="排版采用" && c.after==="译文"),"compare fallback recovery");
-      const second=await S.revisions.publish(ctx,session,message,v2);
-      expect(!second.blocked && second.result!==first && info.state==="completed","adopt V2");
-      await S.revisions.publish(ctx,session,message,v1,undefined,true);
-      await S.revisions.publish(ctx,session,message,v2,undefined,true);
-      const pdf=Zotero.Items.getByLibraryAndKey(library,first);
-      const mark=Zotero.Items.getByLibraryAndKey(library,annotation);
-      expect(mark.parentID===pdf.id && !mark.deleted && mark.annotationComment==="请核对指令重标记" &&
-        paper.getAttachments().length===2,"V1 annotation and both attachments preserved");
+      let second;
       // 3.1: from the library translation conversation, without opening a PDF,
       // both entry points submit one margin task for the adopted V2 while the
       // library has another article selected. Generate only two sample notes.
@@ -91,6 +89,24 @@
           }
           return JSON.stringify(rows.map(({id})=>({id,text:notes.get(id) || ""})));
         };
+        second=await S.revisions.publish(ctx,session,message,v2);
+        expect(!second.blocked && second.result!==first && info.state==="completed","adopt V2");
+        for(let i=0;i<100 && !session.messages.some(m=>m.study?.kind==="margin");i++)
+          await new Promise(resolve=>win.setTimeout(resolve,50));
+        const chained=session.messages.filter(m=>m.study?.kind==="margin");
+        expect(chained.length===1,"one dependent task after delivery");
+        const follow=S.studyJob(chained[0]);
+        await follow.done;
+        expect(!follow.error && !session.documentPlan && follow.target.key===second.result &&
+          follow.margin.rows.every(r=>r.pageIndex===2),"V2 publication started exactly one page-3 preview "+(follow.error || ""));
+        S.tasks.discard(session,chained[0]);
+        samples=generations=0;
+        await S.revisions.publish(ctx,session,message,v1,undefined,true);
+        await S.revisions.publish(ctx,session,message,v2,undefined,true);
+        const pdf=Zotero.Items.getByLibraryAndKey(library,first);
+        const mark=Zotero.Items.getByLibraryAndKey(library,annotation);
+        expect(mark.parentID===pdf.id && !mark.deleted && mark.annotationComment==="请核对指令重标记" &&
+          paper.getAttachments().length===2,"V1 annotation and both attachments preserved");
         const other=new Zotero.Item("preprint");
         other.setField("title","另一篇文献");await other.saveTx();
         const selected=[{key:other.key,title:other.getField("title")}];
@@ -147,6 +163,46 @@
         expect((await turn.invoke("margin_start",scope,{requestId:"pages",scope:"range",version:2,pageFrom:3,pageTo:8})).reused,
           "repeating an accepted request replays its original receipt");
         S.tasks.discard(session,entry.message);
+        // Replay the translation executor's delivery. Both the operation
+        // boundary and the downstream task use production dispatch.
+        const translate=S.translatePaper;
+        let dispatched=0;
+        try{
+          S.translatePaper=async task=>{
+            dispatched++;
+            const t=task.message.study;
+            task.result=v2pdf;
+            for(const step of t.stages)step.state="done";
+            Object.assign(t,{edition:v2.edition,revisions:[{...v2,adopted:true}]});
+            S.revisions.track(task.thread,task.message);
+          };
+          samples=0;
+          const call={template:"paper.translate",requestId:"combo",target:{paperKey:paper.key,margin:true,marginInstruction:"每段一句"}};
+          const upstream=await S.plans.create(ctx,session,call);
+          expect(upstream.scheduled==="margin" && upstream.translationSession!==session.id,"chain scheduled in independent translation thread");
+          await upstream.done;
+          const owner=S.store.taskEntry(upstream.job).session;
+          await S.store.flush();
+          for(let i=0;i<100 && !owner.messages.some(m=>m.study?.kind==="margin");i++)
+            await new Promise(resolve=>win.setTimeout(resolve,50));
+          const linked=owner.messages.find(m=>m.study?.kind==="margin");
+          expect(linked && linked.study.instruction==="每段一句","chain delivered downstream request");
+          await S.studyJob(linked).done;
+          await S.plans.create(ctx,session,call);
+          expect(!linked.study.error && linked.study.item===second.result && !owner.documentPlan &&
+            owner.messages.filter(m=>m.study?.kind==="margin").length===1 && dispatched===1,"replaying composite request has one translation and one V2 margin");
+          samples=0;
+          const saved=S.templates.save({title:"译后摘要",phases:[
+            {id:"a",title:"翻译",executor:"tool",tool:"paper.translate"},
+            {id:"b",title:"旁注",executor:"tool",tool:"paper.margin",dependsOn:["a"]}]});
+          const plan=await S.plans.create(ctx,session,{template:saved.id,target:{paperKey:paper.key}});
+          await plan.done;
+          const t=S.store.taskEntry(plan.job).message.study;
+          const last=S.store.taskEntry(t.children?.step2)?.message.study;
+          expect(t.status==="已完成" && t.outputs?.step1?.attachmentKey===second.result &&
+            last?.document?.taskId===t.children.step1 && last.item===second.result && dispatched===2,
+            "template linked preview to its own V2 delivery "+(t.error || t.phase)+" "+(last?.error || ""));
+        }finally{S.translatePaper=translate;}
         S.store.touch();await S.store.flush();
       }finally{
         S.config=originalConfig;
