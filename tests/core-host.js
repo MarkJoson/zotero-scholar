@@ -53,6 +53,20 @@
    if(last.length!==50 || last[0].seq!==6 || (await records.messages("s",6)).at(-1).body.text!=="5" ||
       (await records.events("t",54))[1].seq!==56 || (await records.sessions("p"))[0].title!=="Archived")
      throw Error("numeric pages");
+   migrated.projects.p.sessions.push({id:"paged",title:"Pages",draft:"",
+     messages:Array.from({length:121},(_,i)=>({text:String(i)}))});
+   migrated.projects.p.sessions[0].messages.push(...messages.map(m=>m.body));
+   await records.save(migrated);
+   const paged=(await records.open("frozen",{paged:true})).state;
+   const [linked,ordinary]=paged.projects.p.sessions;
+   if(linked.messages.length!==56 || ordinary.historyOffset!==71 || ordinary.messages[0].text!=="71")
+     throw Error("paged startup");
+   ordinary.title="Changed";
+   await records.save(paged);
+   const middle=await records.messages("paged",ordinary.historyOffset);
+   const first=await records.messages("paged",middle[0].seq);
+   if(middle.length!==50 || first.length!==21 || first[0].body.text!=="0")
+     throw Error("paged transcript was truncated by save");
    const reopened=(await records.open("frozen")).state;
    reopened.projects.p.sessions=[];
    reopened.projects.p.active=null;

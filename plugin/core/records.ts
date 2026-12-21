@@ -1,3 +1,4 @@
+import { signature } from "./operations"
 import { planGraph } from "./plan-graph"
 import type { Edit } from "./intents"
 import type { Tables } from "./sqlite"
@@ -31,13 +32,13 @@ export function migrateTasks(input:Snapshot):Snapshot {
   const migration:Migration={issues:[],aliases:[],quarantined:[]}
   const ids=new Set<string>(),mapped=new Map<string,string>()
   const tasks:Task[]=[]
-  const sessions=Object.values(state.projects).flatMap(p=>p?.sessions || [])
-  for(const session of sessions)for(const m of session.messages || []){
+  const sessions=Object.values(state.projects).flatMap(p=>Array.isArray(p?.sessions)?p.sessions:[])
+  for(const session of sessions)for(const m of Array.isArray(session?.messages)?session.messages:[]){
     if(m?.study?.id && !m.study.forkOwner)ids.add(m.study.id)
   }
   const used=new Set<string>()
-  for(const [projectId,project] of Object.entries(state.projects))for(const s of project?.sessions || []){
-    for(const m of s.messages || []){
+  for(const [projectId,project] of Object.entries(state.projects))for(const s of Array.isArray(project?.sessions)?project.sessions:[]){
+    for(const m of Array.isArray(s?.messages)?s.messages:[]){
       if(!m?.study?.id || m.study.forkOwner)continue
       const {study,...view}=m
       const old=study.id
@@ -47,7 +48,7 @@ export function migrateTasks(input:Snapshot):Snapshot {
         while(ids.has(old+"-"+i))i++
         id=old+"-"+i
         ids.add(id)
-        migration.aliases.push([s.id,old,id])
+        if(!mapped.has(key(s.id,old)))migration.aliases.push([s.id,old,id])
       }
       used.add(id)
       if(!mapped.has(key(s.id,old)))mapped.set(key(s.id,old),id)
@@ -59,7 +60,7 @@ export function migrateTasks(input:Snapshot):Snapshot {
   }
   const lookup=(owner:unknown,id:unknown)=>typeof owner==="string" && typeof id==="string"
     ? mapped.get(key(owner,id)) : undefined
-  for(const s of sessions)for(const m of s.messages || []){
+  for(const s of sessions)for(const m of Array.isArray(s?.messages)?s.messages:[]){
     if(!m)continue
     if(m.study?.forkOwner){
       const t=m.study,id=lookup(t.forkOwner,t.id)
@@ -80,7 +81,7 @@ export function migrateTasks(input:Snapshot):Snapshot {
   for(const group of groups || [])for(const row of group.rows || [])if(row.job)row.job=lookup(row.session,row.job) || row.job
   const plans:Plan[]=[]
   const seen=new Set<string>()
-  for(const plan of state.plans || []){
+  for(const plan of Array.isArray(state.plans)?state.plans:[]){
     const id=lookup(plan?.owner,plan?.id)
     try{
       if(!id || seen.has(id))throw Error("孤立或重复计划")
@@ -98,6 +99,67 @@ export function migrateTasks(input:Snapshot):Snapshot {
   else delete state.plans
   if(migration.issues.length || migration.aliases.length)state.migration=migration
   return state
+}
+
+// Migration compares each object's business fields on both sides. Digest
+// pairs are retained instead of keeping another copy of the user's papers.
+type Baseline=[string,string|null,string|null][]
+type Difference={kind:string,key:string,change:"legacy"|"current"|"conflict"|"unknown"}
+const importKey="import-baseline"
+function checksum(value:unknown){
+  const body=signature(value)
+  let a=2166136261,b=5381
+  for(let i=0;i<body.length;i++){
+    const n=body.charCodeAt(i)
+    a=Math.imul(a^n,16777619)
+    b=Math.imul(b,33)^n
+  }
+  return [body.length,a>>>0,b>>>0].join(".")
+}
+const collections:Record<string,string>={memory:"entries",watch:"rules",evidence:"snapshots",batches:"groups"}
+function inventory(snapshot:Snapshot){
+  const state=migrateTasks(snapshot)
+  const output=new Map<string,string>()
+  function add(kind:string,id:string,value:unknown){
+    output.set(key(kind,id),checksum(value))
+  }
+  for(const [projectId,project] of Object.entries(state.projects)){
+    if(project?.composer?.draft)add("composer",projectId,project.composer.draft)
+    for(const session of project?.sessions || []){
+      const {id,draft,messages,...data}=session
+      add("session",id,{...data,projectId})
+      if(draft)add("draft",id,draft)
+      if(messages?.length)add("messages",id,messages)
+    }
+  }
+  for(const task of state.tasks || [])add("task",task.id,task)
+  for(const plan of state.plans || [])add("plan",plan.id,plan)
+  for(const [kind,value] of Object.entries(state.research || {})){
+    const series=collections[kind]
+    const entries=series && (value as Fields)?.[series]
+    if(Array.isArray(entries)){
+      entries.forEach((entry,i)=>add(kind,String(entry?.id || i),entry))
+      const {[series]:_,...rest}=value as Fields
+      if(Object.keys(rest).length)add("research",kind,rest)
+    }else add("research",kind,value)
+  }
+  if(state.templates)add("templates","templates",state.templates)
+  return output
+}
+function baseline(source:Map<string,string>,target:Map<string,string>):Baseline {
+  return [...new Set([...source.keys(),...target.keys()])].map(k=>[k,source.get(k) ?? null,target.get(k) ?? null])
+}
+function differences(base:Baseline|undefined,source:Map<string,string>,target:Map<string,string>){
+  const initial=new Map(base?.map(([k,a,b])=>[k,{a,b}]))
+  const changes:Difference[]=[]
+  for(const k of new Set([...initial.keys(),...source.keys(),...target.keys()])){
+    const a=source.get(k) ?? null,b=target.get(k) ?? null
+    const {a:wasA,b:wasB}=initial.get(k) || {a:null,b:null}
+    if(a===b || a===wasA && b===wasB)continue
+    const [kind,id]=JSON.parse(k)
+    changes.push({kind,key:id,change:!base?"unknown":a===wasA?"current":b===wasB?"legacy":"conflict"})
+  }
+  return changes
 }
 
 const draftKey=(project:string,id:string|null)=>id===null?key("composer",project):key("draft",project,id)
@@ -130,6 +192,34 @@ function writer(rows:Rows):Put {
     rows.set(k,JSON.stringify(value))
   }
 }
+// The collection keeps order and singleton settings. Individual rules,
+// memories and evidence can then change without rewriting sibling payloads.
+type CollectionHeader={series:string,ids:string[]}
+const headerKey=(name:string)=>key("series",name)
+const itemKey=(name:string,id:string)=>key("item",name,id)
+function putResearch(put:Put,name:string,value:unknown):CollectionHeader|undefined{
+  const series=collections[name],list=series && (value as Fields)?.[series]
+  if(Array.isArray(list)){
+    const ids=list.map(entry=>entry?.id)
+    if(ids.every(id=>typeof id==="string") && new Set(ids).size===ids.length){
+      const {[series]:_,...attrs}=value as Fields
+      put(key("research",name),attrs)
+      put(headerKey(name),{series,ids})
+      list.forEach((row,i)=>put(itemKey(name,ids[i]),row))
+      return {series,ids}
+    }
+  }
+  put(key("research",name),value)
+}
+function researchValue(rows:Rows,name:string){
+  const data=get<Fields>(rows,key("research",name))
+  if(rows.has(headerKey(name))){
+    const {series,ids}=get<CollectionHeader>(rows,headerKey(name))
+    data[series]=ids.map(id=>get(rows,itemKey(name,id)))
+  }
+  return data
+}
+
 function putTask(put:Put,task:Task){
   const {study,...attrs}=task
   const {revisions,...data}=study
@@ -161,7 +251,7 @@ function encode(snapshot:Snapshot,legacy:string|null):Rows {
   const meta:Manifest={schema:4,legacy,fields,projects:Object.keys(projects),tasks:tasks.map(t=>t.id),
     research:Object.keys(research),plans:plans.map(p=>[p.owner,p.id])}
   put(manifest,meta)
-  for(const [name,data] of Object.entries(research))put(key("research",name),data)
+  for(const [name,data] of Object.entries(research))putResearch(put,name,data)
   for(const [project,{sessions,composer,...attrs}] of Object.entries(projects)){
     put(key("project",project),{attrs,sessions:sessions.map(s=>s.id),composer:!!composer})
     if(composer)put(draftKey(project,null),composer)
@@ -211,7 +301,7 @@ function decode(rows:Rows,offsets?:Map<string,number>):Snapshot {
       runs:Array.from({length:row.runs},(_,i)=>get<Fields>(rows,key("run",owner,id,i))),
       ...(row.attempts===undefined?{}:{attempts:Array.from({length:row.attempts},(_,i)=>get(rows,key("attempt",owner,id,i)))})}
   })
-  const research=Object.fromEntries(m.research.map(name=>[name,get(rows,key("research",name))]))
+  const research=Object.fromEntries(m.research.map(name=>[name,researchValue(rows,name)]))
   return {...m.fields,projects,...(tasks?{tasks}:{}),...(plans.length?{plans}:{}),...(m.research.length?{research}:{})}
 }
 
@@ -222,6 +312,7 @@ interface Changes {
   tasks?:Task[]
   plans?:Plan[]
   drafts?:Draft[]
+  items?:{kind:string,id:string,value:Fields}[]
   research?:Fields
 }
 function pageSize(size:number){return Number.isSafeInteger(size)?Math.min(Math.max(1,size),500):50}
@@ -229,9 +320,11 @@ type SessionCursor={updatedAt:number,id:string}
 export class Records {
   private rows:Rows=new Map()
   private legacy:string|null=null
+  private source?:Map<string,string>
   constructor(private db:Tables){}
   async open(digest:string|null,{paged=false}={}){
-    const page=paged && this.db.window?await this.db.window():undefined
+    this.source=undefined
+    const page=paged && this.db.readWindow?await this.db.readWindow():undefined
     const rows=page?.rows || await this.db.read()
     if(!rows.size){
       this.rows=rows
@@ -242,7 +335,7 @@ export class Records {
     const state=migrateTasks(decode(rows,page?.offsets))
     if(m.schema===3){
       const next=encode(state,m.legacy)
-      if(this.db.upgrade)await this.db.upgrade(rows,next)
+      if(this.db.upgrade)await this.db.upgrade(rows,next,state.migration?.aliases)
       else await this.db.commit(next,[...rows.keys()].filter(k=>!next.has(k)))
       this.rows=next
     }else this.rows=rows
@@ -250,12 +343,23 @@ export class Records {
     return {state,changed:this.legacy!==digest}
   }
   async read(){return migrateTasks(decode(await this.db.read()))}
+  importLegacy(raw:Snapshot){
+    if(!this.rows.size)this.source=inventory(raw)
+  }
+  async compareLegacy(raw:Snapshot){
+    const base=this.rows.get(importKey)
+    return differences(base?JSON.parse(base):undefined,inventory(raw),inventory(await this.read()))
+  }
   async save(state:Snapshot,edits:readonly Edit[]=[]){
     const next=encode(state,this.legacy)
+    const existing=this.rows.get(importKey)
+    if(existing)next.set(importKey,existing)
+    else if(this.source)next.set(importKey,JSON.stringify(baseline(this.source,inventory(state))))
     const remove=[...this.rows.keys()].filter(k=>!next.has(k))
     const changed=new Map([...next].filter(([k,v])=>this.rows.get(k)!==v))
     await this.db.commit(changed,remove,edits)
     this.rows=next
+    this.source=undefined
     return changed.size+remove.length
   }
   hasOwner(sessionId:string,taskId?:string){
@@ -273,11 +377,12 @@ export class Records {
   // atomically replace the membership lists with a full structural snapshot.
   async commit(changes:Changes,edits:readonly Edit[]=[]){
     const changed:Rows=new Map(),put=writer(changed),remove:string[]=[]
+    const sessionSizes=new Map<string,number>()
     for(const {id,messages,draft:_,historyOffset=0,...info} of changes.sessions || []){
       const k=key("session",id)
       if(!this.rows.has(k))return false
       const {project,count}=get<StoredSession>(this.rows,k)
-      if(count!==historyOffset+messages.length)return false
+      sessionSizes.set(id,historyOffset+messages.length)
       put(k,{info,count,project})
     }
     const bySession=new Map<string,StoredSession>()
@@ -291,6 +396,7 @@ export class Records {
       putMessage(put,sessionId,seq,body)
     }
     for(const [id,row] of bySession)changed.set(key("session",id),JSON.stringify(row))
+    for(const [id,n] of sessionSizes)if(get<StoredSession>(changed,key("session",id)).count!==n)return false
     for(const task of changes.tasks || []){
       const k=key("task",task.id)
       if(!this.hasOwner(task.owner,task.id))return false
@@ -310,7 +416,18 @@ export class Records {
     for(const [name,data] of Object.entries(changes.research || {})){
       const k=key("research",name)
       if(!this.rows.has(k))return false
-      put(k,data)
+      const updated=putResearch(put,name,data)
+      if(this.rows.has(headerKey(name))){
+        const prior=get<CollectionHeader>(this.rows,headerKey(name))
+        const ids=new Set(updated?.ids)
+        for(const id of prior.ids)if(!ids.has(id))remove.push(itemKey(name,id))
+        if(!updated)remove.push(headerKey(name))
+      }
+    }
+    for(const {kind,id,value} of changes.items || []){
+      const k=itemKey(kind,id)
+      if(value.id!==id || !this.rows.has(k) || changed.has(k))return false
+      put(k,value)
     }
     for(const {project,id,text} of changes.drafts || []){
       const k=draftKey(project,id)

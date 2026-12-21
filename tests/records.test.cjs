@@ -192,3 +192,141 @@ test("V13 save one session, one message and one event without reading unrelated 
   assert.equal((await r.sessions("p",newest))[0].id,"fork");
   assert.equal(await r.commit({messages:[{sessionId:"missing",seq:0,body:{}}]}),false);
 });
+
+test("V12 legacy divergence separates changed drafts, new sessions and conflicting rules without rewriting either side",async()=>{
+  const database=db(),records=new core.Records(database),before=fixture();
+  before.research.watch={rules:[{id:"rule",query:"common"}]};
+  await records.open("original");
+  records.importLegacy(before);
+  const normalized=core.migrateTasks(before);
+  normalized.projects.p.sessions[0].status="idle";
+  await records.save(normalized);
+  assert.deepEqual(await records.compareLegacy(before),[]);
+  const after=copy(before);
+  after.projects.p.sessions[0].draft="saved in old version";
+  after.research.watch.rules[0].query="old edit";
+  normalized.projects.p.sessions.push({id:"extra",draft:"",messages:[],title:"New"});
+  normalized.research.watch.rules[0].query="current edit";
+  await records.save(normalized);
+  const upgraded=new core.Records(database);
+  await upgraded.open("other");
+  const previous=new Map(database.rows);
+  const changes=await upgraded.compareLegacy(after);
+  assert.deepEqual(changes.sort((a,b)=>a.kind.localeCompare(b.kind)),[
+    {kind:"draft",key:"s",change:"legacy"},
+    {kind:"session",key:"extra",change:"current"},
+    {kind:"watch",key:"rule",change:"conflict"}
+  ]);
+  assert.deepEqual(database.rows,previous);
+  after.research.watch.rules[0].query="current edit";
+  assert.equal((await upgraded.compareLegacy(after)).length,2);
+});
+
+test("V13 research records use stable keys, preserve order and remove deleted members",async()=>{
+  const database=db(),r=new core.Records(database),state=core.migrateTasks(fixture());
+  state.research.watch={rules:[{id:"first",enabled:true},{id:"next",enabled:true}],active:"first"};
+  await r.open(null);
+  await r.save(state);
+  const [first,next]=state.research.watch.rules;
+  first.enabled=false;
+  assert.equal(await r.commit({items:[{kind:"watch",id:first.id,value:first}]}),true);
+  assert.deepEqual(database.writes.at(-1),['["item","watch","first"]']);
+  assert.deepEqual((await r.read()).research,state.research);
+  await r.commit({research:{watch:{rules:[next],active:"next"}}});
+  assert.equal(database.rows.has('["item","watch","first"]'),false);
+  assert.deepEqual((await r.read()).research.watch,{rules:[next],active:"next"});
+  await r.commit({research:{watch:{rules:[{legacy:true}]}}});
+  assert.deepEqual((await r.read()).research.watch,{rules:[{legacy:true}]});
+  assert.equal(database.rows.has('["item","watch","next"]'),false);
+});
+
+test("V13 store loads older pages only on request, drops stale UI responses and keeps hidden history across save",async()=>{
+  const database=db(),S={core};
+  const rows=Array.from({length:121},(_,i)=>({role:i%2?"assistant":"user",text:"turn"+i}));
+  const raw={version:1,projects:{p:{active:"s",sessions:[{id:"s",backend:"chat",title:"history",draft:"",messages:rows}]}}};
+  const records=new core.Records(database);
+  await records.open(null);
+  await records.save(raw);
+  database.readWindow=async()=>{
+    const recent=await database.read();
+    for(let i=0;i<71;i++)recent.delete(JSON.stringify(["message","s",i]));
+    return {rows:recent,offsets:new Map([["s",71]])};
+  };
+  const cursors=[];
+  database.messages=async(id,before,size)=>{
+    cursors.push(before);
+    const page=[];
+    for(let i=Math.max(0,before-size);i<before;i++)
+      page.push({seq:i,body:JSON.parse(database.rows.get(JSON.stringify(["message",id,i]))).body});
+    return page;
+  };
+  const io={exists:async()=>false,readUTF8(){},writeUTF8(){throw Error("old file changed");}};
+  new Function("Scholar","IOUtils",fs.readFileSync("plugin/src/store.js","utf8"))(S,io);
+  await S.store.init("old",database);
+  const session=S.store.allSessions()[0];
+  assert.equal(session.messages.length,50);
+  assert.equal(session.historyOffset,71);
+  assert.equal(session.messages[0].text,"turn71");
+  S.store.touch();
+  await S.store.flush();
+  assert.equal((await records.read()).projects.p.sessions[0].messages.length,121);
+  const history=await S.store.earlier(session,{all:true});
+  assert.equal(history.length,71);
+  assert.equal(session.messages.length,50);
+  await S.store.earlier(session,{prepend:true,current:()=>false});
+  assert.equal(session.historyOffset,71);
+  await Promise.all([S.store.earlier(session,{prepend:true}),S.store.earlier(session,{prepend:true})]);
+  assert.deepEqual(cursors,[71,71,71,21]);
+  assert.deepEqual(session.messages,rows);
+  assert.equal(session.historyOffset,0);
+  await S.store.close();
+});
+
+test("V13 prompts and memory tools read the same history before and after loading an earlier UI page",async()=>{
+  async function ask(loadEarlier){
+    const data={},requests=[],database=db();
+    const S={core,lab:{register:feature=>S.feature=feature,data:()=>data,mount(){}}};
+    const io={exists:async()=>false,readUTF8(){},writeUTF8(){throw Error("unexpected legacy write");}};
+    for(const name of ["store","memory","controller"])
+      new Function("Scholar","IOUtils",fs.readFileSync("plugin/src/"+name+".js","utf8"))(S,io);
+    const history=Array.from({length:120},(_,i)=>({role:i%2?"assistant":"user",text:"turn "+i,contextUsage:{keys:[]}}));
+    history[1].contextUsage.keys=["forgotten.1"];
+    const r=new core.Records(database);
+    await r.open(null);
+    await r.save({version:1,projects:{p:{active:"s",sessions:[{id:"s",backend:"chat",title:"test",draft:"",messages:history}]}}});
+    database.readWindow=async()=>{
+      const rows=await database.read();
+      for(let i=0;i<70;i++)rows.delete(JSON.stringify(["message","s",i]));
+      return {rows,offsets:new Map([["s",70]])};
+    };
+    database.messages=async(id,before,size)=>history.slice(Math.max(0,before-size),before)
+      .map((body,i)=>({seq:Math.max(0,before-size)+i,body}));
+    await S.store.init("old",database);
+    S.config=()=>({baseURL:"https://example.invalid",model:"fixture"});
+    S.mount=()=>({render(){},destroy(){}});
+    S.endpoint=value=>value;
+    S.alert=(_,msg)=>assert.fail(msg);
+    const ctx={key:"p",win:{AbortController},title:"paper",parent:{libraryID:1,key:"key"}};
+    S.agentRuntime={async run({messages,onContextInput,session}){
+      const read=number=>S.feature.invoke(ctx,session,{action:"read",number},{onContextInput});
+      assert.throws(()=>read(2),/未找到/);
+      requests.push({messages,first:read(1).text});
+      return "answer";
+    }};
+    const view=S.connect(ctx);
+    const session=view.state().session;
+    if(loadEarlier)await view.act("earlier",session);
+    const offset=session.historyOffset;
+    await view.act("send","latest question");
+    assert.equal(session.historyOffset,offset);
+    assert.equal(session.messages.at(-1).text,"answer");
+    assert.equal(requests[0].first,"turn 0");
+    assert.match(requests[0].messages[0].content,/turn 0/);
+    await view.act("fork",session.messages.length-1);
+    assert.equal(view.state().session.messages.length,122);
+    assert.equal(view.state().session.messages[0].text,"turn 0");
+    await S.store.close();
+    return requests;
+  }
+  assert.deepEqual(await ask(true),await ask(false));
+});
