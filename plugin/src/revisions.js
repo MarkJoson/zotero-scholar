@@ -21,8 +21,45 @@ function carry(prior,info){
 function reuse(info,other,key){
   const r=list(other).find(v=>v.result===key);
   if(!r)return;
-  info.revisions=[{...r,number:1,base:undefined,adopted:true}];
-  Object.assign(info,{edition:r.edition,main:r.main,projectId:r.projectId,publication:r.publication});
+  carry(other,info);
+  Object.assign(info,{edition:r.edition,main:r.main,projectId:r.projectId || other.id,publication:r.publication,
+    reusedFrom:other.reusedFrom || other.id,inputHash:other.inputHash,mainReason:other.mainReason,pdfPages:other.pdfPages,pageMap:r.pageMap || other.pageMap});
+  return r;
+}
+// A reuse receipt is a snapshot. It may outlive the source conversation,
+// but must not supersede subsequent adoption decisions on the source.
+function candidates(parent,match){
+  const rows=[];
+  for(const thread of S.store.allSessions()){
+    for(const message of thread.messages){
+      const info=message.study;
+      if(info?.kind!=="full" || info.forkOwner || info.library!==parent.libraryID || info.parent!==parent.key)continue;
+      for(const revision of list(info)){
+        if(!match(info,revision))continue;
+        const pdf=attachment(info,revision);
+        if(pdf)rows.push({thread,message,info,revision,pdf});
+      }
+    }
+  }
+  const time=({revision:r,info:t})=>r.adoptedAt || r.startedAt || t.startedAt || 0;
+  return rows.sort((a,b)=>Number(!!a.info.reusedFrom)-Number(!!b.info.reusedFrom) || time(b)-time(a));
+}
+function reader(ctx,job){
+  if(!ctx?.parent?.key || !ctx.item?.key || !S.store?.allSessions)return;
+  const matches=candidates(ctx.parent,(t,r)=>r.result===ctx.item.key && (!job || t.id===job));
+  if(!matches.length)return;
+  if(matches.some(m=>m.revision.edition!==matches[0].revision.edition))
+    throw Error("此附件关联了不同译稿，请指定任务编号 job。");
+  const hit=matches[0],r=hit.revision;
+  return {...hit,reading:{...hit.info,edition:r.edition,main:r.main,projectId:r.projectId || hit.info.id,result:r.result}};
+}
+async function preferred(parent,{arxiv,mode,item,inputHash,main,ocr}){
+  const matches=candidates(parent,(t,r)=>r.adopted && t.mode===mode && !!t.ocr===!!ocr &&
+    (arxiv?t.arxiv===arxiv:!t.arxiv && t.item===item && t.inputHash===inputHash) &&
+    (main?r.main===main:!r.main || !!t.mainReason));
+  for(const hit of matches){
+    if(await hit.pdf.fileExists())return hit;
+  }
 }
 function emit(session,message,type,r){
   if(!S.plans?.event || !session)return;
@@ -37,7 +74,7 @@ function record(job,report){
   const source=revisions.find(r=>r.edition===info.baseEdition);
   const base=previous?.startedAt===info.startedAt?previous:source || adopted(info) || previous;
   revisions.push({number:revisions.length+1,edition:info.edition,base:base?.number,main:info.main,
-    startedAt:info.startedAt,projectId:info.projectId||info.id,pages:report?.pages,issues:report?.issues?.length,
+    startedAt:info.startedAt,pageMap:info.pageMap,projectId:info.projectId||info.id,pages:report?.pages,issues:report?.issues?.length,
     attention:S.repairSummary(report),untranslated:S.untranslatedIds(report).length,summary:S.tasks.digest(report)});
   emit(job.thread,job.message,"revision.created",revisions.at(-1));
 }
@@ -46,7 +83,8 @@ function published(job,pdf){
   const r=info.revisions?.find(v=>v.edition===info.edition);
   if(!r)return;
   for(const other of info.revisions)other.adopted=other===r;
-  Object.assign(r,{result:pdf.key,publication:info.publication});
+  Object.assign(r,{result:pdf.key,publication:info.publication,adoptedAt:Date.now()});
+  delete info.reusedFrom;
   emit(job.thread,job.message,"revision.published",r);
 }
 function item(info,key){return key && Zotero.Items.getByLibraryAndKey(info.library,key);}
@@ -63,7 +101,7 @@ function attachment(info,r){
 }
 async function pdfPath(info,r){
   const parent=parentOf(info);
-  ensure(info.arxiv || /^[A-Z0-9]{8}$/.test(info.item),"找不到来源附件。");
+  ensure(info.arxiv || /^[A-Z0-9]{8}$/.test(info.item) || /^local-[a-f0-9]{64}$/.test(info.item),"找不到来源附件。");
   const dir=S.translationDirectory(parent,info.arxiv,{key:info.item});
   const path=S.editions.file(dir,r.edition).replace(/\.json$/,".pdf");
   ensure(await IOUtils.exists(path),"此版 PDF 缓存已清理，请从编译阶段恢复。");
@@ -140,6 +178,8 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false){
     }
     valid();
     for(const other of info.revisions)other.adopted=other===r;
+    r.adoptedAt=Date.now();
+    delete info.reusedFrom;
     // Publishing a readable draft must not abandon the pending repair or
     // switch the stage's resume checkpoint to an unrelated revision.
     const blocked=info.stage!=="publish" && (info.failed || info.repairError || info.status==="已中断");
@@ -160,9 +200,10 @@ async function publish(ctx,session,message,revision,signal,adoptOnly=false){
     S.plans?.sync(session,message);
     refresh();
     await S.store.flush();
+    S.batches?.adopted(ctx,session,message);
   }
 }
-S.revisions={attachment,list,latest,adopted,carry,record,reuse,published,restoreAdopted,compare,open,publish,publishing:m=>writers.has(m)};
+S.revisions={attachment,list,latest,adopted,carry,record,reuse,reader,preferred,published,restoreAdopted,compare,open,publish,publishing:m=>writers.has(m)};
 function version(info,number){
   const r=list(info).find(v=>v.number===number);
   ensure(r,"请选择有效的译稿版本。");
@@ -176,17 +217,9 @@ async function invoke(scope,{job,action,number,from,offset=0,instruction}){
   let message=session.messages.findLast(match);
   // Sessions started in the library can be found again from an exact PDF
   // attachment in the reader. Never pick the nearest title or selection.
-  if(!message && ctx.item?.key && ctx.parent?.key){
-    const targets=[];
-    for(const thread of S.store.allSessions()){
-      if(thread.archived)continue;
-      for(const m of thread.messages){
-        if(!match(m) || m.study.forkOwner || m.study.library!==ctx.parent.libraryID || m.study.parent!==ctx.parent.key)continue;
-        if(list(m.study).some(r=>r.result===ctx.item.key))targets.push({thread,message:m});
-      }
-    }
-    if(targets.length>1)return {error:"此附件关联了多个任务，请指定 job。",jobs:targets.map(t=>t.message.study.id)};
-    if(targets.length){session=targets[0].thread;message=targets[0].message;}
+  if(!message || !job && !message.study.forkOwner){
+    const hit=reader(ctx,job);
+    if(hit){session=hit.thread;message=hit.message;}
   }
   ensure(message,"请在译稿所在会话选择任务。");
   const info=message.study;
@@ -248,6 +281,9 @@ S.revisionUI=(container,ctx,session,message)=>{
       stored?"已入库":r.result?"附件已移除":"本地",r.issues && r.issues+" 项提示"].filter(Boolean).join(" · ")));
     buttons.style.cssText="display:flex;gap:4px;flex-wrap:wrap";
     line(buttons,"打开",()=>open(info,r));
+    if(stored && S.pdfSource?.original(info)){
+      line(buttons,"双标签对照",()=>S.pdfSource.compare(ctx,{...info,pageMap:r.pageMap},stored,detail));
+    }
     const previous=live && live!==r?live:versions.find(v=>v.number===r.base);
     if(previous){
       line(buttons,"对比 V"+previous.number,async()=>{

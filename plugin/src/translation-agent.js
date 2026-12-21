@@ -2,7 +2,7 @@
 "use strict";
 const A=S.agents, join=(...parts)=>PathUtils.join(...parts);
 // Only count proven omissions. A PDF page with English figure labels is not evidence.
-S.untranslatedIds=report=>(report?.issues || []).filter(i=>i.kind==="inline_fallback" ||
+S.untranslatedIds=report=>(report?.issues || []).filter(i=>i.kind==="missing_source" || i.kind==="inline_fallback" ||
   i.kind==="untranslated_segment" && i.severity==="error").map(i=>i.id);
 // An import or slash command can reserve its thread before the first await.
 // A later tool response must not take focus back from a different conversation.
@@ -121,12 +121,13 @@ async function draft({job,edition,signal,session,from},{id,instruction=""}){
 const type={type:"string"};
 const object=(properties,required=[])=>({type:"object",properties,required,additionalProperties:false});
 const jobRef={type:"string",description:"指定当前对话某次翻译任务的 job，默认最近一次。"};
-function selectedEdition(session,args){
-  const info=args.job?session.messages.find(m=>m.study?.kind==="full" && m.study.id===args.job)?.study:receipt(session);
+function selectedEdition(session,args,ctx){
+  const local=args.job?session.messages.find(m=>m.study?.kind==="full" && m.study.id===args.job)?.study:receipt(session);
+  const info=local?.forkOwner?local:S.revisions?.reader?.(ctx,args.job)?.reading || local;
   if(!info || args.version==null)return info;
   const r=S.revisions?.list(info).find(v=>v.number===args.version);
   if(!r)throw Error("找不到指定译稿版本，请用 revision 列出版本。");
-  return {...info,edition:r.edition};
+  return {...info,edition:r.edition,projectId:r.projectId,main:r.main,result:r.result};
 }
 const readTool={name:"translation_read",description:"Read any original/Chinese pair in this conversation's translation, including unflagged passages. Search both languages by query or page through all rows using nextOffset (zero based).",
   inputSchema:object({job:jobRef,version:{type:"integer",minimum:1},offset:{type:"integer",minimum:0},limit:{type:"integer",minimum:1,maximum:20},id:type,query:type})};
@@ -219,7 +220,7 @@ S.recompile=recompile;
 S.repairOmissions=(ctx,info)=>recompile(ctx,info,
   "仅修复暂用原文和原样返回的段落。优先修正已有译文的公式、引用和格式，复编并报告剩余漏译。");
 async function readCommand({ctx,session,signal},arg){
-  const info=receipt(session);
+  const info=selectedEdition(session,{},ctx);
   const edition=await loadEdition(info,ctx.win,signal);
   const index=/^#?([1-9]\d*)$/.exec(arg);
   const data=await A.delegate("translation_read",{edition},index?{offset:Number(index[1])-1,limit:1}:{query:arg,limit:5});
@@ -275,7 +276,7 @@ A.register({id:"translator",label:"全文翻译",task,once:{translation_start:tr
   async translation_draft(scope,args){
     if(scope.edition)return draft(scope,args);
     const {ctx,session,signal}=scope;
-    const info=selectedEdition(session,args);
+    const info=selectedEdition(session,args,ctx);
     const edition=await loadEdition(info,ctx.win,signal);
     return draft({job:{win:ctx.win,signal,config:S.config(),id:info.id,thread:session},edition,signal,session,from:"reader"},args);
   }
@@ -300,7 +301,8 @@ A.register({id:"repair",once:{repair_start:true},label:"修复 Agent · OpenCode
       return S.retryStudy(ctx,session,latest(session),"repair",{resume:true,hint});
     const job=S.studyJob(latest(session));
     if(job?.running){
-      job.hint=hint || "检查译稿";job.resume?.();
+      job.hint=hint || "检查译稿";
+      if(job.resume)S.tasks.control(job,"resume");
       return "已记录要求，下一轮修复时使用。";
     }
     if(info.stage==="source" && !info.edition && latest(session)?.study)
@@ -311,9 +313,9 @@ A.register({id:"repair",once:{repair_start:true},label:"修复 Agent · OpenCode
 }});
 S.editions={save:saveEdition,load:loadEdition,file:editionFile,receipt,link};
 S.readTranslation=async(session,ctx,args,signal)=>{
-  const info=selectedEdition(session,args);
-  if(!info)return {error:"当前会话没有译稿。"};
   try{
+    const info=selectedEdition(session,args,ctx);
+    if(!info)return {error:"当前会话没有译稿。"};
     const edition=await loadEdition(info,ctx.win,signal);
     return await A.delegate("translation_read",{edition},args);
   }catch(e){return {error:e.message};}

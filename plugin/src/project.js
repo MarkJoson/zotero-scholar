@@ -75,6 +75,12 @@ function bind(scope,id,paperKey){
   }
   if(paperKey)return paperJob(scope,paperKey);
   const local=receipts(scope.session).filter(m=>(m.study || m.editionRef).mode==="tex");
+  const hit=S.revisions?.reader?.(scope.ctx,id);
+  if(hit?.reading.mode==="tex" && !local.some(m=>(m.study || m.editionRef).forkOwner)){
+    const t=hit.reading;
+    return {win:scope.ctx.win,ctx:{parent:scope.ctx.parent},message:hit.message,id:t.id,
+      historical:true,opts:{main:t.main,arxiv:t.arxiv,projectId:t.projectId}};
+  }
   const delegated=linked(scope).map(l=>l.message).filter(m=>m.study.mode==="tex");
   if(!local.length && !delegated.length){
     if(id)throw Error("找不到关联的 LaTeX 工程，请用 task_read 查看任务。");
@@ -97,12 +103,13 @@ async function invoke(scope,name,args={}){
   const job=bind(scope,args.job,args.paperKey);
   const signal=scope.signal || job.signal;
   const {arxiv,projectId}=job.opts || {};
-  const dir=job.paper?paperDirectory(job.ctx.parent):S.translationDirectory(job.ctx.parent,arxiv);
+  const dir=job.paper?paperDirectory(job.ctx.parent):S.translationDirectory(job.ctx.parent,arxiv,{key:job.message?.study?.item || job.message?.editionRef?.item});
   const key=job.paper?dir:dir+"/"+(projectId || job.id);
   const {action,path,offset,limit,command}=args;
   if(name!=="bash" && (name!=="project" || !actions.includes(action)))
     throw Error("未知的工程操作。");
   if((job.message?.study?.forkOwner || job.message?.editionRef?.forkOwner) && modifies(name,action))throw Error("分叉只保留历史引用，请返回原会话修改工程。");
+  if(job.historical && modifies(name,action))throw Error("历史版本工程只读，请从此版修订后操作工作副本。");
   if(job.paper && action==="check")throw Error("论文工作区不提供 LaTeX 编译检查。");
   if(job.paper && action==="reset")throw Error("论文工作区不支持 reset。");
   const request=name==="bash"?{action:"bash",command}:{action,path,offset,limit};

@@ -218,6 +218,7 @@ async function repairGate(job){
     };
     job.signal.addEventListener("abort",resume,{once:true});
     job.resume=resume;
+    S.batches?.paused(job);
     if(job.signal.aborted)resume();
     job.update("修复已暂停，可补充指令");
   });
@@ -297,7 +298,8 @@ async function compileTranslated(job,dir,segments,zh,api,initialLayout={},blockC
     enabled:opts.repair!==false && !opts.skipRepair && !opts.localOnly});
   const repair=decision.start;
   job.manualRepair=manual;
-  const receipt={reason:decision.reason,requested:repair,remaining:decision.targets.length};
+  const receipt={reason:opts.skipRepair?"本轮已跳过修复":decision.reason,requested:repair,
+    manual,executed:false,remaining:decision.targets.length};
   if(job.message?.study)job.message.study.repairDecision=receipt;
   const balance=best?.report.issues.find(i=>i.kind==="float_queue" && i.id);
   job.balanceAvailable=!!balance && issues.some(i=>i.kind==="vertical_overflow");
@@ -310,11 +312,13 @@ async function compileTranslated(job,dir,segments,zh,api,initialLayout={},blockC
   if(repair || localTrial){
     await S.plans?.boundary(job,"repair");
     check(job);
+    if(opts.skipRepair && repair)throw Error("本轮修复已跳过，请确认是否直接入库。");
     try{
       if(repair && cfg && !cfg.missingKey){
         job.update("OpenCode · "+decision.reason);
         const session=repairSession(job);
         try{
+          receipt.executed=true;
           await S.agents.invoke("repair","review",{job,session},{report:first,segments,zh,compile,gate:repairGate,
             event,check,accept,initialLayout,progress});
           finishProgress();
@@ -489,7 +493,8 @@ S.translationEstimate=async(ctx,parent,arxiv)=>{
   const id=S.parseArxiv(arxiv);
   const unknown=basis=>({requests:null,cached:null,basis});
   if(!id || !/v[0-9]+$/.test(id))return unknown("待确认 arXiv 版本，未请求网络");
-  const pdf=lookup(parent,"中文译文 · arXiv "+id+" · LaTeX · 源稿版");
+  const match=await S.revisions?.preferred?.(parent,{arxiv:id,mode:"tex"});
+  const pdf=match?.pdf || lookup(parent,"中文译文 · arXiv "+id+" · LaTeX · 源稿版");
   if(pdf && await pdf.fileExists())return {requests:0,cached:null,basis:"复用同版本中文附件"};
   const previous=S.store.allSessions().flatMap(s=>s.messages.map(m=>m.study))
     .filter(t=>t && t.mode==="tex" && t.library===parent.libraryID && t.parent===parent.key &&
@@ -547,19 +552,24 @@ S.translatePaper=async(job,api)=>{
     let title="中文译文 · "+label+" · "+kind;
     if(opts.main && !info.mainReason)title+=" · "+opts.main;
     if(resuming)title=prior.title;
-    const previous=lookup(parent,title);
+    const preferred=!resuming && !opts.restart && !opts.saved && await S.revisions?.preferred?.(parent,{
+      arxiv:id,mode:opts.mode,item:item?.key,inputHash:job.inputHash,main:opts.main,ocr:opts.ocr});
+    const previous=preferred?.pdf || lookup(parent,title);
     if(!resuming){
       if(previous && (opts.restart || opts.saved && opts.repair)){
         title+=" · 修订 "+Zotero.Utilities.randomString(6);
       }else if(previous && await previous.fileExists()){
-        const receipt=S.store.allSessions().flatMap(s=>s.messages).find(m=>m.study?.edition &&
+        const receipt=preferred?.message || S.revisions?.reader?.({parent,item:previous})?.message ||
+          S.store.allSessions().flatMap(s=>s.messages).find(m=>m.study?.edition &&
           m.study.library===parent.libraryID && m.study.parent===parent.key && m.study.result===previous.key);
         if(receipt){
           const {edition,projectId,id,samples,untranslated,summary}=receipt.study;
           Object.assign(job.message.study,{edition,projectId:projectId || id});
-          job.samples=samples;
-          S.revisions?.reuse(info,receipt.study,previous.key);
-          job.reused={untranslated,summary};
+          if(receipt.study.result===previous.key)job.samples=samples;
+          const r=S.revisions?.reuse(info,receipt.study,previous.key);
+          if(r?.publication?.sha256 && previous.getFilePathAsync && await attachmentDigest(previous)!==r.publication.sha256)
+            throw Error("中文附件内容已变化，请核对已入库版本。");
+          job.reused={untranslated:r?.untranslated ?? untranslated,summary:r?.summary || summary};
         }
         job.caption="已复用同一来源的中文附件";job.result=previous;return;
       }
