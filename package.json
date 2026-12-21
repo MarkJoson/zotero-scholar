@@ -1,0 +1,13 @@
+{
+  "name": "zotero-scholar",
+  "private": true,
+  "scripts": {
+    "build": "python3 -B packaging/build.py",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.cjs tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3",
+    "esbuild": "0.25.12"
+  }
+}

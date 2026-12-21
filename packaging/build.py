@@ -5,12 +5,29 @@ import json
 import subprocess
 import base64
 import zlib
+import re
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugin"
-FILES = ["manifest.json", "logo.svg", "bootstrap.js", *[
-    f"src/{name}.js" for name in ("icons", "papers", "usage", "store", "columns", "runtime", "files", "context", "mcp", "bridge", "changes", "agents", "research", "managed", "events", "models", "ui", "credentials", "settings", "library", "arxiv", "catalog", "anchors", "study", "translator", "guidance", "agent-turn", "project", "translation-agent", "choice-cards", "arxiv-card", "margin-agent", "migration-files", "alignment", "migration-tools", "migration-marks", "migration-notes", "migration-agent", "repair-policy", "repair", "translation-stages", "translation", "revisions", "deletion", "tasks", "plan-graph", "plans", "templates", "template-ui", "plan-tools", "export", "task-results", "delegation", "task-hub", "host-approval", "host-command", "task-dock", "study-ui", "lab", "focus", "memory", "evidence", "research-notes", "batches", "watch", "controller", "host")
-]]
+SCRIPTS = json.loads(re.search(r"for \(let name of (\[.*?\])\)", (PLUGIN/"bootstrap.js").read_text()).group(1))
+if len(set(SCRIPTS)) != len(SCRIPTS):
+    raise ValueError("Duplicate bootstrap entry")
+FILES = ["manifest.json", "logo.svg", "bootstrap.js", *[f"src/{name}.js" for name in SCRIPTS]]
+
+
+def core():
+    tools = ROOT/"node_modules"
+    if not (tools/"typescript").exists():
+        raise SystemExit("Run npm ci --ignore-scripts before building Scholar")
+    subprocess.run(["node", tools/"typescript/bin/tsc", "--noEmit"], cwd=ROOT, check=True)
+    subprocess.run(["node", ROOT/"packaging/core.cjs"], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp)/"bundle.js"
+        subprocess.run([tools/".bin/esbuild", "plugin/core/index.ts", "--bundle", "--format=iife",
+                        "--platform=browser", "--target=es2022", "--log-level=warning",
+                        "--global-name=Scholar.core", f"--outfile={output}"], cwd=ROOT, check=True)
+        return output.read_bytes()
 
 
 def latex_code():
@@ -39,6 +56,7 @@ def build():
     manifest = json.loads((PLUGIN / FILES[0]).read_text())
     out = ROOT / "dist" / f"scholar-{manifest['version']}.xpi"
     out.parent.mkdir(exist_ok=True)
+    bundle = core()
     for name in FILES[2:]:
         subprocess.run(["node", "--check", PLUGIN / name], check=True)
     relay = (PLUGIN / "relay.py").read_text()
@@ -51,6 +69,8 @@ def build():
     with ZipFile(out.with_suffix(".tmp"), "w") as z:
         for name in FILES:
             data = (PLUGIN / name).read_bytes()
+            if name == "bootstrap.js":
+                data = data.replace(b"var Scholar = {};", b"var Scholar = {};\n" + bundle, 1)
             if name == "src/bridge.js":
                 data += ("\nScholar.relaySource=" + json.dumps(relay) + ";\n").encode()
             if name == "src/translation.js":
