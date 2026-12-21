@@ -52,7 +52,7 @@ function fixture(data={},projects=new Map()){
       return job;
     }};
   new Function("Scholar","Zotero",code)(S,Zotero);
-  return {S,b:S.batches,ctx,origin,items,selection,jobs,controls,priorities,margins,projects,data};
+  return {S,b:S.batches,ctx,origin,items,selection,jobs,controls,priorities,margins,projects,data,Zotero};
 }
 test("ten selected papers, bounded launches, pause, cancellation, priority and background ownership",async()=>{
   const {b,S,ctx,origin,jobs,controls,priorities,selection,projects}=fixture();
@@ -72,9 +72,11 @@ test("ten selected papers, bounded launches, pause, cancellation, priority and b
   assert.equal(jobs[5].ctx.parent.key,g.rows[9].key);
   assert.deepEqual(priorities,[jobs[5].id]);
   b.control(ctx,g,g.rows[2],"resume");
-  assert.deepEqual(controls,[[jobs[2].id,"pause"],[jobs[2].id,"resume"]]);
+  assert.deepEqual(controls,[[jobs[2].id,"pause"]]);
+  assert.equal(b.snapshot(ctx)[0].rows[2].status,"排队中");
   b.control(ctx,g,g.rows[6],"resume");
-  for(let n=0;n<jobs.length;n++){jobs[n].finish();await tick();}
+  for(const n of [0,1,3,4,5,2,6,7,8]){jobs[n].finish();await tick();}
+  assert.deepEqual(controls,[[jobs[2].id,"pause"],[jobs[2].id,"resume"]]);
   assert.equal(jobs.length,9);
   assert.equal(new Set(jobs.map(j=>j.session)).size,9);
   assert.equal(S.feature.badge(ctx),0);
@@ -190,4 +192,119 @@ test("a cross-paper batch launched from a reader binds each child to its own pro
     assert.equal(row.project,"1:"+row.key);
     assert.equal(projects.get(row.project).sessions[0].id,row.session);
   }
+});
+
+// Keep the real control, plan, lifecycle, usage and batch modules together.
+// Only the host items and upstream work are simulated.
+function pipeline(){
+  const env=fixture(),{S,Zotero,jobs,items,margins,ctx}=env;
+  ctx.win.AbortController=AbortController;
+  const plans=new Map();
+  S.store.plans=()=>plans;
+  S.refreshStudySessions=()=>{};
+  S.revisions.publishing=()=>false;
+  for(const file of ["agents","study","plan-graph","plans","tasks","usage","translator"])
+    new Function("Scholar","Zotero",fs.readFileSync("plugin/src/"+file+".js","utf8"))(S,Zotero);
+  S.arxivID=p=>p.arxiv;
+  S.capacity.estimate=async()=>({});
+  S.agents.register({id:"translate",task:{kind:"full",label:"全文翻译",async run({job}){
+    jobs.push(job);
+    await new Promise(resolve=>{
+      job.finish=resolve;
+      job.signal.addEventListener("abort",resolve,{once:true});
+    });
+    await S.plans.checkpoint(job);
+    const pdf={key:"pdf"+job.id,parentID:job.ctx.parent.id};
+    items.set(pdf.key,pdf);
+    job.result=pdf;
+    job.message.study.revisions=[{result:pdf.key,edition:"v1",adopted:true}];
+  }}});
+  S.agents.register({id:"margin",task:{kind:"margin",label:"旁注",run({job}){margins.push(job);}}});
+  return env;
+}
+test("I06/I07 ten papers, both control directions, queued cancellations and single dependent per adopted version",async()=>{
+  const {S,b,ctx,origin,jobs,margins}=pipeline();
+  const g=await b.submit(ctx,origin,await b.estimate(ctx),{margin:true});
+  const active=()=>g.rows.filter(r=>r.state==="running").length;
+  await tick();
+  assert.equal(jobs.length,5);
+  for(let i=0;i<5;i++){
+    if(i%2)S.tasks.control(jobs[i],"pause");
+    else b.control(ctx,g,g.rows[i],"pause");
+    await tick();
+    assert.equal(active(),5);
+  }
+  assert.equal(jobs.length,10);
+  for(let i=0;i<5;i++){
+    if(i%2)b.control(ctx,g,g.rows[i],"resume");
+    else S.tasks.control(jobs[i],"resume");
+    assert.equal(active(),5);
+    assert.equal(S.tasks.taskStatus(jobs[i]),"排队中");
+    assert.equal(b.snapshot(ctx)[0].rows[i].status,"排队中");
+    assert.equal(S.plans.get(jobs[i].thread,jobs[i].message).runs.length,1);
+  }
+  S.tasks.control(jobs[4],"stop");
+  await tick();
+  for(const i of [5,6,7,8,9,0,1,2,3]){
+    assert.equal(S.tasks.taskStatus(jobs[i]),"进行中");
+    jobs[i].finish();
+    await tick();
+    assert.ok(active()<=5);
+  }
+  assert.equal(margins.length,9);
+  assert.equal(b.snapshot(ctx)[0].rows[4].status,"已取消");
+  assert.equal(b.snapshot(ctx)[0].rows.filter(r=>r.status==="已入库").length,9);
+  const {thread,message}=jobs[0];
+  for(const edition of ["v1","v2","v2","v1"]){
+    message.study.revisions[0].edition=edition;
+    b.adopted(ctx,thread,message);
+    await tick();
+  }
+  assert.equal(margins.length,10);
+});
+test("I09 a late response resolves only its original call and run after resumption and reload",async()=>{
+  const {S,b,ctx,origin,jobs,selection}=pipeline();
+  const g=await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,1)),{});
+  await tick();
+  const job=jobs[0],{thread,message}=job,task=message.study;
+  const scope=S.usage.attribution(task);
+  S.usage.record(thread,"full",null,scope);
+  b.control(ctx,g,g.rows[0],"pause");
+  S.tasks.control(job,"resume");
+  const second=S.usage.attribution(task);
+  const bill={total_tokens:50};
+  S.usage.record(thread,"full",bill,second);
+  thread.usage=S.usage.normalize(JSON.parse(JSON.stringify(thread.usage)));
+  S.usage.record(thread,"full",bill,scope);
+  S.usage.record(thread,"full",bill,scope);
+  S.usage.record(thread,"full",bill,S.usage.attribution({...task,forkOwner:thread.id}));
+  assert.deepEqual(task.costs.map(t=>[t.round,t.usage.full.total,t.usage.full.missing]),[[1,50,0],[2,50,0]]);
+  assert.deepEqual(task.costs.map(t=>t.runId),S.plans.get(thread,message).runs.map(r=>r.id));
+  assert.equal(thread.usage.full.total,100);
+  assert.equal(b.snapshot(ctx)[0].usage.total,100);
+  job.finish();await job.done;
+});
+test("V07 single-paper work shares slots with batches and in-flight requests drain before replacement",async()=>{
+  const {S,b,ctx,origin,jobs,selection,items}=pipeline();
+  const g=await b.submit(ctx,origin,await b.estimate(ctx,selection.slice(0,5)));
+  await tick();
+  const parent=items.get(selection[5].key);
+  const direct=S.startStudy({...ctx,session:S.store.createLive(ctx.key),parent,title:"sixth"},"full",{mode:"tex"});
+  assert.equal(S.tasks.taskStatus(direct),"排队中");
+  const job=jobs[0];
+  let finish;
+  const translation=S.translateRows(job,[{id:"a",text:"Hello"}],null,null,
+    ()=>new Promise(resolve=>finish=()=>resolve('[{"id":"1","text":"你好"}]')));
+  await tick();
+  b.control(ctx,g,g.rows[0],"pause");
+  await tick();
+  assert.equal(jobs.length,5);
+  finish();await translation;await tick();
+  assert.equal(jobs[5],direct);
+  S.tasks.control(job,"resume");
+  assert.equal(S.tasks.taskStatus(job),"排队中");
+  direct.finish();await direct.done;await tick();
+  assert.equal(S.tasks.taskStatus(job),"进行中");
+  for(const job of jobs)job.finish();
+  await Promise.all(jobs.map(j=>j.done));
 });

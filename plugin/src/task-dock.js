@@ -298,7 +298,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     const executingExtra=S.plans.extra?.(message);
     const error=executingExtra?undefined:extra && info.extraError || job?.error || info.repairError || info.error;
     const nativeFailure=info.kind!=="custom" && (job?.error || info.failed || info.repairError || info.error || status==="已中断" || status==="已停止");
-    const paused=!executingExtra && (job?.resume || job?.pauseRequested || job?.planPause || status==="已暂停");
+    const paused=!job?.queued && !executingExtra && (job?.resume || job?.pauseRequested || job?.planPause || status==="已暂停");
     const saving=job?.writeProgress;
     const candidate=status==="待采用";
     const latest=S.revisions?.latest(info);
@@ -317,7 +317,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     toggle.setAttribute("aria-expanded",String(expandedNow));
     strip.toggleAttribute("data-error",!!(error || !busy && (missing || removed)));
     const running=busy && !paused;
-    const label=decision && !error?"等待确认 · "+decision.title:saving?"正在"+saving.action+(info.kind==="migration"?"批注与笔记":"批注")+" · "+saving.done+" / "+saving.total:
+    const label=job?.queued?"排队中":decision && !error?"等待确认 · "+decision.title:saving?"正在"+saving.action+(info.kind==="migration"?"批注与笔记":"批注")+" · "+saving.done+" / "+saving.total:
       executingExtra?plan.phases.find(p=>!p.native && p.state==="running")?.title || info.extraPhase:
       running?job?.signal?.aborted?"正在停止":job?.running?job.phase:current?.title || info.phase || status:
       paused?(status==="暂停中" || job?.pauseRequested && !job?.resume?"暂停中":"已暂停"):
@@ -340,7 +340,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
     const fraction=executingExtra?null:saving?saving.done/saving.total:job?.fraction;
     meter.hidden=!running || !Number.isFinite(fraction);
     if(!meter.hidden){meter.value=fraction;meter.setAttribute("aria-label",label);}
-    const sig=JSON.stringify([busy,missing,removed,executingExtra,decision?.id,extra?.id,extra?.state,!!paused,job?.committing,job?.signal?.aborted,error,info.stage,info.result,revision?.number,info.revisions?.map(r=>r.result),session.archived,plan.readOnly,busy?"running":status,candidate,!!saving]);
+    const sig=JSON.stringify([busy,!!job?.queued,missing,removed,executingExtra,decision?.id,extra?.id,extra?.state,!!paused,job?.committing,job?.signal?.aborted,error,info.stage,info.result,revision?.number,info.revisions?.map(r=>r.result),session.archived,plan.readOnly,busy?"running":status,candidate,!!saving]);
     if(lastTools!==sig){
       lastTools=sig;
       tools.replaceChildren();
@@ -364,7 +364,7 @@ function mount(ctx,{el,sym,button,chat,reveal}){
         if(executingExtra){
           tools.append(button("停止","stop",()=>control("stop")));
         }else if(busy && !saving && !job?.committing && !job?.signal?.aborted && !job?.adding && !S.revisions?.publishing?.(message)){
-          if(!decision)tools.append(button(paused?"继续":"暂停","",()=>control(paused?"resume":"pause")));
+          if(!decision && !job?.queued)tools.append(button(paused?"继续":"暂停","",()=>control(paused?"resume":"pause")));
           const stop=button("","stop",()=>control("stop"));
           stop.title="停止任务";stop.setAttribute("aria-label",stop.title);tools.append(stop);
         }else if(!busy && missing && !candidate && !error && info.mode==="tex" && !removed){

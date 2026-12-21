@@ -7,10 +7,24 @@ const fields=["total","input","output","read","write","reasoning","reported","mi
 const valid=n=>Number.isSafeInteger(n) && n>=0;
 const count=n=>valid(n)?n:0;
 const clean=row=>Object.fromEntries(fields.map(k=>[k,count(row?.[k])]));
-function normalize(data){
+let serial=0;
+function callId(){
+  const id=typeof Zotero!=="undefined" && Zotero.Utilities?.randomString?.(18);
+  return (id || Date.now().toString(36))+"-"+(++serial);
+}
+function normalize(data,includeCalls=true){
   const out={};
   for(const key of Object.keys(labels)){
     const row=clean(data?.[key]);
+    if(includeCalls && data?.[key]?.calls){
+      row.calls={};
+      for(const [id,c] of Object.entries(data[key].calls)){
+        if(!id.startsWith("call/") || !valid(c?.started))continue;
+        const str=x=>typeof x==="string"?x:undefined;
+        row.calls[id]={started:c.started,total:count(c.total),task:str(c.task),
+          phase:str(c.phase),runId:str(c.runId),round:count(c.round)};
+      }
+    }
     if(row.reported || row.missing)out[key]=row;
   }
   return out;
@@ -20,8 +34,12 @@ function add(to,from){
 }
 // Chat completion details are included in the parent counts. OpenCode v2
 // reports disjoint buckets, including cache writes and reasoning.
-function record(owner,kind,raw,scope,onContextInput){
-  if(!owner || !Object.hasOwn(labels,kind))return;
+function record(owner,kind,raw,scope,onContextInput,id=scope?.callId || callId()){
+  if(!owner || !Object.hasOwn(labels,kind) || scope?.task?.forkOwner)return;
+  const session=(owner.usage ||= {})[kind] ||= clean();
+  const calls=session.calls ||= {};
+  const key="call/"+id,prior=calls[key];
+  if(prior?.total)return;
   const oc=kind==="opencode";
   const read=oc?raw?.cache?.read:raw?.prompt_tokens_details?.cached_tokens ?? raw?.prompt_cache_hit_tokens;
   const write=oc?count(raw?.cache?.write):0;
@@ -37,29 +55,39 @@ function record(owner,kind,raw,scope,onContextInput){
   else add(row,{reported:1,total,input,output,write,
     read:read<=input?read:0,noCache:+(!valid(read) || read>input),
     reasoning:reasoning<=output?reasoning:0,noReasoning:+(!valid(reasoning) || reasoning>output)});
-  add((owner.usage ||= {})[kind] ||= clean(),row);
+  if(prior && row.missing)return;
+  // An in-flight call is unknown until a provider reports actual usage.
+  // Resolve that same entry, including after reload or a newer run.
+  const receipt=calls[key] ||= {started:Date.now(),task:scope?.task?.id,phase:scope?.phase,
+    runId:scope?.runId,round:scope?.round};
+  receipt.total=row.total;
+  const apply=target=>{
+    if(prior && target.missing)target.missing--;
+    add(target,row);
+  };
+  apply(session);
   const repair=scope?.task?scope.repair:scope;
-  if(repair)add((repair.repairUsage ||= {})[kind] ||= clean(),row);
+  if(repair)apply((repair.repairUsage ||= {})[kind] ||= clean());
   if(scope?.task){
-    const {task,round,phase}=scope;
+    const {task}=scope,{round,phase,runId}=receipt;
     const costs=task.costs ||= [];
     let bucket=costs.find(r=>r.round===round && r.phase===phase);
-    if(!bucket){bucket={round,phase,usage:{}};costs.push(bucket);}
-    add(bucket.usage[kind] ||= clean(),row);
+    if(!bucket){bucket={round,runId,phase,usage:{}};costs.push(bucket);}
+    apply(bucket.usage[kind] ||= clean());
   }
   S.store?.touch?.();
 }
 // A preview and the final GET may contain the same completed steps. Only
 // accept steps from the prompt already matched by readTurn.
 function turn(owner,scope,onContextInput){
-  const seen=new Set();
+  const seen=new Set(),prompt=callId();
   return (messages,final)=>{
     for(const [index,m] of messages.entries()){
       const id=m.id ?? index;
       if(m.type!=="assistant" || seen.has(id))continue;
       if(!final && (!m.finish || !m.tokens || !(m.tokens.input || m.tokens.output)))continue;
       seen.add(id);
-      record(owner,"opencode",m.tokens,scope,onContextInput);
+      record(owner,"opencode",m.tokens,scope,onContextInput,m.id?"oc/"+m.id:prompt+"/"+index);
     }
   };
 }
@@ -67,7 +95,7 @@ const exact=n=>n.toLocaleString("en-US");
 const compact=new Intl.NumberFormat("en-US",{notation:"compact",maximumFractionDigits:1});
 function describe(usage){
   if(!usage)return null;
-  const entries=Object.entries(normalize(usage));
+  const entries=Object.entries(normalize(usage,false));
   if(!entries.length)return null;
   const s=clean();
   for(const [,row] of entries)add(s,row);
@@ -100,7 +128,14 @@ function repairSummary(info){
 }
 function attribution(task,repair=false,phase=task?.stage || task?.kind){
   if(!task)return;
-  return {task,phase,round:task.round || 1,repair:repair?task:null};
+  task.costs ||= [];
+  return {task,phase,runId:task.runId,round:task.runNumber || task.round || 1,
+    callId:callId(),repair:repair?task:null};
 }
-S.usage={record,turn,normalize,describe,repairSummary,attribution};
+function dispatch(owner,kind,scope){
+  const id=callId();
+  record(owner,kind,undefined,scope,undefined,id);
+  return (usage,onContextInput)=>record(owner,kind,usage,scope,onContextInput,id);
+}
+S.usage={record,turn,normalize,describe,repairSummary,attribution,dispatch};
 })(Scholar);

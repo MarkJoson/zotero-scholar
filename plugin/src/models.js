@@ -323,6 +323,7 @@
       if(signal?.aborted)throw Error("已停止");
       if(!steps.length)opts.onRequest?.(config.model,messages.find(m=>m.role==="system")?.content,
         messages.at(-1)?.content,Math.max(0,messages.filter(m=>m.role!=="system").length-1));
+      const report=metered && S.usage.dispatch(opts.usageOwner,opts.usageKind || "chat",opts.usageScope);
       let res;
       try{res=await checked(win,url,headers,body,signal);}
       catch(error){
@@ -339,7 +340,7 @@
           else onDelta?.(piece);
         },value=>{if(value)usage=value;});
       }finally{
-        if(metered)S.usage.record(opts.usageOwner,opts.usageKind || "chat",usage,opts.usageScope,opts.onContextInput);
+        if(report)report(usage,opts.onContextInput);
       }
       if(!turn.calls.length)return turn.text;
       if(!available.size || turn.reason!=="tool_calls")throw Error("服务未完整返回工具请求，未执行。");

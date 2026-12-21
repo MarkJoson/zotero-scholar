@@ -401,7 +401,11 @@ async function dispatch(job,rows,units,cache,ask,blocks){
               }
             }
             throw e;
-          }finally{stats.active--;show();}
+          }finally{
+            stats.active--;
+            if(job.planPause && !stats.active)S.batches?.paused?.(job);
+            show();
+          }
         });
       }catch(e){
         check(signal);
